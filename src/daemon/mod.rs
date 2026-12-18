@@ -536,6 +536,14 @@ async fn housekeeping(daemon: Arc<Daemon>) {
     let mut pruned: Option<Instant> = None;
     loop {
         ipc::embed_missing(&daemon);
+        let gc = crate::files::gc(
+            &daemon.store.lock().unwrap(),
+            &daemon.dir,
+            ipc::now() as i64,
+        );
+        if let Err(e) = gc {
+            eprintln!("files gc: {e}");
+        }
         if pruned.is_none_or(|t| t.elapsed() >= Duration::from_secs(86_400)) {
             let days = Config::load(&daemon.dir).map_or(90, |c| c.capture_turns_days);
             let now = ipc::now() as i64;

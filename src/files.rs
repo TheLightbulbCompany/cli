@@ -1,0 +1,666 @@
+//! Files on the envelope: only to a Spark address (`<member>/spark`), as an `assign` or a
+//! `result`. A person stages them (`stage`, by sha256, 0600 in `<state>/files/`); the envelope
+//! carries refs (`FileRef::wire`); the reader's `inbox` hands them over (`hand_over`). Never
+//! opened or run here.
+
+use crate::mail;
+use crate::store::{Message, Store};
+use crate::Result;
+use data_encoding::HEXLOWER;
+use rusqlite::params;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+/// At most this many files on one message.
+pub const MAX_FILES: usize = 10;
+/// At most this many bytes in one file (100 MiB).
+pub const MAX_FILE_BYTES: u64 = 104_857_600;
+/// At most this many bytes under `<state>/files`.
+pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// One file on an envelope: `"<sha256>:<size>:<name>"` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRef {
+    pub sha256: String,
+    pub size: u64,
+    pub name: String,
+}
+
+impl FileRef {
+    /// `"<sha256: 64 lowercase hex>:<size>:<name>"`, split at the first two `:`; `None` for
+    /// anything else, or a name that is not one safe file name (`name_ok`).
+    pub fn parse(s: &str) -> Option<FileRef> {
+        let mut parts = s.splitn(3, ':');
+        let (sha256, size, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+        let digits = !size.is_empty() && size.bytes().all(|c| c.is_ascii_digit());
+        if sha256.len() != 64 || !sha256.bytes().all(hex) || !digits || !name_ok(name) {
+            return None;
+        }
+        Some(FileRef {
+            sha256: sha256.into(),
+            size: size.parse().ok()?,
+            name: name.into(),
+        })
+    }
+
+    pub fn wire(&self) -> String {
+        format!("{}:{}:{}", self.sha256, self.size, self.name)
+    }
+}
+
+/// One file name, never a path: 1..=255 bytes, no `/`, NUL or control characters, not `.`
+/// or `..`.
+fn name_ok(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
+        && name != "."
+        && name != ".."
+}
+
+/// `<state>/files`, created 0700.
+pub fn dir(state: &Path) -> PathBuf {
+    let d = state.join("files");
+    if std::fs::create_dir_all(&d).is_ok() {
+        let _ = std::fs::set_permissions(&d, Permissions::from_mode(0o700));
+    }
+    d
+}
+
+/// Opens `path` for reading without following a symlink there.
+fn open_nofollow(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Copies the regular file at `path` (a symlink, directory or anything over `MAX_FILE_BYTES`
+/// is refused) into the store as `<files>/<sha256>`, 0600, named `name` (default: its own).
+pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("no file name")?
+            .to_string(),
+    };
+    if !name_ok(&name) {
+        return Err("bad file name".into());
+    }
+    let ok = |m: &std::fs::Metadata| m.file_type().is_file() && m.len() <= MAX_FILE_BYTES;
+    if !ok(&std::fs::symlink_metadata(path)?) {
+        return Err("not a regular file within the size cap".into());
+    }
+    let mut src = open_nofollow(path)?;
+    // Checked again on what was opened: the path may have changed since.
+    if !ok(&src.metadata()?) {
+        return Err("not a regular file within the size cap".into());
+    }
+    let d = dir(state);
+    let tmp = d.join(format!("{}.tmp", ulid::Ulid::generate()));
+    let copied = (|| -> Result<FileRef> {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            // It grew while read.
+            if size > MAX_FILE_BYTES {
+                return Err("file over the size cap".into());
+            }
+            hash.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+        let sha256 = HEXLOWER.encode(&hash.finalize());
+        std::fs::rename(&tmp, d.join(&sha256))?;
+        Ok(FileRef { sha256, size, name })
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied
+}
+
+/// The refs `files` of a `kind` message to `to`: `unsupported` unless `to` is a Spark
+/// address, `kind` an `assign` or `result`, at most `MAX_FILES`, each a valid ref within
+/// `MAX_FILE_BYTES`. No files is always fine.
+pub fn check(
+    files: &[String],
+    to: &str,
+    kind: &str,
+) -> std::result::Result<Vec<FileRef>, &'static str> {
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    if !crate::spark::is_spark(to)
+        || !matches!(kind, "assign" | "result")
+        || files.len() > MAX_FILES
+    {
+        return Err("unsupported");
+    }
+    files
+        .iter()
+        .map(|f| FileRef::parse(f).filter(|f| f.size <= MAX_FILE_BYTES))
+        .collect::<Option<_>>()
+        .ok_or("unsupported")
+}
+
+/// Whether the bytes under `<files>` plus `incoming` stay within `MAX_STORE_BYTES`.
+pub fn room(state: &Path, incoming: u64) -> bool {
+    let used: u64 = std::fs::read_dir(dir(state))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    used.saturating_add(incoming) <= MAX_STORE_BYTES
+}
+
+/// Whether `<files>/<sha>` is here with `f.size` bytes.
+pub fn have(state: &Path, f: &FileRef) -> bool {
+    std::fs::symlink_metadata(dir(state).join(&f.sha256))
+        .is_ok_and(|m| m.file_type().is_file() && m.len() == f.size)
+}
+
+/// Message `m`'s files for its reader, `[{sha256, name, size, path}]`. With `files_to` (an
+/// existing directory), each is written to `<files_to>/<name>` (`<stem> (n).<ext>` while that
+/// is taken; never through a symlink), quarantined on macOS, and the store copy removed unless
+/// another message still needs it (`shared`). Without it, `path` is the store copy. A file not
+/// here (yet) has `path` null.
+pub fn hand_over(
+    store: &Store,
+    state: &Path,
+    m: &Message,
+    files_to: Option<&Path>,
+) -> Result<Vec<Value>> {
+    let d = dir(state);
+    let mut out = vec![];
+    for f in m.files.iter().filter_map(|f| FileRef::parse(f)) {
+        let stored = d.join(&f.sha256);
+        let path = match files_to {
+            _ if !have(state, &f) => None,
+            None => Some(stored),
+            Some(to) => {
+                let dest = deliver(&stored, to, &f.name)?;
+                if !shared(store, &m.id, &f.sha256)? {
+                    std::fs::remove_file(&stored)?;
+                }
+                Some(dest)
+            }
+        };
+        out.push(json!({
+            "sha256": f.sha256, "name": f.name, "size": f.size,
+            "path": path.map(|p| p.to_string_lossy().into_owned()),
+        }));
+    }
+    Ok(out)
+}
+
+/// Copies `stored` to a new file `name` in `to` (`<stem> (2).<ext>`, `(3)` … while taken):
+/// created fresh, so an existing file or symlink there is never written.
+fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let mut src = open_nofollow(stored)?;
+    for n in 1..10_000 {
+        let dest = match n {
+            1 => to.join(name),
+            n => to.join(format!("{stem} ({n}){ext}")),
+        };
+        let out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&dest);
+        let mut out = match out {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            o => o?,
+        };
+        std::io::copy(&mut src, &mut out)?;
+        quarantine(&dest);
+        return Ok(dest);
+    }
+    Err("no free name".into())
+}
+
+/// Marks a delivered file as downloaded (`com.apple.quarantine`), so Gatekeeper asks before
+/// it runs.
+#[cfg(target_os = "macos")]
+fn quarantine(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let now = crate::daemon::ipc::now();
+    let value = format!("0081;{now:x};Lightbulb;");
+    let (Ok(p), Ok(n)) = (
+        std::ffi::CString::new(path.as_os_str().as_bytes()),
+        std::ffi::CString::new("com.apple.quarantine"),
+    ) else {
+        return;
+    };
+    // SAFETY: both strings are NUL-terminated and live across the call.
+    unsafe {
+        libc::setxattr(
+            p.as_ptr(),
+            n.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn quarantine(_: &Path) {}
+
+/// Whether a message other than `id` still needs `sha`: one in a mailbox, or one sent from
+/// this computer within `HOLD_S` (a teammate may still fetch it, `may_serve`).
+fn shared(store: &Store, id: &str, sha: &str) -> Result<bool> {
+    let since = crate::daemon::ipc::now() as i64 - mail::HOLD_S as i64;
+    Ok(store.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.id != ?1 AND m.files LIKE ?2 \
+         AND (EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) \
+              OR (COALESCE(m.origin, 'local') = 'local' AND m.sent_at > ?3)))",
+        params![id, format!("%{sha}%"), since],
+        |r| r.get(0),
+    )?)
+}
+
+/// Deletes from `<files>` what no one needs at `now`: older than an hour (by mtime), listed by
+/// no message sent within `HOLD_S` and by none in a mailbox. `.tmp`/`.part` files go by their
+/// stem. How many went.
+pub fn gc(store: &Store, state: &Path, now: i64) -> Result<usize> {
+    let since = now - mail::HOLD_S as i64;
+    let mut gone = 0;
+    for e in std::fs::read_dir(dir(state))? {
+        let e = e?;
+        let name = e.file_name();
+        let Some(stem) = name.to_str().map(|n| n.split('.').next().unwrap_or(n)) else {
+            continue;
+        };
+        let mtime = e.metadata()?.modified()?;
+        let age = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now as u64);
+        if age.duration_since(mtime).unwrap_or_default().as_secs() <= 3_600 {
+            continue;
+        }
+        let needed: bool = store.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.files LIKE ?1 \
+             AND (m.sent_at > ?2 OR EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id)))",
+            params![format!("%{stem}%"), since],
+            |r| r.get(0),
+        )?;
+        // Anything that is not a file (a stray directory) is left, and the rest still go.
+        if !needed && std::fs::remove_file(e.path()).is_ok() {
+            gone += 1;
+        }
+    }
+    Ok(gone)
+}
+
+/// Whether member `member_short` may fetch `sha256` from here at `now`: a message sent from
+/// this computer to one of its addresses lists it, within `HOLD_S`.
+pub fn may_serve(store: &Store, member_short: &str, sha256: &str, now: i64) -> Result<bool> {
+    let word = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric());
+    // Neither may carry a LIKE pattern.
+    if !word(member_short) || !word(sha256) {
+        return Ok(false);
+    }
+    Ok(store.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE COALESCE(origin, 'local') = 'local' \
+         AND to_key LIKE ?1 AND files LIKE ?2 AND sent_at > ?3)",
+        params![
+            format!("{member_short}/%"),
+            format!("%{sha256}%"),
+            now - mail::HOLD_S as i64
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("state.db")).unwrap();
+        (d, s)
+    }
+
+    fn ok_ref() -> FileRef {
+        FileRef {
+            sha256: "a".repeat(64),
+            size: 3,
+            name: "x.txt".into(),
+        }
+    }
+
+    /// A file `name` holding `body` in `d`.
+    fn src_with(d: &Path, name: &str, body: &[u8]) -> PathBuf {
+        let p = d.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// Message `id` from this computer to `to`, listing `files`, sent at `at`.
+    fn put(s: &Store, id: &str, to: &str, files: &[&FileRef], at: i64) -> Message {
+        let m = Message {
+            id: id.into(),
+            request_id: id.into(),
+            from_key: "aaaaaaaaaaaa/terminal".into(),
+            to_key: to.into(),
+            kind: "assign".into(),
+            origin: Some("local".into()),
+            sent_at: at,
+            files: files.iter().map(|f| f.wire()).collect(),
+            ..Default::default()
+        };
+        s.put_message(&m).unwrap();
+        m
+    }
+
+    #[test]
+    fn file_ref_round_trips_and_rejects_bad_names() {
+        let f = FileRef {
+            sha256: "a".repeat(64),
+            size: 3,
+            name: "r: 1.pdf".into(),
+        };
+        assert_eq!(FileRef::parse(&f.wire()), Some(f));
+        for bad in ["../x", "a/b", ".", "..", "", "x\0y", "x\ny"] {
+            assert_eq!(
+                FileRef::parse(&format!("{}:3:{bad}", "a".repeat(64))),
+                None,
+                "{bad:?}"
+            );
+        }
+        let long = "n".repeat(256);
+        assert_eq!(
+            FileRef::parse(&format!("{}:3:{long}", "a".repeat(64))),
+            None
+        );
+        assert_eq!(FileRef::parse(&format!("{}:3:x", "A".repeat(64))), None);
+        assert_eq!(FileRef::parse(&format!("{}:3:x", "a".repeat(63))), None);
+        assert_eq!(FileRef::parse(&format!("{}:+3:x", "a".repeat(64))), None);
+        assert_eq!(FileRef::parse(&format!("{}::x", "a".repeat(64))), None);
+    }
+
+    #[test]
+    fn stage_copies_hashes_and_refuses_big_or_non_regular_files() {
+        let (d, _s) = setup();
+        let state = d.path();
+        let src = src_with(state, "notes.txt", b"hello");
+        let f = stage(state, &src, None).unwrap();
+        assert_eq!(
+            f.sha256,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!((f.size, f.name.as_str()), (5, "notes.txt"));
+        let stored = dir(state).join(&f.sha256);
+        assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&stored), 0o600);
+        assert_eq!(mode(&dir(state)), 0o700);
+        assert_eq!(
+            stage(state, &src, Some("shown.md")).unwrap().name,
+            "shown.md"
+        );
+        assert!(stage(state, &src, Some("../up")).is_err());
+        let link = state.join("link");
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        assert!(stage(state, &link, None).is_err());
+        assert!(stage(state, state, None).is_err(), "a directory");
+        assert!(stage(state, &state.join("missing"), None).is_err());
+        let big = state.join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(stage(state, &big, None).is_err());
+        // Nothing left half-written.
+        let left: Vec<_> = std::fs::read_dir(dir(state)).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[test]
+    fn check_refuses_files_to_non_spark_non_assign_result_and_over_ten() {
+        let one = vec![ok_ref().wire()];
+        assert_eq!(check(&[], "m/codex:x", "message"), Ok(vec![]));
+        assert_eq!(check(&one, "m/codex:x", "message"), Err("unsupported"));
+        assert_eq!(check(&one, "m/codex:x", "assign"), Err("unsupported"));
+        assert_eq!(check(&one, "m/spark", "assign"), Ok(vec![ok_ref()]));
+        assert!(check(&one, "m/spark", "result").is_ok());
+        for kind in ["progress", "cancel", "message"] {
+            assert_eq!(check(&one, "m/spark", kind), Err("unsupported"), "{kind}");
+        }
+        assert!(check(&vec![ok_ref().wire(); 10], "m/spark", "assign").is_ok());
+        assert_eq!(
+            check(&vec![ok_ref().wire(); 11], "m/spark", "assign"),
+            Err("unsupported")
+        );
+        assert_eq!(
+            check(&["x".into()], "m/spark", "assign"),
+            Err("unsupported")
+        );
+        let big = FileRef {
+            size: MAX_FILE_BYTES + 1,
+            ..ok_ref()
+        };
+        assert_eq!(
+            check(&[big.wire()], "m/spark", "assign"),
+            Err("unsupported")
+        );
+    }
+
+    #[test]
+    fn room_refuses_past_the_store_cap() {
+        let (d, _s) = setup();
+        let state = d.path();
+        assert!(room(state, MAX_STORE_BYTES));
+        assert!(!room(state, MAX_STORE_BYTES + 1));
+        std::fs::File::create(dir(state).join("b".repeat(64)))
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+        assert!(room(state, MAX_STORE_BYTES - 10));
+        assert!(!room(state, MAX_STORE_BYTES - 9));
+    }
+
+    #[test]
+    fn hand_over_moves_renames_on_collision_and_keeps_shared_copies() {
+        let (d, s) = setup();
+        let state = d.path();
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let f = stage(state, &src_with(state, "report.pdf", b"pdf"), None).unwrap();
+        assert!(have(state, &f));
+        assert!(!have(
+            state,
+            &FileRef {
+                size: 4,
+                ..f.clone()
+            }
+        ));
+        let now = crate::daemon::ipc::now() as i64;
+        // Two messages from a teammate (so no local send keeps a copy), both still waiting.
+        let theirs = |id: &str| {
+            let mut m = put(&s, id, "aaaaaaaaaaaa/spark", &[&f], now);
+            s.conn()
+                .execute(
+                    "UPDATE messages SET origin = 'net:bbbbbbbbbbbb' WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+            m.origin = Some("net:bbbbbbbbbbbb".into());
+            s.put_mailbox(&m.to_key, &m.id, now, i64::MAX).unwrap();
+            m
+        };
+        let (m1, m2) = (theirs("m1"), theirs("m2"));
+        std::fs::write(out.join("report.pdf"), b"mine").unwrap();
+        s.conn()
+            .execute("DELETE FROM mailbox WHERE message_id = 'm1'", [])
+            .unwrap();
+        let v = hand_over(&s, state, &m1, Some(out)).unwrap();
+        assert_eq!(v[0]["path"], out.join("report (2).pdf").to_str().unwrap());
+        assert_eq!(
+            (v[0]["name"].as_str(), v[0]["size"].as_u64()),
+            (Some("report.pdf"), Some(3))
+        );
+        assert_eq!(v[0]["sha256"], f.sha256);
+        assert_eq!(std::fs::read(out.join("report (2).pdf")).unwrap(), b"pdf");
+        assert_eq!(std::fs::read(out.join("report.pdf")).unwrap(), b"mine");
+        assert!(dir(state).join(&f.sha256).exists(), "m2 still needs it");
+        // Once m2's mailbox row is gone, its hand_over moves the store copy away.
+        s.conn()
+            .execute("DELETE FROM mailbox WHERE message_id = 'm2'", [])
+            .unwrap();
+        let v = hand_over(&s, state, &m2, Some(out)).unwrap();
+        assert_eq!(v[0]["path"], out.join("report (3).pdf").to_str().unwrap());
+        assert!(!dir(state).join(&f.sha256).exists());
+        #[cfg(target_os = "macos")]
+        {
+            let o = std::process::Command::new("xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(out.join("report (3).pdf"))
+                .output()
+                .unwrap();
+            let q = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                q.starts_with("0081;") && q.trim_end().ends_with(";Lightbulb;"),
+                "{q}"
+            );
+        }
+        // Without `files_to`, the store path (nothing moves).
+        let g = stage(state, &src_with(state, "g.txt", b"g"), None).unwrap();
+        let m3 = put(&s, "m3", "aaaaaaaaaaaa/spark", &[&g], now);
+        let v = hand_over(&s, state, &m3, None).unwrap();
+        assert_eq!(v[0]["path"], dir(state).join(&g.sha256).to_str().unwrap());
+        assert!(dir(state).join(&g.sha256).exists());
+    }
+
+    #[test]
+    fn hand_over_copies_while_a_local_send_to_a_teammate_lists_the_sha() {
+        let (d, s) = setup();
+        let state = d.path();
+        let out = tempfile::tempdir().unwrap();
+        let f = stage(state, &src_with(state, "a.txt", b"a"), None).unwrap();
+        let now = crate::daemon::ipc::now() as i64;
+        let mine = put(&s, "m1", "aaaaaaaaaaaa/spark", &[&f], now);
+        put(&s, "t1", "bbbbbbbbbbbb/spark", &[&f], now);
+        hand_over(&s, state, &mine, Some(out.path())).unwrap();
+        assert!(
+            dir(state).join(&f.sha256).exists(),
+            "the teammate may still fetch it"
+        );
+    }
+
+    #[test]
+    fn hand_over_never_writes_through_a_symlink() {
+        let (d, s) = setup();
+        let state = d.path();
+        let out = tempfile::tempdir().unwrap();
+        let victim = state.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, out.path().join("x.txt")).unwrap();
+        let f = stage(state, &src_with(state, "x.txt", b"x"), None).unwrap();
+        let m = put(&s, "m1", "aaaaaaaaaaaa/spark", &[&f], 1);
+        let v = hand_over(&s, state, &m, Some(out.path())).unwrap();
+        assert_eq!(v[0]["path"], out.path().join("x (2).txt").to_str().unwrap());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn gc_keeps_referenced_and_young_files() {
+        let (d, s) = setup();
+        let state = d.path();
+        let now = crate::daemon::ipc::now() as i64;
+        let stage_one = |body: &[u8]| stage(state, &src_with(state, "f", body), None).unwrap();
+        let (kept, young, old, waiting) = (
+            stage_one(b"1"),
+            stage_one(b"2"),
+            stage_one(b"3"),
+            stage_one(b"4"),
+        );
+        let tmp = dir(state).join("x.tmp");
+        std::fs::write(&tmp, b"t").unwrap();
+        let two_hours_ago = |p: &Path| {
+            let t = libc::timeval {
+                tv_sec: (now - 7_200) as libc::time_t,
+                tv_usec: 0,
+            };
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::utimes(c.as_ptr(), [t, t].as_ptr()) }, 0);
+        };
+        for f in [&kept, &old, &waiting] {
+            two_hours_ago(&dir(state).join(&f.sha256));
+        }
+        two_hours_ago(&tmp);
+        // Sent recently; and one long ago but still in a mailbox.
+        put(&s, "m1", "aaaaaaaaaaaa/spark", &[&kept], now);
+        let w = put(&s, "m2", "aaaaaaaaaaaa/spark", &[&waiting], 1);
+        s.put_mailbox(&w.to_key, &w.id, 1, i64::MAX).unwrap();
+        assert_eq!(gc(&s, state, now).unwrap(), 2);
+        let there = |f: &FileRef| dir(state).join(&f.sha256).exists();
+        assert!(there(&kept) && there(&young) && there(&waiting));
+        assert!(!there(&old) && !tmp.exists());
+        // Past `HOLD_S`, the sent one goes too (and the young one is old by then).
+        assert_eq!(gc(&s, state, now + mail::HOLD_S as i64 + 1).unwrap(), 2);
+        assert!(!there(&kept) && !there(&young) && there(&waiting));
+    }
+
+    #[test]
+    fn may_serve_only_to_the_member_it_was_sent_to() {
+        let (_d, s) = setup();
+        let f = ok_ref();
+        let sha = f.sha256.clone();
+        let now = 1_000;
+        put(&s, "m1", "bbbbbbbbbbbb/spark", &[&f], now);
+        assert!(may_serve(&s, "bbbbbbbbbbbb", &sha, now).unwrap());
+        assert!(!may_serve(&s, "cccccccccccc", &sha, now).unwrap());
+        assert!(!may_serve(&s, "bbbbbbbbbbbb", &sha, now + mail::HOLD_S as i64 + 1).unwrap());
+        assert!(!may_serve(&s, "bbbbbbbbbbbb", &"c".repeat(64), now).unwrap());
+        assert!(
+            !may_serve(&s, "bbbbbbbbbbbb", "%", now).unwrap(),
+            "no LIKE pattern"
+        );
+        // A message that arrived from a teammate is not ours to serve.
+        s.conn()
+            .execute("UPDATE messages SET origin = 'net:bbbbbbbbbbbb'", [])
+            .unwrap();
+        assert!(!may_serve(&s, "bbbbbbbbbbbb", &sha, now).unwrap());
+    }
+
+    #[test]
+    fn a_message_without_files_stores_null() {
+        let (_d, s) = setup();
+        put(&s, "m1", "b/spark", &[], 1);
+        let raw: Option<String> = s
+            .conn()
+            .query_row("SELECT files FROM messages WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, None);
+        let f = ok_ref();
+        put(&s, "m2", "b/spark", &[&f], 1);
+        assert_eq!(s.message("m2").unwrap().unwrap().files, vec![f.wire()]);
+    }
+}

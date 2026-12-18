@@ -509,6 +509,8 @@ pub struct Prepared {
     pub sig: Option<String>,
     /// The `sent_at` that `sig` covers (the sender's stamp).
     pub signed_at: Option<i64>,
+    /// Its files (`files::FileRef::wire`): only to a Spark address (`files::check`).
+    pub files: Vec<String>,
 }
 
 /// What `prepare` decided.
@@ -547,6 +549,7 @@ impl From<&Prepared> for Message {
             meta: p.meta.clone(),
             sig: p.sig.clone(),
             signed_at: p.signed_at,
+            files: p.files.clone(),
         }
     }
 }
@@ -564,7 +567,7 @@ impl From<&Prepared> for Frame {
             thread: Some(p.thread.clone()),
             hops: u32::try_from(p.hops).unwrap_or(u32::MAX),
             body: p.text.clone(),
-            files: vec![],
+            files: p.files.clone(),
             sent_at: p.sent_at,
             meta: p.meta.clone(),
             a2a: None,
@@ -919,6 +922,7 @@ pub fn prepare(
         sent_at: now as i64,
         sig: None,
         signed_at: None,
+        files: vec![],
     }))
 }
 
@@ -954,7 +958,8 @@ fn answered(store: &Store, p: &Prepared) -> Result<()> {
 }
 
 /// Stores `p` (from `origin`) in its recipient's mailbox, `stored` (`expires_for`); with
-/// `mark_reply_read`, the message it answers is read. The caller holds a transaction.
+/// `mark_reply_read`, the message it answers is read. One with files gets no mailbox row here:
+/// `spark::release` puts it there once its files are. The caller holds a transaction.
 pub(crate) fn record(
     store: &Store,
     p: &Prepared,
@@ -962,8 +967,10 @@ pub(crate) fn record(
     mark_reply_read: bool,
 ) -> Result<()> {
     put(store, p, origin, State::Stored)?;
-    let expires = expires_for(&p.to.0, p.sent_at);
-    store.put_mailbox(&p.to.0, &p.message_id, p.sent_at, expires)?;
+    if p.files.is_empty() {
+        let expires = expires_for(&p.to.0, p.sent_at);
+        store.put_mailbox(&p.to.0, &p.message_id, p.sent_at, expires)?;
+    }
     if mark_reply_read {
         answered(store, p)?;
     }
@@ -1019,7 +1026,7 @@ pub fn send(
 /// What member `peer`'s envelope `env` becomes on this computer (member prefix `me`), checked
 /// in this order: a `from` outside `peer`'s prefix is dropped unanswered (`Err`); a `sig` that
 /// is not `peer`'s over `raw` (the frame's JSON as received; `env` re-serialized when `None`)
-/// is `bad_request`; an `a2a` (an older build's A2A Message) is `unsupported`; a `kind` outside `KINDS` (`message`, `assign`, `result`, `cancel`, `progress`; the `app_*` kinds never reach here: `net::receive` drops them), any `files`, a body over `MAX_TEXT`, or a malformed id, `thread` or `request_id`
+/// is `bad_request`; an `a2a` (an older build's A2A Message) is `unsupported`; a `kind` outside `KINDS` (`message`, `assign`, `result`, `cancel`, `progress`; the `app_*` kinds never reach here: `net::receive` drops them), `files` that fail `files::check`, a body over `MAX_TEXT`, or a malformed id, `thread` or `request_id`
 /// is `unsupported`; a `to` that is not one address is `policy`, one under another prefix
 /// `not_member`; a `to` of the form `<member>/<provider>:new` is `no_worker` (this build starts
 /// no workers); an envelope seen before gets the state it has now and is not delivered again;
@@ -1027,7 +1034,8 @@ pub fn send(
 /// rules fail (`check_kind`, with `reply_to` resolved to the stored message) is refused with
 /// its reason; `hops` at
 /// `MAX_HOPS` or more, or below one past a message of ours it answers (`hops_ok`), or the
-/// `LOOP_LIMIT`th send in `LOOP_WINDOW_S` from one member to `to`, is `loop`; then
+/// `LOOP_LIMIT`th send in `LOOP_WINDOW_S` from one member to `to`, is `loop`; files past
+/// `files::room` are `busy`; then
 /// stored for `to` with origin `net:<peer short>`, timed by its arrival (`now`), and
 /// remembered in `seen_ids`. (No one holds a member's message: membership is the gate.)
 #[allow(clippy::too_many_arguments)]
@@ -1081,8 +1089,10 @@ pub fn receive(
             return refused("bad_request");
         }
     }
+    let Ok(refs) = crate::files::check(files, to, kind) else {
+        return refused("unsupported");
+    };
     if !KINDS.contains(&kind.as_str())
-        || !files.is_empty()
         || body.len() > MAX_TEXT
         || !sessions::word(request_id, MAX_REQUEST_ID)
         || !ulid(id)
@@ -1164,6 +1174,9 @@ pub fn receive(
     {
         return looped(RATE);
     }
+    if !refs.is_empty() && !crate::files::room(store.dir(), refs.iter().map(|f| f.size).sum()) {
+        return refused("busy");
+    }
     // Not in my own roster (removed): nothing here is mine to accept. Every member of the
     // network is trusted: membership is the gate.
     if roster.by_short(me).is_none() {
@@ -1183,6 +1196,7 @@ pub fn receive(
         sent_at: now as i64,
         sig: sig.clone(),
         signed_at: sig.as_ref().map(|_| *sent_at),
+        files: refs.iter().map(crate::files::FileRef::wire).collect(),
     };
     let tx = store.conn().unchecked_transaction()?;
     // A cancel reaches the worker module only for an assignment to a fresh worker.
@@ -1333,6 +1347,7 @@ fn close_assignment(
         sent_at: now as i64,
         sig: None,
         signed_at: None,
+        files: vec![],
     };
     // One transaction each: an assignment that cannot be closed never stops the others.
     let stored = (|| -> Result<()> {

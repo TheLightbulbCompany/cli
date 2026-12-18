@@ -1278,7 +1278,14 @@ impl Net {
 /// One whose `from` is not the member's own is dropped unanswered.
 /// An `app_*` envelope (the retired relay of a hosted app's call) is dropped unanswered.
 fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx: &Tx) {
-    let Frame::Envelope { id, to, kind, .. } = env else {
+    let Frame::Envelope {
+        id,
+        to,
+        kind,
+        files,
+        ..
+    } = env
+    else {
         return;
     };
     if kind.starts_with("app_") {
@@ -1317,7 +1324,7 @@ fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx:
             state,
             reason,
             limit,
-            fresh: _,
+            fresh,
             taken,
             cancelled,
         }) => {
@@ -1346,6 +1353,11 @@ fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx:
                     if let Err(e) = workers::cancel(d, &assign, &by) {
                         eprintln!("net: cancel for {assign}: {e}");
                     }
+                }
+                // Mail with files has no mailbox row yet (`mail::record`).
+                _ if state == State::Stored && fresh && !files.is_empty() => {
+                    drop((store, team));
+                    spark::release(d, id);
                 }
                 _ if state == State::Stored => {
                     drop((store, team));

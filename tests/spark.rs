@@ -324,3 +324,149 @@ fn only_the_first_result_to_an_assign_passes_the_rate_limit() {
     assert_ne!(send(0), "refused");
     assert_eq!(send(1), "refused");
 }
+
+/// A file `name` holding `body` in `e`'s home (a person's file, outside the state dir).
+fn file_in(e: &Env, name: &str, body: &[u8]) -> String {
+    let p = e.home.path().join(name);
+    std::fs::write(&p, body).unwrap();
+    p.to_str().unwrap().into()
+}
+
+/// What `e`'s store holds under `<state>/files`.
+fn staged(e: &Env) -> usize {
+    std::fs::read_dir(e.state.path().join("files")).map_or(0, |d| d.count())
+}
+
+#[test]
+fn a_local_send_with_files_to_own_spark_hands_them_over_on_inbox() {
+    let e = Env::new();
+    e.daemon(false, "", &[]);
+    register(&e);
+    let p = file_in(&e, "notes.txt", b"hello");
+    let r = person(
+        &e,
+        json!({"id":1,"op":"send","from":"terminal","to":"spark","kind":"assign",
+        "text":"read this","done_when":"Say what it says","request_id":"f1","files":[{"path":p}]}),
+    );
+    assert_eq!(r["receipt"]["state"], "stored", "{r}");
+    let out = tempfile::tempdir().unwrap();
+    let out = out.path().to_str().unwrap();
+    let got = person(
+        &e,
+        json!({"id":1,"op":"inbox","key":"spark","files_to":out}),
+    );
+    let f = got["messages"][0]["files"][0].clone();
+    assert_eq!(
+        std::fs::read(f["path"].as_str().unwrap()).unwrap(),
+        b"hello",
+        "{got}"
+    );
+    assert_eq!(f["name"], "notes.txt");
+    assert_eq!(
+        (f["size"].as_u64(), f["sha256"].as_str().map(str::len)),
+        (Some(5), Some(64))
+    );
+    // Handed over: the store copy moved out.
+    assert_eq!(staged(&e), 0);
+}
+
+#[test]
+fn a_bad_file_or_files_to_is_bad_request() {
+    let e = Env::new();
+    e.daemon(false, "", &[]);
+    register(&e);
+    let missing = e.home.path().join("missing").to_str().unwrap().to_string();
+    let r = person(
+        &e,
+        json!({"id":1,"op":"send","from":"terminal","to":"spark","kind":"assign",
+        "text":"x","done_when":"y","request_id":"f1","files":[{"path":missing}]}),
+    );
+    assert_eq!(
+        (r["reason"].as_str(), r["file"].as_str()),
+        (Some("bad_file"), Some(missing.as_str())),
+        "{r}"
+    );
+    let r = person(
+        &e,
+        json!({"id":1,"op":"inbox","key":"spark","files_to":"relative"}),
+    );
+    assert_eq!(r["error"], "bad_request", "{r}");
+}
+
+#[test]
+fn files_to_a_coding_session_are_refused_unsupported() {
+    let e = Env::new();
+    e.daemon(false, "", &[]);
+    let p = file_in(&e, "notes.txt", b"hello");
+    let r = person(
+        &e,
+        json!({"id":1,"op":"send","from":"terminal","to":format!("{}/codex:x", e.short()),"text":"see",
+        "request_id":"f1","files":[{"path":p}]}),
+    );
+    assert_eq!(r["receipt"]["reason"], "unsupported", "{r}");
+    assert_eq!(staged(&e), 0);
+}
+
+#[test]
+fn eleven_files_are_refused_unsupported() {
+    let e = Env::new();
+    e.daemon(false, "", &[]);
+    register(&e);
+    let p = file_in(&e, "notes.txt", b"hello");
+    let files: Vec<Value> = (0..11).map(|_| json!({"path":p})).collect();
+    let r = person(
+        &e,
+        json!({"id":1,"op":"send","from":"terminal","to":"spark","kind":"assign",
+        "text":"x","done_when":"y","request_id":"f1","files":files}),
+    );
+    assert_eq!(r["receipt"]["reason"], "unsupported", "{r}");
+    assert_eq!(staged(&e), 0);
+}
+
+#[test]
+fn files_on_a_progress_are_refused_unsupported() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    ask(&a, &b, "r1");
+    let m = take_spark(&a);
+    let p = file_in(&a, "notes.txt", b"hello");
+    let r = person(
+        &a,
+        json!({"id":1,"op":"send","from":"spark","reply_to":m["request_id"],"kind":"progress",
+        "text":"half way","request_id":"p1","files":[{"path":p}]}),
+    );
+    assert_eq!(r["receipt"]["reason"], "unsupported", "{r}");
+    assert_eq!(staged(&a), 0);
+}
+
+#[test]
+fn files_from_an_agent_are_not_a_person() {
+    let a = pinned();
+    let p = file_in(&a, "notes.txt", b"hello");
+    let r = a.ask(
+        json!({"id":1,"op":"send","from":"desk","to":"spark","kind":"assign","text":"x",
+        "done_when":"y","request_id":"f1","files":[{"path":p}]}),
+    );
+    assert_eq!(r["reason"], "not_a_person", "{r}");
+    assert_eq!(staged(&a), 0);
+}
+
+#[test]
+fn files_past_the_store_cap_are_refused_busy() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    let dir = a.state.path().join("files");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::File::create(dir.join("f".repeat(64)))
+        .unwrap()
+        .set_len(lightbulb::files::MAX_STORE_BYTES)
+        .unwrap();
+    let p = file_in(&b, "ten.txt", b"0123456789");
+    let r = person(
+        &b,
+        json!({"id":1,"op":"send","from":"spark","to":spark(&a),"kind":"assign","text":"x",
+        "done_when":"y","request_id":"f1","files":[{"path":p}],"wait":true}),
+    );
+    until(10, "refused", || b.state(&spark(&b), "f1") == "refused");
+    assert_eq!(b.receipt(&spark(&b), "f1")["reason"], "busy", "{r}");
+}

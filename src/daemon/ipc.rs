@@ -4,7 +4,7 @@ use super::Daemon;
 use crate::agents::listing::{self, Listed};
 use crate::sessions::{self, Key};
 use crate::store;
-use crate::{doing, frame, label, mail, outbox, presence, spark};
+use crate::{doing, files, frame, label, mail, outbox, presence, spark};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -298,13 +298,21 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
         "send" if body["from"].as_str().is_some_and(mail::is_person) && !caller.is_person() => {
             refused(id, "not_a_person")
         }
-        "send" => match send(id, body, daemon, caller) {
-            Ok((from, r)) => {
-                let r = finish(daemon, &from, r, body["wait"] == true).await;
-                Response::ok(id, json!({ "receipt": r }))
+        // Files come only from a person, staged before anything is locked.
+        "send" if !body["files"].is_null() && !caller.is_person() => refused(id, "not_a_person"),
+        "send" => {
+            let staged = match stage_files(id, body, daemon).await {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+            match send(id, body, daemon, caller, staged) {
+                Ok((from, r)) => {
+                    let r = finish(daemon, &from, r, body["wait"] == true).await;
+                    Response::ok(id, json!({ "receipt": r }))
+                }
+                Err(r) => r,
             }
-            Err(r) => r,
-        },
+        }
         "receipt" => match (body["from"].as_str(), body["request_id"].as_str()) {
             (Some(from), Some(rid)) => {
                 let from = Key(from.into());
@@ -1774,11 +1782,14 @@ pub fn now() -> u64 {
 /// Mail for a session here is stored, then pushed into a Claude or Codex session
 /// (`super::deliver`) if its tier is `push`; mail under another member's prefix goes to the
 /// outbox (`queued`, `where` that member's computer), `not_member` for a prefix no member has.
+/// `staged` are its files' refs (`stage_files`); `None`, or files `files::check` refuses for
+/// where the message goes, are refused `unsupported`.
 pub(crate) fn send(
     id: u64,
     body: &Value,
     daemon: &Arc<Daemon>,
     caller: Caller,
+    staged: Option<Vec<String>>,
 ) -> Result<(Key, mail::Receipt), Response> {
     let (Some(from), Some(text), Some(rid)) = (
         body["from"].as_str(),
@@ -1859,14 +1870,79 @@ pub(crate) fn send(
         meta,
         now(),
     );
-    let p = match prepared.map_err(internal)? {
+    let mut p = match prepared.map_err(internal)? {
         mail::Prep::Go(p) => p,
         mail::Prep::Done(r) => return Ok((from, r)),
     };
+    match staged.filter(|f| files::check(f, &p.to.0, &p.kind).is_ok()) {
+        Some(f) => p.files = f,
+        None => {
+            let r = mail::refuse(store.conn(), &from, rid, "unsupported", None, now());
+            return Ok((from, r.map_err(internal)?));
+        }
+    }
     match dispatch_locked(daemon, team, store, &p, mail::Origin::Local) {
         Ok(r) => Ok((from, r)),
         Err(Failed::NotMember) => Err(Response::err(id, super::net_ops::NOT_MEMBER)),
         Err(Failed::Internal(_)) => Err(Response::err(id, INTERNAL)),
+    }
+}
+
+/// `send`'s `files` (`[{path, name?}]`, absolute paths), staged (`files::stage`) off the async
+/// threads: their refs. `None` (refused `unsupported`, nothing read) for more than
+/// `files::MAX_FILES`, a kind other than `assign` or `result`, or a `to` that is no Spark
+/// address; `bad_request` with reason `bad_file` and `file` for one that cannot be staged.
+async fn stage_files(
+    id: u64,
+    body: &Value,
+    daemon: &Daemon,
+) -> Result<Option<Vec<String>>, Response> {
+    let list = match &body["files"] {
+        Value::Null => return Ok(Some(vec![])),
+        Value::Array(l) if l.is_empty() => return Ok(Some(vec![])),
+        Value::Array(l) => l,
+        _ => return Err(Response::err(id, BAD_REQUEST)),
+    };
+    let mut wanted = vec![];
+    for f in list {
+        match (f["path"].as_str(), &f["name"]) {
+            (Some(p), Value::Null) => wanted.push((std::path::PathBuf::from(p), None)),
+            (Some(p), Value::String(n)) => wanted.push((p.into(), Some(n.clone()))),
+            _ => return Err(Response::err(id, BAD_REQUEST)),
+        }
+    }
+    let kind = body["kind"].as_str().unwrap_or("message");
+    let to_spark = body["to"]
+        .as_str()
+        .and_then(|t| sessions::qualify(&daemon.identity.short, t))
+        .is_none_or(|t| spark::is_spark(&t));
+    if wanted.len() > files::MAX_FILES || !matches!(kind, "assign" | "result") || !to_spark {
+        return Ok(None);
+    }
+    let state = daemon.dir.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        wanted
+            .into_iter()
+            .map(|(p, name)| {
+                let f = p
+                    .is_absolute()
+                    .then(|| files::stage(&state, &p, name.as_deref()));
+                match f {
+                    Some(Ok(f)) => Ok(f.wire()),
+                    _ => Err(p),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await;
+    match staged {
+        Ok(Ok(refs)) => Ok(Some(refs)),
+        Ok(Err(p)) => Err(Response::err_with(
+            id,
+            BAD_REQUEST,
+            json!({ "reason": "bad_file", "file": p }),
+        )),
+        Err(_) => Err(Response::err(id, INTERNAL)),
     }
 }
 
@@ -1937,8 +2013,11 @@ fn dispatch_locked(
     drop(team);
     let sent = mail::store_local_from(&store, p, origin).map_err(internal)?;
     drop(store);
-    if sent.state == mail::State::Stored {
-        stored(daemon, &p.to);
+    match sent.state {
+        // Mail with files has no mailbox row yet (`mail::record`).
+        mail::State::Stored if !p.files.is_empty() => spark::release(daemon, &p.message_id),
+        mail::State::Stored => stored(daemon, &p.to),
+        _ => {}
     }
     Ok(sent)
 }
@@ -2189,6 +2268,30 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
         .collect()
 }
 
+/// Adds `files` (`files::hand_over`) to the record of each of `taken` that has any. A
+/// destination that fails leaves them in the store (`path` there), so taken mail is never lost.
+fn hand_over(
+    daemon: &Daemon,
+    taken: &[store::Message],
+    records: &mut [Value],
+    files_to: Option<&std::path::Path>,
+) {
+    let store = daemon.store.lock().unwrap();
+    for (m, r) in taken
+        .iter()
+        .zip(records)
+        .filter(|(m, _)| !m.files.is_empty())
+    {
+        // ponytail: copies under the store lock (at most 10 x 100 MiB); move it off the lock if
+        // that ever stalls the daemon.
+        let got = files::hand_over(&store, &daemon.dir, m, files_to).or_else(|e| {
+            eprintln!("ipc: hand over {}: {e}", m.id);
+            files::hand_over(&store, &daemon.dir, m, None)
+        });
+        r["files"] = got.map(Value::from).unwrap_or_default();
+    }
+}
+
 /// For a hook that hands mail over only once it is in the session (OpenCode's plugin):
 /// `inbox.peek {key, caller}` -> `{messages}` (`records`), left waiting; `inbox.ack {key,
 /// caller, ids}` -> `{acked}` takes those messages from `key`'s mailbox, so delivers them (an
@@ -2237,8 +2340,10 @@ async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Cal
     Response::ok(id, json!({ "acked": acked }))
 }
 
-/// `inbox {key, wait_secs?}` -> `{messages}` (`records`): takes (and so delivers) what waits for `key`;
-/// with `wait_secs` (at most 600) it first waits for something to arrive. Only
+/// `inbox {key, wait_secs?, files_to?}` -> `{messages}` (`records`): takes (and so delivers) what
+/// waits for `key`; with `wait_secs` (at most 600) it first waits for something to arrive. A
+/// message with files gains `files` (`files::hand_over`, into `files_to`, an absolute path to an
+/// existing directory, else left in the store). Only
 /// the peer that `owns` the key (a `caller`, if sent, in the peer's chain) may take it
 /// (`bad_request`, reason `not_owner`, otherwise).
 async fn inbox(
@@ -2263,6 +2368,13 @@ async fn inbox(
         None | Some(Value::Null) => 0,
         Some(v) => match v.as_u64() {
             Some(w) if w <= 600 => w,
+            _ => return Response::err(id, BAD_REQUEST),
+        },
+    };
+    let files_to = match body.get("files_to") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str().map(std::path::Path::new) {
+            Some(p) if p.is_absolute() && p.is_dir() => Some(p),
             _ => return Response::err(id, BAD_REQUEST),
         },
     };
@@ -2316,7 +2428,8 @@ async fn inbox(
             Ok(m) if !m.is_empty() => {
                 // Their `delivered` goes to the senders now (`Net::flush_loop`).
                 daemon.peers.outbox.notify_one();
-                let messages = records(daemon, &m);
+                let mut messages = records(daemon, &m);
+                hand_over(daemon, &m, &mut messages, files_to);
                 return Response::ok(id, json!({ "messages": messages }));
             }
             Ok(_) => {}
