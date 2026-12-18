@@ -29,10 +29,14 @@ pub fn classify(path: &Path) -> Option<&'static str> {
         "codex" => Some("codex"),
         "cursor-agent" => Some("cursor"),
         "grok" | "grok-native" => Some("grok"),
+        // Spark's helper that wraps its brain's shell commands (11 bytes, fits Linux's `comm`).
+        "spark-agent" => Some("spark"),
         // The npm install's native binary is `.../opencode-ai/bin/opencode.exe`, on macOS too.
         "opencode" | "opencode.exe" => Some("opencode"),
         // Cursor's CLI runs as `.../cursor-agent/versions/<v>/node`.
         "node" if full.contains("/cursor-agent/") => Some("cursor"),
+        // The Agent SDK's bundled CLI, run by Spark's brain.
+        "node" if full.contains("/claude-agent-sdk/") => Some("claude"),
         // Claude's native binary is named by its version: `.../claude/versions/2.1.307`.
         _ if full.contains("/claude/versions/") => Some("claude"),
         _ if full.contains("/app-server-daemon/") => Some("codex"),
@@ -198,6 +202,12 @@ mod tests {
                 Some("opencode"),
             ),
             ("/Users/u/.opencode/bin/opencode", Some("opencode")),
+            ("/Applications/Spark.app/Contents/Helpers/spark-agent", Some("spark")),
+            (
+                "/Applications/Spark.app/Contents/Resources/app/node_modules/@anthropic-ai/claude-agent-sdk/vendor/node",
+                Some("claude"),
+            ),
+            ("/Applications/Spark.app/Contents/MacOS/Spark", None),
             ("/bin/zsh", None),
             ("/usr/bin/python3", None),
             ("/Applications/Cursor.app/Contents/MacOS/Cursor", None),

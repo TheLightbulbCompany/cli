@@ -754,6 +754,29 @@ mod tests {
         claude.wait().unwrap();
     }
 
+    #[test]
+    fn a_spark_agent_above_is_no_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("spark-agent");
+        std::fs::copy(std::env::current_exe().unwrap(), &agent).unwrap();
+        let (mut spark, child) = child_of(
+            &agent,
+            &[
+                "--exact",
+                "daemon::net_ops::tests::sleep_under_me",
+                "--ignored",
+                "--nocapture",
+            ],
+        );
+        assert_eq!(
+            caller::classify(&os::parent(child).unwrap().executable),
+            Some("spark")
+        );
+        assert!(!no_agent(caller::ancestors_pinned(child, None)));
+        kill(child);
+        spark.wait().unwrap();
+    }
+
     /// A same-uid process that made itself non-dumpable (`cua-spacesd`) hides its `exe`: it is
     /// named instead, so its step resolves (not an agent), and the same process installed as
     /// `claude` is still caught by that name.
