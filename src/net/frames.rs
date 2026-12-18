@@ -700,7 +700,7 @@ mod tests {
         assert!(REASONS.contains(&"busy") && REASONS.contains(&"cancelled"));
         assert_eq!(
             crate::mail::KINDS,
-            ["message", "assign", "result", "cancel"]
+            ["message", "assign", "result", "cancel", "progress"]
         );
     }
 

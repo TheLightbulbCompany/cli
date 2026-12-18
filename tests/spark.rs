@@ -223,3 +223,63 @@ fn an_assign_from_this_computer_is_taken_the_same_way() {
     assert_eq!(send("r2")["state"], "stored");
     assert_eq!(take_spark(&a)["request_id"], "r2");
 }
+
+/// `a`'s Spark answers the assign it took, with a progress line (`rid` names the line).
+fn progress(a: &Env, to: &Value, rid: &str) -> Value {
+    person(
+        a,
+        json!({"id":1,"op":"send","from":"spark","reply_to":to,"kind":"progress",
+        "text":"Waiting on Aden for one step","request_id":rid}),
+    )
+}
+
+#[test]
+fn a_progress_reaches_the_askers_spark_and_leaves_the_request_open() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    register(&b);
+    ask(&a, &b, "r1");
+    let m = take_spark(&a);
+    assert_eq!(progress(&a, &m["request_id"], "p1")["ok"], true);
+    let got = take_spark(&b);
+    // `reply_to` is the assign's message id, which also starts its thread.
+    assert_eq!(
+        (got["kind"].as_str(), got["text"].as_str()),
+        (Some("progress"), Some("Waiting on Aden for one step")),
+        "{got}"
+    );
+    assert!(
+        got["reply_to"].is_string() && got["reply_to"] == got["thread"],
+        "{got}"
+    );
+    // The answer still lands.
+    person(
+        &a,
+        json!({"id":2,"op":"send","from":"spark","reply_to":"r1","kind":"result",
+        "status":"done","text":"ok","request_id":"res1"}),
+    );
+    assert_eq!(take_spark(&b)["kind"], "result");
+}
+
+#[test]
+fn the_thirteenth_progress_in_ten_minutes_is_refused_by_the_rate_limit() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    register(&b);
+    ask(&a, &b, "r1");
+    let m = take_spark(&a);
+    for i in 0..12 {
+        let r = progress(&a, &m["request_id"], &format!("p{i}"));
+        assert!(r["receipt"]["state"] != "refused", "{i}: {r}");
+    }
+    let r = progress(&a, &m["request_id"], "p12");
+    assert_eq!(
+        (
+            r["receipt"]["state"].as_str(),
+            r["receipt"]["reason"].as_str(),
+            r["receipt"]["limit"].as_str()
+        ),
+        (Some("refused"), Some("loop"), Some("rate")),
+        "{r}"
+    );
+}

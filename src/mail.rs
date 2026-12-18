@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The kinds an envelope may carry.
-pub const KINDS: [&str; 4] = ["message", "assign", "result", "cancel"];
+pub const KINDS: [&str; 5] = ["message", "assign", "result", "cancel", "progress"];
 
 pub const LOOP_LIMIT: u32 = 12;
 /// Half-open: a send counts while `sent_at > now - LOOP_WINDOW_S`, so one sent at T stops counting at T + 600.
@@ -681,8 +681,26 @@ pub(crate) fn check_kind(
             Ok(())
         }
         "cancel" => Err("policy"),
+        // A Spark tells its asker how a request is going: no terms, text checked by
+        // `progress_text_ok` where the text is known.
+        "progress" => {
+            let asked =
+                parent.is_some_and(|p| p.kind == "assign" && p.from_key == to && p.to_key == from);
+            if !(crate::spark::is_spark(from) && crate::spark::is_spark(to) && asked) {
+                Err("policy")
+            } else if meta.is_empty() {
+                Ok(())
+            } else {
+                Err("bad_request")
+            }
+        }
         _ => Err("unsupported"),
     }
+}
+
+/// Whether `text` suits a `progress` line: 1..=500 characters.
+pub(crate) fn progress_text_ok(text: &str) -> bool {
+    (1..=500).contains(&text.chars().count())
 }
 
 /// Decides `from`'s message `request_id` before anything is stored: `Done` with the receipt
@@ -822,10 +840,17 @@ pub fn prepare(
     if let Err(reason) = check_kind(kind, &meta, parent.as_ref(), &from.0, &to.0) {
         return refused(reason);
     }
+    if kind == "progress" && !progress_text_ok(text) {
+        return refused("bad_request");
+    }
 
     let id = ulid::Ulid::generate().to_string();
     let (thread, hops) = match &parent {
-        Some(p) => (p.thread.clone().unwrap_or(p.id.clone()), p.hops + 1),
+        // A progress line is not an agent reply: it keeps its parent's hops.
+        Some(p) => (
+            p.thread.clone().unwrap_or(p.id.clone()),
+            p.hops + i64::from(kind != "progress"),
+        ),
         None => {
             // The trigger: the newest message delivered to `from` in the window. Hops carry on
             // from it even when the work is forwarded to a third session.
@@ -833,7 +858,7 @@ pub fn prepare(
                 .query_row(
                     &format!(
                         "SELECT m.id, m.thread, m.hops, m.from_key FROM messages m {MSG_RECEIPT} \
-                         WHERE m.to_key = ?1 AND m.kind NOT IN ('result', 'cancel') \
+                         WHERE m.to_key = ?1 AND m.kind NOT IN ('result', 'cancel', 'progress') \
                          AND r.state IN ('delivered', 'read') AND r.updated_at > ?2 \
                          ORDER BY r.updated_at DESC, m.rowid DESC LIMIT 1"
                     ),
@@ -852,7 +877,7 @@ pub fn prepare(
     };
     let person = is_person(&from.0);
     let hops = if person { 0 } else { hops };
-    if !hops_ok(hops, None, person) {
+    if kind != "progress" && !hops_ok(hops, None, person) {
         return looped(HOPS);
     }
     Ok(Prep::Go(Prepared {
@@ -969,7 +994,7 @@ pub fn send(
 /// What member `peer`'s envelope `env` becomes on this computer (member prefix `me`), checked
 /// in this order: a `from` outside `peer`'s prefix is dropped unanswered (`Err`); a `sig` that
 /// is not `peer`'s over `raw` (the frame's JSON as received; `env` re-serialized when `None`)
-/// is `bad_request`; an `a2a` (an older build's A2A Message) is `unsupported`; a `kind` outside `KINDS` (`message`, `assign`, `result`, `cancel`; the `app_*` kinds never reach here: `net::receive` drops them), any `files`, a body over `MAX_TEXT`, or a malformed id, `thread` or `request_id`
+/// is `bad_request`; an `a2a` (an older build's A2A Message) is `unsupported`; a `kind` outside `KINDS` (`message`, `assign`, `result`, `cancel`, `progress`; the `app_*` kinds never reach here: `net::receive` drops them), any `files`, a body over `MAX_TEXT`, or a malformed id, `thread` or `request_id`
 /// is `unsupported`; a `to` that is not one address is `policy`, one under another prefix
 /// `not_member`; a `to` of the form `<member>/<provider>:new` is `no_worker` (this build starts
 /// no workers); an envelope seen before gets the state it has now and is not delivered again;
@@ -1082,6 +1107,9 @@ pub fn receive(
     if let Err(reason) = check_kind(kind, meta, parent.as_ref(), from, to) {
         return refused(reason);
     }
+    if kind == "progress" && !progress_text_ok(body) {
+        return refused("bad_request");
+    }
     // A cancel reaches a session only for an assign it was handed: one held, declined or
     // expired never was, and its cancel would carry any text past the person's answer.
     if kind == "cancel" && !is_new_worker(to) {
@@ -1099,7 +1127,7 @@ pub fn receive(
     // sending daemon) starts again at 0.
     let floor = store.hop_floor([reply_to.as_deref(), thread.as_deref()])?;
     let hops = i64::from(*hops);
-    if !hops_ok(hops, floor, is_person(from)) {
+    if kind != "progress" && !hops_ok(hops, floor, is_person(from)) {
         return looped(HOPS);
     }
     let since = now.saturating_sub(LOOP_WINDOW_S) as i64;
@@ -1625,6 +1653,91 @@ mod tests {
                 headless: false,
             })
             .unwrap();
+    }
+
+    /// An assign `a/spark` -> `b/spark` (`hops` deep) stored as `p0`.
+    fn spark_assign(s: &Store, hops: i64) -> Message {
+        let m = Message {
+            id: ulid::Ulid::generate().to_string(),
+            request_id: "p0".into(),
+            from_key: "a/spark".into(),
+            to_key: "b/spark".into(),
+            kind: "assign".into(),
+            hops,
+            body: "x".into(),
+            sent_at: 1,
+            meta: terms("x", 100),
+            ..Default::default()
+        };
+        s.put_message(&m).unwrap();
+        m
+    }
+
+    #[test]
+    fn check_kind_progress_table() {
+        let (_d, s) = setup();
+        let parent = spark_assign(&s, 0);
+        let ok = |meta: &Meta, parent: &Message, from: &str, to: &str| {
+            check_kind("progress", meta, Some(parent), from, to)
+        };
+        let none = Meta::default();
+        assert_eq!(ok(&none, &parent, "b/spark", "a/spark"), Ok(()));
+        assert_eq!(ok(&none, &parent, "b/codex:x", "a/spark"), Err("policy"));
+        assert_eq!(ok(&none, &parent, "b/spark", "a/terminal"), Err("policy"));
+        let msg = Message {
+            kind: "message".into(),
+            ..parent.clone()
+        };
+        assert_eq!(ok(&none, &msg, "b/spark", "a/spark"), Err("policy"));
+        assert_eq!(
+            check_kind("progress", &none, None, "b/spark", "a/spark"),
+            Err("policy")
+        );
+        let done = Meta {
+            status: Some("done".into()),
+            ..Meta::default()
+        };
+        assert_eq!(ok(&done, &parent, "b/spark", "a/spark"), Err("bad_request"));
+    }
+
+    #[test]
+    fn progress_text_is_one_to_five_hundred_characters() {
+        assert!(progress_text_ok("Waiting on Aden for one step"));
+        assert!(progress_text_ok(&"é".repeat(500)));
+        assert!(!progress_text_ok(""));
+        assert!(!progress_text_ok(&"x".repeat(501)));
+    }
+
+    #[test]
+    fn a_progress_keeps_the_parents_hops_and_skips_the_hop_limit() {
+        let (_d, s) = setup();
+        spark_assign(&s, MAX_HOPS - 1);
+        let go = |rid: &str, kind: &str, text: &str| {
+            prepare(
+                &s,
+                &k("b/spark"),
+                None,
+                text,
+                rid,
+                Some("p0"),
+                kind,
+                Meta::default(),
+                5,
+            )
+            .unwrap()
+        };
+        let Prep::Go(p) = go("g1", "progress", "Waiting on Aden") else {
+            panic!("progress refused")
+        };
+        assert_eq!((p.kind.as_str(), p.hops), ("progress", MAX_HOPS - 1));
+        let Prep::Done(r) = go("g2", "result", "ok") else {
+            panic!("result went")
+        };
+        assert_eq!(r.limit.as_deref(), Some(HOPS));
+        let Prep::Done(r) = go("g3", "progress", "") else {
+            panic!("empty went")
+        };
+        assert_eq!(r.reason.as_deref(), Some("bad_request"));
     }
 
     fn k(s: &str) -> Key {
