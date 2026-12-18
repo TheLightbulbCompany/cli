@@ -2147,6 +2147,7 @@ pub fn daemon_uninstall() -> Result<i32> {
         eprintln!("{NO_SERVICE}");
         return Ok(2);
     }
+    require_person()?;
     let path = plist_path(&home()?);
     if use_launchctl() {
         let target = format!("gui/{}/{LABEL}", unsafe { libc::getuid() });
@@ -2360,6 +2361,10 @@ pub fn setup(
     }
     // Wired to the canonical copy, never to wherever this binary was built.
     let executable = executable.unwrap_or_else(|| canonical(&home));
+    if remove {
+        // Before the agent configs are stripped: the daemon stop that follows is person-only.
+        require_person()?;
+    }
     let report = setup::run(&home, &executable, server.as_deref(), remove);
     let files = |a: &setup::AgentReport| {
         if verbose {

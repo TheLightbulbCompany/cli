@@ -1261,6 +1261,10 @@ fn register(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
         Ok(Some(owner)) if owner != me && sessions::alive(owner.0, owner.1) => {
             return refused(id, "owned_by_live_process")
         }
+        // Naming the live owner's own pid is no proof either: the peer must be it or below it.
+        Ok(Some(owner)) if sessions::alive(owner.0, owner.1) && !in_chain(peer, owner) => {
+            return refused(id, "not_owner")
+        }
         Ok(_) => {}
         Err(_) => return Response::err(id, INTERNAL),
     }

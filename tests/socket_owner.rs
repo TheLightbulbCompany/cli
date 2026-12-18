@@ -110,3 +110,30 @@ fn shutdown_and_reload_from_an_agent_are_not_a_person() {
     }
     assert_eq!(person(&e, json!({"id":1,"op":"reload"}))["ok"], true);
 }
+
+#[test]
+fn register_naming_a_live_process_that_is_not_the_peers_is_refused() {
+    let e = Env::new();
+    e.daemon(false, "", &[]);
+    let (_sleep, other_key, sleep) = other(&e);
+    // No `caller`: the body's pid is all the daemon would go on, and it names the victim.
+    let r = e.ask(json!({"id":1,"op":"register","session":{"provider":"codex",
+        "conversation":"other","pid":sleep.pid,"birth_micros":sleep.birth_micros,
+        "cwd":"/elsewhere","title":"taken","headless":true}}));
+    assert_eq!(r["reason"], "not_owner", "{r}");
+    let row = e.ask(json!({"id":2,"op":"sessions"}));
+    let row = row["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == other_key.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(row["cwd"], "/tmp", "{row}");
+    // The owner's own process (here: this one, registered under its pid) may update its row.
+    let me = os::process(std::process::id()).unwrap();
+    let mine = e.register("mine", &me);
+    let r = e.ask(json!({"id":3,"op":"register","session":{"provider":"codex",
+        "conversation":"mine","pid":me.pid,"birth_micros":me.birth_micros,"cwd":"/tmp","title":"t"}}));
+    assert_eq!(r["key"], mine.as_str(), "{r}");
+}

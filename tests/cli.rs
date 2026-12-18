@@ -1415,6 +1415,59 @@ fn install_from_an_agent_changes_nothing() {
     assert!(e.cmd(&["who"]).output().unwrap().status.success());
 }
 
+/// Every file under `dir`, with its bytes.
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                // Lightbulb's own state (db, log, binaries) is not an agent's config.
+                if p.file_name().is_some_and(|n| n != ".lightbulb") {
+                    todo.push(p);
+                }
+            } else if let Ok(b) = std::fs::read(&p) {
+                all.insert(p, b);
+            }
+        }
+    }
+    all
+}
+
+/// `setup --remove` run by an agent is refused before it strips the agent configs.
+#[test]
+fn remove_from_an_agent_changes_nothing() {
+    let e = Env::new();
+    let o = e.person(&["setup"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let before = tree(e.home.path());
+    let birth = lightbulb::os::process(std::process::id())
+        .unwrap()
+        .birth_micros;
+    let pin = format!("{}:{birth}", std::process::id());
+    let o = e
+        .cmd(&["who"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let o = e
+        .cmd(&["setup", "--remove"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("Run this from your own terminal"),
+        "{}",
+        err(&o)
+    );
+    // The daemon's own files (db, log, socket) may change; the agents' configs may not.
+    let after = tree(e.home.path());
+    assert!(before == after, "an agent config changed");
+}
+
 #[test]
 fn the_command_is_lightbulb() {
     let e = Env::new();

@@ -1097,14 +1097,39 @@ fn a_hook_register_keeps_the_workers_title() {
         "{before:?}"
     );
     let conv = w.session.split_once(':').unwrap().1;
-    let r = p.b.ask(
-        json!({"id": 1, "op": "register", "session": {"provider": "claude",
-        "conversation": conv, "pid": before.pid, "birth_micros": before.birth_micros,
-        "cwd": before.cwd, "status": "idle"}}),
+    let register = || {
+        p.b.ask(
+            json!({"id": 1, "op": "register", "session": {"provider": "claude",
+            "conversation": conv, "pid": before.pid, "birth_micros": before.birth_micros,
+            "cwd": before.cwd, "status": "idle"}}),
+        )
+    };
+    // This process is no ancestor of the worker, so its claim to be the worker is refused.
+    assert_eq!(register()["reason"], "not_owner");
+    let same = p.b.store().session(&w.session).unwrap().unwrap();
+    assert_eq!(
+        (same.title, same.status),
+        (before.title.clone(), before.status.clone())
     );
+    // The worker's own hook is below it; here the worker is gone, so anyone may register.
+    let pid = before.pid.unwrap().to_string();
+    assert!(Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .unwrap()
+        .success());
+    until(10, "the worker's process is gone", || {
+        !Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success()
+    });
+    let r = register();
     assert_eq!(r["ok"], true, "{r}");
     let after = p.b.store().session(&w.session).unwrap().unwrap();
-    assert_eq!((after.title, after.status), (before.title, before.status));
+    // The title stays; the status is the daemon's own now that the worker is gone.
+    assert_eq!(after.title, before.title);
 }
 
 /// An Allow that lands at `workers_max` says so: the asker was told busy.
