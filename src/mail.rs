@@ -222,6 +222,9 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
         let computer = at("where");
         return Some(match at("state") {
             "refused" if at("reason") == "loop" => limit(),
+            "refused" if at("reason") == "no_worker" && r["spark"] == true => {
+                "not sent: that computer's Spark is not running".into()
+            }
             "refused" if at("reason") == "no_worker" => format!("not sent: {}", no_worker(at("harness"), " (find_workers lists who takes assignments)")),
             "refused" if at("reason") == "busy" && remote => format!("not sent: {person}'s computer is running all the workers it allows; try later or another worker"),
             "refused" if at("reason") == "declined" && remote => format!("not sent: {person} declined to start a worker"),
@@ -246,11 +249,16 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
     let name = p.to.map(|t| t.split_once('/').map_or(t, |(_, n)| n));
     // A name address (`inbox`), not a session's.
     let mailbox = name.filter(|n| !n.contains(':'));
+    let to_spark = p.to.is_some_and(crate::spark::is_spark);
     Some(match at("state") {
         "refused" if at("reason") == "loop" => format!("Not sent: {}.", limit()),
         "refused" => format!(
             "Not sent: {}.",
             match at("reason") {
+                "policy" if to_spark && p.kind == Some("message") => {
+                    "a Spark takes requests (assign), not plain messages".to_string()
+                }
+                "no_worker" if to_spark => "their Spark is not running".into(),
                 "policy" => "they do not take messages from you".to_string(),
                 "declined" if remote => format!("{who} declined to start a worker"),
                 "declined" => "they declined it".into(),
@@ -631,6 +639,8 @@ pub(crate) fn check_kind(
 ) -> std::result::Result<(), &'static str> {
     let too_long = |v: &Option<String>, max| v.as_ref().is_some_and(|s| s.chars().count() > max);
     match kind {
+        // A Spark takes requests, not chat.
+        "message" if crate::spark::is_spark(to) => Err("policy"),
         // No build sends a plain message with terms or a status.
         "message" if meta.is_empty() => Ok(()),
         "message" => Err("bad_request"),
@@ -1031,8 +1041,10 @@ pub fn receive(
     {
         return refused("unsupported");
     }
-    // Network workers off: plain messages only (the rule before assignments existed).
-    if kind != "message" && !config.network_workers {
+    // Network workers off: plain messages only (the rule before assignments existed), except
+    // to and from a Spark, which takes any member's requests.
+    let spark = crate::spark::is_spark(from) || crate::spark::is_spark(to);
+    if kind != "message" && !config.network_workers && !spark {
         return refused("unsupported");
     }
     if !address(to) {
@@ -1121,15 +1133,21 @@ pub fn receive(
     let tx = store.conn().unchecked_transaction()?;
     // A cancel reaches the worker module only for an assignment to a fresh worker.
     let worker_cancel = parent.as_ref().is_some_and(|p| is_new_worker(&p.to_key));
-    if is_new_worker(to) && (kind == "assign" || worker_cancel) {
+    let spark_assign = crate::spark::is_spark(to) && kind == "assign";
+    if spark_assign || is_new_worker(to) && (kind == "assign" || worker_cancel) {
         // A fresh worker's address has no mailbox: the assignment is refused, held for the
-        // person or started; its cancel is stored and reaches the worker module.
+        // person or started; its cancel is stored and reaches the worker module. A Spark's
+        // request is refused or accepted (`spark::take_assign`), and released to its mailbox.
         let mut taken = None;
         let mut cancelled = None;
         let state = if kind == "assign" {
             let mut m = Message::from(&p);
             m.origin = Some(format!("net:{}", peer.short));
-            let t = workers::take_assign(store, config, me, &m, now as i64)?;
+            let t = if spark_assign {
+                crate::spark::take_assign(store, config, me, &m, now as i64)?
+            } else {
+                workers::take_assign(store, config, me, &m, now as i64)?
+            };
             let state = match t {
                 Taken::Refused(r) => return refused(r), // nothing written: the tx rolls back
                 Taken::Held { .. } => State::Held,
@@ -1417,6 +1435,31 @@ mod tests {
     fn a_no_worker_refusal_has_a_note() {
         let r = serde_json::json!({"state": "refused", "reason": "no_worker", "person": "aden", "where": "mac"});
         assert_eq!(receipt_note(&r, None).as_deref(), Some("not sent: that computer does not take fresh workers yet (find_workers lists who takes assignments)"));
+    }
+
+    #[test]
+    fn spark_refusals_say_spark_in_both_notes() {
+        let r = serde_json::json!({"state": "refused", "reason": "no_worker", "person": "aden", "where": "mac", "spark": true});
+        assert_eq!(
+            receipt_note(&r, None).as_deref(),
+            Some("not sent: that computer's Spark is not running")
+        );
+        let p = |kind| ForPerson {
+            to: Some("a/spark"),
+            rid: "r1",
+            kind: Some(kind),
+            cmd: "lightbulb",
+            check: false,
+        };
+        assert_eq!(
+            receipt_note(&r, Some(&p("assign"))).as_deref(),
+            Some("Not sent: their Spark is not running.")
+        );
+        let r = serde_json::json!({"state": "refused", "reason": "policy"});
+        assert_eq!(
+            receipt_note(&r, Some(&p("message"))).as_deref(),
+            Some("Not sent: a Spark takes requests (assign), not plain messages.")
+        );
     }
 
     #[test]

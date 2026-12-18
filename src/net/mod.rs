@@ -23,6 +23,7 @@ use crate::mail::{self, State};
 use crate::memory;
 use crate::roster::{self, Entry, Roster};
 use crate::sessions::Key;
+use crate::spark;
 use crate::workers::{self, Taken};
 use crate::Result;
 use crate::{holds, identity, outbox, relay};
@@ -1328,6 +1329,10 @@ fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx:
                     if let Ok(Some(h)) = holds::get(&store, hold) {
                         holds::shown(d, &team, &store, &h);
                     }
+                }
+                (Some(Taken::Start), _) if spark::is_spark(to) => {
+                    drop((store, team));
+                    spark::release(d, id);
                 }
                 (Some(Taken::Start), _) => {
                     drop((store, team));

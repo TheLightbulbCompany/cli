@@ -26,6 +26,7 @@ pub mod relay;
 pub mod roster;
 pub mod sessions;
 pub mod setup;
+pub mod spark;
 pub mod store;
 pub mod ticket;
 pub mod workers;

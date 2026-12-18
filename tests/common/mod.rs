@@ -578,3 +578,22 @@ pub fn count(db: &std::path::Path, sql: &str) -> i64 {
     let c = rusqlite::Connection::open(db).unwrap();
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
+
+/// `e`'s Spark, registered by a person (`register {app: "spark"}`).
+pub fn register(e: &Env) {
+    let r = person(e, json!({"id": 1, "op": "register", "app": "spark"}));
+    assert_eq!(r["key"], format!("{}/spark", e.short()), "{r}");
+}
+
+/// Waits up to 10 s for a message to `e`'s Spark and takes it (as a person: the address is
+/// person-only); the first when more wait.
+pub fn take_spark(e: &Env) -> Value {
+    let key = format!("{}/spark", e.short());
+    let mut got = vec![];
+    until(10, "a message for Spark", || {
+        let r = person(e, json!({"id": 1, "op": "inbox", "key": key}));
+        got = r["messages"].as_array().cloned().unwrap_or_default();
+        !got.is_empty()
+    });
+    got.remove(0)
+}

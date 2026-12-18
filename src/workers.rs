@@ -146,11 +146,7 @@ pub fn take_assign(
     if verdict == Policy::Refuse {
         return Ok(Taken::Refused("declined"));
     }
-    // This host runs a worker `workers_max_deadline_s` at most, whatever the asker asked.
-    let mut assign = assign.clone();
-    let cap = now.saturating_add(config.workers_max_deadline_s);
-    assign.meta.deadline_at = assign.meta.deadline_at.map(|d| d.min(cap));
-    store.put_message(&assign)?;
+    let assign = put_capped(store, config, assign, now)?;
     let (from, rid, at) = (&assign.from_key, &assign.request_id, now as u64);
     if verdict == Policy::Allow {
         mail::advance(store.conn(), from, rid, State::Stored, None, None, at)?;
@@ -159,6 +155,21 @@ pub fn take_assign(
     mail::advance(store.conn(), from, rid, State::Held, None, None, at)?;
     let hold = holds::insert(store, assign, member, now)?;
     Ok(Taken::Held { hold: hold.id })
+}
+
+/// Stores `assign` with its deadline cut to `now + workers_max_deadline_s` (this host works on
+/// a request that long at most, whatever the asker asked); the stored copy.
+pub(crate) fn put_capped(
+    store: &Store,
+    config: &Config,
+    assign: &Message,
+    now: i64,
+) -> Result<Message> {
+    let mut assign = assign.clone();
+    let cap = now.saturating_add(config.workers_max_deadline_s);
+    assign.meta.deadline_at = assign.meta.deadline_at.map(|d| d.min(cap));
+    store.put_message(&assign)?;
+    Ok(assign)
 }
 
 /// The workers this daemon runs, by `workers` row id, and the worker prompts waiting on a

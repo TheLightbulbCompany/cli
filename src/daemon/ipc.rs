@@ -4,7 +4,7 @@ use super::Daemon;
 use crate::agents::listing::{self, Listed};
 use crate::sessions::{self, Key};
 use crate::store;
-use crate::{doing, frame, label, mail, outbox, presence};
+use crate::{doing, frame, label, mail, outbox, presence, spark};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -260,6 +260,7 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             daemon.shutdown.notify_one();
             Response::ok(id, json!({}))
         }
+        "register" if body.get("session").is_none() => register_app(id, body, daemon, caller),
         "register" => register(id, body, daemon, caller),
         // `sessions {handle?, headless?}`: `headless` adds the runs no list shows, for telling who
         // is calling; with a handle, the live session of it (`not_found` when none
@@ -1224,6 +1225,45 @@ struct Register {
     headless: Option<bool>,
 }
 
+/// `register {app: "spark"}` -> `{key}`: a person's Spark takes `<me>/spark` (the row `inbox`
+/// keeps for a name). Person-only; any other `app` is `bad_request`.
+fn register_app(id: u64, body: &Value, daemon: &Daemon, caller: Caller) -> Response {
+    if body["app"] != crate::spark::ADDRESS {
+        return Response::err(id, BAD_REQUEST);
+    }
+    if !caller.is_person() {
+        return refused(id, "not_a_person");
+    }
+    let key = format!("{}/{}", daemon.identity.short, crate::spark::ADDRESS);
+    match put_row(daemon, &daemon.store.lock().unwrap(), &name_row(&key)) {
+        Ok(()) => Response::ok(id, json!({ "key": key })),
+        Err(_) => Response::err(id, INTERNAL),
+    }
+}
+
+/// The row a name (`listen --as`, a Spark) holds while in use: no process, no folder.
+fn name_row(key: &str) -> store::Session {
+    store::Session {
+        key: key.into(),
+        provider: String::new(),
+        conversation: None,
+        pid: None,
+        birth_micros: None,
+        cwd: String::new(),
+        title: None,
+        status: "idle".into(),
+        seen_at: now() as i64,
+        executable: None,
+        repo: None,
+        branch: None,
+        handle: None,
+        reason: None,
+        ended_at: None,
+        waiting_for: None,
+        headless: false,
+    }
+}
+
 /// `register {session: {provider, conversation, pid, birth_micros, cwd, title?, status?, waiting_for?, executable?, repo?, branch?, headless?}, caller?}`
 /// upserts by key; the daemon supplies the member prefix. A `cwd` under `folders_off` is
 /// answered `{key, ignored: true}` and nothing is written. A key whose row names another
@@ -1754,11 +1794,6 @@ pub(crate) fn send(
             None => return Err(Response::err(id, UNSUPPORTED)),
         },
     };
-    // Network workers off: plain messages only, as before assignments existed.
-    let plain = kind == "message" && body.get("status").is_none_or(Value::is_null);
-    if !plain && !daemon.team.lock().unwrap().config.network_workers {
-        return Err(Response::err(id, UNSUPPORTED));
-    }
     let text_of = |k: &str| body[k].as_str().map(String::from);
     let mut meta = mail::Meta {
         done_when: text_of("done_when"),
@@ -1783,6 +1818,13 @@ pub(crate) fn send(
         false => from.to_string(),
     };
     let from = Key(from);
+    // Network workers off: plain messages only, as before assignments existed, except to and
+    // from a Spark, which takes any member's requests.
+    let plain = kind == "message" && body.get("status").is_none_or(Value::is_null);
+    let spark = spark::is_spark(&from.0) || to.as_ref().is_some_and(|t| spark::is_spark(&t.0));
+    if !plain && !spark && !daemon.team.lock().unwrap().config.network_workers {
+        return Err(Response::err(id, UNSUPPORTED));
+    }
     if let Some(r) = deny_unless_owns(
         id,
         daemon,
@@ -1888,7 +1930,8 @@ fn dispatch_locked(
     let of_worker = |id: &String| store.message(id).ok().flatten();
     let worker_cancel =
         (p.reply_to.as_ref().and_then(of_worker)).is_some_and(|a| mail::is_new_worker(&a.to_key));
-    if mail::is_new_worker(&p.to.0) && (p.kind == "assign" || worker_cancel) {
+    let spark_assign = spark::is_spark(&p.to.0) && p.kind == "assign";
+    if spark_assign || mail::is_new_worker(&p.to.0) && (p.kind == "assign" || worker_cancel) {
         return fresh_worker(daemon, team, store, p, origin);
     }
     drop(team);
@@ -1900,7 +1943,8 @@ fn dispatch_locked(
     Ok(sent)
 }
 
-/// `dispatch_locked` for an assign (or its cancel) addressed to `<me>/<provider>:new`.
+/// `dispatch_locked` for an assign (or its cancel) addressed to `<me>/<provider>:new`, or an
+/// assign to `<me>/spark` (`spark::take_assign`, then `spark::release`).
 fn fresh_worker(
     daemon: &Arc<Daemon>,
     team: std::sync::MutexGuard<'_, super::TeamState>,
@@ -1915,7 +1959,12 @@ fn fresh_worker(
     if p.kind == "assign" {
         let m = store::Message::from(p);
         let me = &daemon.identity.short;
-        match workers::take_assign(&store, &team.config, me, &m, now as i64).map_err(internal)? {
+        let take = if spark::is_spark(&p.to.0) {
+            spark::take_assign
+        } else {
+            workers::take_assign
+        };
+        match take(&store, &team.config, me, &m, now as i64).map_err(internal)? {
             Taken::Refused(reason) => {
                 drop(tx); // nothing was written
                 let r = mail::refuse(store.conn(), &p.from, &p.request_id, reason, None, now)
@@ -1941,7 +1990,9 @@ fn fresh_worker(
     let log = |e: Box<dyn std::error::Error + Send + Sync>| {
         eprintln!("workers: {} {}: {e}", p.kind, p.message_id)
     };
-    if let Some(Taken::Start) = taken {
+    if let Some(Taken::Start) = taken.filter(|_| spark::is_spark(&p.to.0)) {
+        spark::release(daemon, &p.message_id);
+    } else if let Some(Taken::Start) = taken {
         if let Err(e) = workers::start(daemon, &p.message_id) {
             log(e);
         }
@@ -2017,6 +2068,9 @@ pub(crate) async fn finish(daemon: &Daemon, from: &Key, mut r: mail::Receipt, wa
     v["person"] = person.into();
     if let Some(h) = r.to.as_deref().and_then(mail::new_harness) {
         v["harness"] = h.into();
+    }
+    if r.to.as_deref().is_some_and(spark::is_spark) {
+        v["spark"] = true.into();
     }
     v["online"] = daemon.peers.is_online(&member).into();
     let latest = daemon.latest.lock().unwrap();
@@ -2190,9 +2244,13 @@ async fn inbox(
     peer: &mut Lines<BufReader<OwnedReadHalf>>,
     who: Caller,
 ) -> Response {
-    let (Some(key), Ok(claimed)) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
-    else {
+    let (Some(key), Ok(claimed)) = (body["key"].as_str(), caller(body)) else {
         return Response::err(id, BAD_REQUEST);
+    };
+    // A bare name is this member's own, as for `send` (Spark reads `spark`).
+    let key = match sessions::valid_name(key) {
+        true => Key(format!("{}/{key}", daemon.identity.short)),
+        false => Key(key.into()),
     };
     if let Some(r) = deny_unless_owns(id, daemon, who, claimed, &key.0) {
         return r;
@@ -2208,29 +2266,10 @@ async fn inbox(
     // it is kept a day after.
     let short = &daemon.identity.short;
     if let frame::Sender::Name(_) = frame::Sender::of(short, &key.0) {
-        if sessions::member_of(&key.0) == Some(short.as_str()) {
-            let row = store::Session {
-                key: key.0.clone(),
-                provider: String::new(),
-                conversation: None,
-                pid: None,
-                birth_micros: None,
-                cwd: String::new(),
-                title: None,
-                status: "idle".into(),
-                seen_at: now() as i64,
-                executable: None,
-                repo: None,
-                branch: None,
-                handle: None,
-                reason: None,
-                ended_at: None,
-                waiting_for: None,
-                headless: false,
-            };
-            if put_row(daemon, &daemon.store.lock().unwrap(), &row).is_err() {
-                return Response::err(id, INTERNAL);
-            }
+        if sessions::member_of(&key.0) == Some(short.as_str())
+            && put_row(daemon, &daemon.store.lock().unwrap(), &name_row(&key.0)).is_err()
+        {
+            return Response::err(id, INTERNAL);
         }
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
