@@ -1988,12 +1988,33 @@ fn plist(exe: &Path, log: &Path) -> String {
 
 /// Puts the running binary at the canonical path and the alias at that, printing the line; a
 /// person at a terminal may get the PATH line added to their profile.
-pub fn install_running(home: &Path) -> Result<()> {
+pub fn install_running(home: &Path, no_downgrade: bool) -> Result<()> {
     use std::io::IsTerminal;
     let exe = std::env::current_exe()?.canonicalize()?;
+    let kept = no_downgrade
+        .then(|| installed_version(home))
+        .flatten()
+        .filter(|v| parse_version(v) > parse_version(VERSION));
+    if let Some(v) = kept {
+        println!("Kept the installed lightbulb {v} (newer than this {VERSION}).");
+        let person = std::io::stdout().is_terminal() || test_env(TTY_ENV).is_some();
+        // Only the alias is (re)made: the copy stays.
+        println!("{}", install_alias(home, &canonical(home), person)?);
+        return Ok(());
+    }
     let person = std::io::stdout().is_terminal() || test_env(TTY_ENV).is_some();
     println!("{}", install_alias(home, &exe, person)?);
     Ok(())
+}
+
+/// The version the canonical binary reports (`lightbulb --version` prints `lightbulb x.y.z`).
+fn installed_version(home: &Path) -> Option<String> {
+    let o = Command::new(canonical(home))
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8(o.stdout).ok()?;
+    text.split_whitespace().last().map(String::from)
 }
 
 /// The running daemon's version, when one answers.
@@ -2013,6 +2034,28 @@ fn restart_if_old() -> Result<()> {
     Ok(())
 }
 
+/// `service start`, which the Spark app runs: the canonical binary (never over a newer one) and
+/// the launchd job on a Mac, or the daemon elsewhere; no agent's config is touched. Refused
+/// before anything changes when an agent runs it. Exit 0 when the service runs, also if it did.
+pub fn service_start() -> Result<i32> {
+    require_person()?;
+    let home = home()?;
+    install_running(&home, true)?;
+    // ponytail: a daemon that already answers (with its job in place) is left alone, even on an
+    // older binary; the daily auto-update or `setup` restarts it. Restart-on-newer if that bites.
+    let up = running_version().is_some();
+    if cfg!(target_os = "macos") {
+        if up && plist_path(&home).exists() {
+            println!("Background service: already running.");
+            return Ok(0);
+        }
+        return install_job(&home, &canonical(&home));
+    }
+    daemon::ensure_running()?;
+    println!("Background service: running.");
+    Ok(0)
+}
+
 /// `daemon --install`: the canonical binary and alias, then the launchd job running it.
 pub fn daemon_install() -> Result<i32> {
     if !cfg!(target_os = "macos") {
@@ -2020,7 +2063,7 @@ pub fn daemon_install() -> Result<i32> {
         return Ok(2);
     }
     let home = home()?;
-    install_running(&home)?;
+    install_running(&home, false)?;
     install_job(&home, &canonical(&home))
 }
 
@@ -2344,6 +2387,7 @@ pub fn setup(
     server: Option<String>,
     verbose: bool,
     model: Option<bool>,
+    no_downgrade: bool,
 ) -> Result<i32> {
     if server
         .as_deref()
@@ -2356,7 +2400,7 @@ pub fn setup(
     }
     let home = home()?;
     if !remove {
-        install_running(&home)?;
+        install_running(&home, no_downgrade)?;
     }
     // Wired to the canonical copy, never to wherever this binary was built.
     let executable = executable.unwrap_or_else(|| canonical(&home));
@@ -2596,6 +2640,13 @@ mod tests {
         assert!(super::setup_due(None, "0.3.3"));
         assert!(super::setup_due(Some("0.3.2\n"), "0.3.3"));
         assert!(!super::setup_due(Some("0.3.3\n"), "0.3.3"));
+    }
+
+    #[test]
+    fn auto_update_skips_a_binary_outside_the_canonical_path() {
+        // A bundled copy (here: the test binary) never updates itself; no network is reached.
+        let dir = std::env::temp_dir();
+        assert!(!super::auto_update(&dir).unwrap());
     }
 
     #[test]

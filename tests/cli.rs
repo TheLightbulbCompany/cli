@@ -2022,3 +2022,88 @@ fn workers_commands_are_person_only_and_print_the_table() {
     let o = e.person(&["workers", "show", "claude-9"]);
     assert!(!o.status.success() && err(&o).contains("No worker claude-9"));
 }
+
+#[test]
+fn setup_runs_with_no_terminal_and_closed_stdin() {
+    let e = Env::new();
+    let o = e
+        .cmd(&["setup", "--no-model"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(e
+        .home
+        .path()
+        .join(".lightbulb/connect/bin/lightbulb")
+        .is_file());
+    assert!(!out(&o).contains('?'), "{}", out(&o));
+}
+
+#[test]
+fn no_downgrade_keeps_a_newer_installed_binary() {
+    let e = Env::new();
+    let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
+    std::fs::create_dir_all(canon.parent().unwrap()).unwrap();
+    std::fs::write(&canon, "#!/bin/sh\necho 'lightbulb 99.0.0'\n").unwrap();
+    std::fs::set_permissions(&canon, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(
+        out(&o).contains("Kept the installed lightbulb 99.0.0"),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    assert!(std::fs::read_to_string(&canon).unwrap().contains("99.0.0"));
+    // Without the flag, the copy is replaced as before.
+    e.run(&["setup", "--no-model"]);
+    assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
+}
+
+/// `service start` from an agent is refused before anything is written.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_from_an_agent_changes_nothing() {
+    let e = Env::new();
+    let pin = common::this_pin();
+    std::fs::create_dir(e.home.path().join(".claude")).unwrap();
+    assert!(e
+        .cmd(&["who"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let o = e
+        .cmd(&["service", "start"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("Run this from your own terminal"),
+        "{}",
+        err(&o)
+    );
+    assert!(!e.home.path().join(".lightbulb").exists());
+    assert!(!e.home.path().join("Library/LaunchAgents").exists());
+    assert!(!e.home.path().join(".claude/settings.json").exists());
+}
+
+/// A person's `service start` installs the binary and the job, touches no agent's config, and
+/// is exit 0 again when run twice. launchctl is off (a temporary HOME never reaches launchd).
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_installs_the_job_and_no_agent_config() {
+    let e = Env::new();
+    let h = e.home.path();
+    std::fs::create_dir(h.join(".claude")).unwrap();
+    for _ in 0..2 {
+        let o = e.person(&["service", "start"]);
+        assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    }
+    assert!(h.join(".lightbulb/connect/bin/lightbulb").is_file());
+    assert!(h.join("Library/LaunchAgents").is_dir());
+    assert!(!h.join(".claude/settings.json").exists());
+    assert!(!h.join(".claude.json").exists());
+}
