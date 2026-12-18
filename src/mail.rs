@@ -606,7 +606,7 @@ fn answers_assign(m: &Message, to: &str) -> bool {
 
 /// Whether `kind` from `from` to `to` is the first terminal answer to an assign: exempt from the
 /// rate limit, or progress lines could crowd the result out (a plain message answering an assign
-/// becomes its result). Once a result exists, further answers count like any message.
+/// becomes its result before this is asked; a peer's plain message never does). Once a result exists, further answers count like any message.
 fn is_final_answer(
     store: &Store,
     kind: &str,
@@ -614,7 +614,7 @@ fn is_final_answer(
     from: &str,
     to: &str,
 ) -> Result<bool> {
-    let Some(p) = parent.filter(|_| matches!(kind, "result" | "message")) else {
+    let Some(p) = parent.filter(|_| kind == "result") else {
         return Ok(false);
     };
     Ok(answers_assign(p, from) && p.from_key == to && store.result_of(&p.id)?.is_none())
@@ -828,13 +828,20 @@ pub fn prepare(
         return refused("too_long");
     }
     let since = now.saturating_sub(LOOP_WINDOW_S) as i64;
+    // What `kind` becomes below: a plain message answering an assign is its result.
+    let answer_kind = match parent.as_ref() {
+        Some(p) if kind == "message" && answers_assign(p, &from.0) && p.from_key == to.0 => {
+            "result"
+        }
+        _ => kind,
+    };
     let recent: u32 = conn.query_row(
         "SELECT COUNT(*) FROM messages WHERE from_key = ?1 AND to_key = ?2 AND sent_at > ?3",
         params![from.0, to.0, since],
         |r| r.get(0),
     )?;
     if loop_refused(recent as usize)
-        && !is_final_answer(store, kind, parent.as_ref(), &from.0, &to.0)?
+        && !is_final_answer(store, answer_kind, parent.as_ref(), &from.0, &to.0)?
     {
         return looped(RATE);
     }
@@ -3011,6 +3018,58 @@ mod tests {
     }
 
     /// A cancel must target the session its assignment targeted.
+    /// `m/codex:1`'s assign to `p/claude:new` is answered by `p/claude:abc` (`n` messages first,
+    /// then a result, then another result); the answers' states.
+    fn flood(
+        n: usize,
+        kinds: &[&str],
+    ) -> (Vec<(State, Option<String>)>, Vec<(State, Option<String>)>) {
+        let (_d, s) = setup();
+        let (peer, roster, _) = peer_mail("m/codex:1", "x");
+        let a = assigned_new(&s, "m/codex:1", "p/claude:new", "a1");
+        let send = |kind: &str, rid: &str| {
+            let meta = Meta {
+                status: (kind == "result").then(|| "done".into()),
+                ..Default::default()
+            };
+            let mut env = peer_env("p/claude:abc", "m/codex:1", rid, kind, meta);
+            if let Frame::Envelope { reply_to, hops, .. } = &mut env {
+                (*reply_to, *hops) = (Some(a.message_id.clone()), a.hops as u32 + 1);
+            }
+            let got = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (got.state, got.limit)
+        };
+        let first = (0..n).map(|i| send("message", &format!("f{i}"))).collect();
+        let last = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| send(k, &format!("l{i}")))
+            .collect();
+        (first, last)
+    }
+
+    #[test]
+    fn a_peers_plain_messages_to_an_assign_hit_the_rate_limit() {
+        let (first, last) = flood(12, &["message"]);
+        assert!(
+            first.iter().all(|(st, _)| *st == State::Stored),
+            "{first:?}"
+        );
+        assert_eq!(last, [(State::Refused, Some(RATE.to_string()))]);
+    }
+
+    #[test]
+    fn a_peer_gets_one_result_past_the_rate_limit_not_two() {
+        let (_, last) = flood(12, &["result", "result"]);
+        assert_eq!(
+            last,
+            [
+                (State::Stored, None),
+                (State::Refused, Some(RATE.to_string()))
+            ]
+        );
+    }
+
     #[test]
     fn receive_refuses_a_cancel_to_another_session_than_its_assigns() {
         let (_d, s) = setup();
