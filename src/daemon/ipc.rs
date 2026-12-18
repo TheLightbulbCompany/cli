@@ -2268,27 +2268,56 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
         .collect()
 }
 
-/// Adds `files` (`files::hand_over`) to the record of each of `taken` that has any. A
-/// destination that fails leaves them in the store (`path` there), so taken mail is never lost.
-fn hand_over(
+/// Adds `files` (`files::hand_over`) to the record of each of `taken` that has any: copied
+/// off the async threads and outside the store lock (`files::deliver_all`), then, for a message
+/// whose every file was delivered, the store copies no one else needs go under a short lock.
+/// A file that fails keeps its store path, so taken mail is never lost.
+async fn hand_over(
     daemon: &Daemon,
     taken: &[store::Message],
     records: &mut [Value],
     files_to: Option<&std::path::Path>,
 ) {
-    let store = daemon.store.lock().unwrap();
-    for (m, r) in taken
+    let with: Vec<store::Message> = taken
         .iter()
-        .zip(records)
-        .filter(|(m, _)| !m.files.is_empty())
+        .filter(|m| !m.files.is_empty())
+        .cloned()
+        .collect();
+    if with.is_empty() {
+        return;
+    }
+    let (state, to) = (
+        daemon.dir.clone(),
+        files_to.map(std::path::Path::to_path_buf),
+    );
+    let copied = tokio::task::spawn_blocking(move || {
+        let done: Vec<_> = with
+            .iter()
+            .map(|m| files::deliver_all(&state, m, to.as_deref()))
+            .collect();
+        (with, done)
+    })
+    .await;
+    let Ok((with, done)) = copied else {
+        return eprintln!("ipc: hand over: the copy task failed");
+    };
     {
-        // ponytail: copies under the store lock (at most 10 x 100 MiB); move it off the lock if
-        // that ever stalls the daemon.
-        let got = files::hand_over(&store, &daemon.dir, m, files_to).or_else(|e| {
-            eprintln!("ipc: hand over {}: {e}", m.id);
-            files::hand_over(&store, &daemon.dir, m, None)
-        });
-        r["files"] = got.map(Value::from).unwrap_or_default();
+        let store = daemon.store.lock().unwrap();
+        for (m, _) in with.iter().zip(&done).filter(|(_, (_, all))| *all) {
+            if let Err(e) = files::drop_copies(&store, &daemon.dir, m) {
+                eprintln!("ipc: hand over {}: {e}", m.id);
+            }
+        }
+    }
+    let mut by_id: HashMap<&str, Vec<Value>> = with
+        .iter()
+        .zip(done)
+        .map(|(m, (v, _))| (m.id.as_str(), v))
+        .collect();
+    for (m, r) in taken.iter().zip(records) {
+        if let Some(v) = by_id.remove(m.id.as_str()) {
+            r["files"] = v.into();
+        }
     }
 }
 
@@ -2429,7 +2458,7 @@ async fn inbox(
                 // Their `delivered` goes to the senders now (`Net::flush_loop`).
                 daemon.peers.outbox.notify_one();
                 let mut messages = records(daemon, &m);
-                hand_over(daemon, &m, &mut messages, files_to);
+                hand_over(daemon, &m, &mut messages, files_to).await;
                 return Response::ok(id, json!({ "messages": messages }));
             }
             Ok(_) => {}

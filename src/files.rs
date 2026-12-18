@@ -53,14 +53,15 @@ impl FileRef {
     }
 }
 
-/// One file name, never a path: 1..=255 bytes, no `/`, NUL or control characters, not `.`
-/// or `..`.
+/// One visible file name, never a path: 1..=255 bytes, no `/`, no leading `.` (no hidden
+/// file such as `.zshenv`, and so not `.` or `..`), no control or bidi/zero-width format
+/// characters (which can disguise an extension).
 fn name_ok(name: &str) -> bool {
+    let format = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     (1..=255).contains(&name.len())
         && !name.contains('/')
-        && !name.chars().any(char::is_control)
-        && name != "."
-        && name != ".."
+        && !name.starts_with('.')
+        && !name.chars().any(|c| c.is_control() || format(c))
 }
 
 /// `<state>/files`, created 0700.
@@ -72,11 +73,12 @@ pub fn dir(state: &Path) -> PathBuf {
     d
 }
 
-/// Opens `path` for reading without following a symlink there.
+/// Opens `path` for reading without following a symlink there, and without waiting on a FIFO
+/// (the caller checks what it opened).
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 
@@ -179,52 +181,93 @@ pub fn have(state: &Path, f: &FileRef) -> bool {
         .is_ok_and(|m| m.file_type().is_file() && m.len() == f.size)
 }
 
-/// Message `m`'s files for its reader, `[{sha256, name, size, path}]`. With `files_to` (an
-/// existing directory), each is written to `<files_to>/<name>` (`<stem> (n).<ext>` while that
-/// is taken; never through a symlink), quarantined on macOS, and the store copy removed unless
-/// another message still needs it (`shared`). Without it, `path` is the store copy. A file not
-/// here (yet) has `path` null.
+/// Message `m`'s files for its reader, `[{sha256, name, size, path}]`: `deliver_all`, then,
+/// when every file was delivered into `files_to`, `drop_copies`.
 pub fn hand_over(
     store: &Store,
     state: &Path,
     m: &Message,
     files_to: Option<&Path>,
 ) -> Result<Vec<Value>> {
+    let (out, delivered) = deliver_all(state, m, files_to);
+    if delivered {
+        drop_copies(store, state, m)?;
+    }
+    Ok(out)
+}
+
+/// The copying half of `hand_over`, with no store (run it off the async threads): `m`'s files,
+/// `[{sha256, name, size, path}]`, and whether every one was delivered into `files_to`. With
+/// `files_to` (an existing directory), each is written to `<files_to>/<name>` (`<stem>
+/// (n).<ext>` while that is taken; never through a symlink) and quarantined on macOS; one that
+/// fails keeps the store path. Without it, `path` is the store copy. A file not here (yet) has
+/// `path` null.
+pub fn deliver_all(state: &Path, m: &Message, files_to: Option<&Path>) -> (Vec<Value>, bool) {
     let d = dir(state);
+    let mut all = files_to.is_some();
     let mut out = vec![];
     for f in m.files.iter().filter_map(|f| FileRef::parse(f)) {
         let stored = d.join(&f.sha256);
         let path = match files_to {
-            _ if !have(state, &f) => None,
-            None => Some(stored),
-            Some(to) => {
-                let dest = deliver(&stored, to, &f.name)?;
-                if !shared(store, &m.id, &f.sha256)? {
-                    std::fs::remove_file(&stored)?;
-                }
-                Some(dest)
+            _ if !have(state, &f) => {
+                all = false;
+                None
             }
+            None => Some(stored),
+            Some(to) => match deliver(&stored, to, &f.name) {
+                Ok(dest) => Some(dest),
+                Err(e) => {
+                    eprintln!("files: deliver {} of {}: {e}", f.sha256, m.id);
+                    all = false;
+                    Some(stored)
+                }
+            },
         };
         out.push(json!({
             "sha256": f.sha256, "name": f.name, "size": f.size,
             "path": path.map(|p| p.to_string_lossy().into_owned()),
         }));
     }
-    Ok(out)
+    (out, all)
 }
 
-/// Copies `stored` to a new file `name` in `to` (`<stem> (2).<ext>`, `(3)` … while taken):
-/// created fresh, so an existing file or symlink there is never written.
+/// Removes the store copies of `m`'s files that no other message needs now (`shared`).
+pub fn drop_copies(store: &Store, state: &Path, m: &Message) -> Result<()> {
+    let d = dir(state);
+    for f in m.files.iter().filter_map(|f| FileRef::parse(f)) {
+        if !shared(store, &m.id, &f.sha256)? {
+            match std::fs::remove_file(d.join(&f.sha256)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies `stored` to a new file `name` in `to` (`<stem> (2).<ext>`, `(3)` … while taken, the
+/// stem cut to stay within 255 bytes): created fresh, so an existing file or symlink there is
+/// never written; removed again if the copy fails.
 fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        Some((s, e)) if !s.is_empty() && e.len() <= 32 => (s, format!(".{e}")),
         _ => (name, String::new()),
     };
     let mut src = open_nofollow(stored)?;
+    if !src.metadata()?.file_type().is_file() {
+        return Err("not a file".into());
+    }
     for n in 1..10_000 {
         let dest = match n {
             1 => to.join(name),
-            n => to.join(format!("{stem} ({n}){ext}")),
+            n => {
+                let tail = format!(" ({n}){ext}");
+                let mut cut = stem.len().min(255 - tail.len());
+                while !stem.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                to.join(format!("{}{tail}", &stem[..cut]))
+            }
         };
         let out = OpenOptions::new()
             .write(true)
@@ -235,7 +278,10 @@ fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             o => o?,
         };
-        std::io::copy(&mut src, &mut out)?;
+        if let Err(e) = std::io::copy(&mut src, &mut out) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.into());
+        }
         quarantine(&dest);
         return Ok(dest);
     }
@@ -279,7 +325,7 @@ fn shared(store: &Store, id: &str, sha: &str) -> Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.id != ?1 AND m.files LIKE ?2 \
          AND (EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) \
               OR (COALESCE(m.origin, 'local') = 'local' AND m.sent_at > ?3)))",
-        params![id, format!("%{sha}%"), since],
+        params![id, format!("%\"{sha}:%"), since],
         |r| r.get(0),
     )?)
 }
@@ -304,7 +350,7 @@ pub fn gc(store: &Store, state: &Path, now: i64) -> Result<usize> {
         let needed: bool = store.conn().query_row(
             "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.files LIKE ?1 \
              AND (m.sent_at > ?2 OR EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id)))",
-            params![format!("%{stem}%"), since],
+            params![format!("%\"{stem}:%"), since],
             |r| r.get(0),
         )?;
         // Anything that is not a file (a stray directory) is left, and the rest still go.
@@ -328,7 +374,7 @@ pub fn may_serve(store: &Store, member_short: &str, sha256: &str, now: i64) -> R
          AND to_key LIKE ?1 AND files LIKE ?2 AND sent_at > ?3)",
         params![
             format!("{member_short}/%"),
-            format!("%{sha256}%"),
+            format!("%\"{sha256}:%"),
             now - mail::HOLD_S as i64
         ],
         |r| r.get(0),
@@ -385,7 +431,21 @@ mod tests {
             name: "r: 1.pdf".into(),
         };
         assert_eq!(FileRef::parse(&f.wire()), Some(f));
-        for bad in ["../x", "a/b", ".", "..", "", "x\0y", "x\ny"] {
+        for bad in [
+            "../x",
+            "a/b",
+            ".",
+            "..",
+            "",
+            "x\0y",
+            "x\ny",
+            ".zshenv",
+            ".envrc",
+            "\u{202E}fdp.exe",
+            "a\u{200B}b",
+            "a\u{200E}b",
+            "\u{2066}x",
+        ] {
             assert_eq!(
                 FileRef::parse(&format!("{}:3:{bad}", "a".repeat(64))),
                 None,
@@ -573,6 +633,57 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_file_keeps_its_store_path_and_every_store_copy() {
+        let (d, s) = setup();
+        let state = d.path();
+        let out = tempfile::tempdir().unwrap();
+        let ok = stage(state, &src_with(state, "ok.txt", b"ok"), None).unwrap();
+        let bad = stage(state, &src_with(state, "bad.txt", b"bad"), None).unwrap();
+        let unreadable = dir(state).join(&bad.sha256);
+        std::fs::set_permissions(&unreadable, Permissions::from_mode(0o000)).unwrap();
+        let m = put(&s, "m1", "aaaaaaaaaaaa/spark", &[&ok, &bad], 1);
+        let v = hand_over(&s, state, &m, Some(out.path())).unwrap();
+        assert_eq!(v[0]["path"], out.path().join("ok.txt").to_str().unwrap());
+        assert_eq!(v[1]["path"], unreadable.to_str().unwrap());
+        assert!(!out.path().join("bad.txt").exists(), "no half-written copy");
+        assert!(
+            dir(state).join(&ok.sha256).exists(),
+            "kept until the whole message is delivered"
+        );
+    }
+
+    #[test]
+    fn a_renamed_copy_stays_within_255_bytes() {
+        let (d, s) = setup();
+        let state = d.path();
+        let out = tempfile::tempdir().unwrap();
+        let name = format!("{}.txt", "a".repeat(251));
+        std::fs::write(out.path().join(&name), b"mine").unwrap();
+        let f = stage(state, &src_with(state, "x", b"x"), Some(&name)).unwrap();
+        let m = put(&s, "m1", "aaaaaaaaaaaa/spark", &[&f], 1);
+        let v = hand_over(&s, state, &m, Some(out.path())).unwrap();
+        let p = PathBuf::from(v[0]["path"].as_str().unwrap());
+        let got = p.file_name().unwrap().to_str().unwrap();
+        assert!(got.len() <= 255 && got.ends_with(" (2).txt"), "{got}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+    }
+
+    #[test]
+    fn opening_a_fifo_never_hangs() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let opened = open_nofollow(&fifo).map(|f| f.metadata().unwrap().file_type().is_file());
+            let _ = tx.send(opened.ok());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        assert_eq!(got, Ok(Some(false)), "opened at once, and not a file");
+    }
+
+    #[test]
     fn hand_over_never_writes_through_a_symlink() {
         let (d, s) = setup();
         let state = d.path();
@@ -641,6 +752,14 @@ mod tests {
             !may_serve(&s, "bbbbbbbbbbbb", "%", now).unwrap(),
             "no LIKE pattern"
         );
+        // A file merely named after another sha does not open that one.
+        let other = "d".repeat(64);
+        let named = FileRef {
+            name: other.clone(),
+            ..ok_ref()
+        };
+        put(&s, "m2", "bbbbbbbbbbbb/spark", &[&named], now);
+        assert!(!may_serve(&s, "bbbbbbbbbbbb", &other, now).unwrap());
         // A message that arrived from a teammate is not ours to serve.
         s.conn()
             .execute("UPDATE messages SET origin = 'net:bbbbbbbbbbbb'", [])
