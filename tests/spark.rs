@@ -283,3 +283,21 @@ fn the_thirteenth_progress_in_ten_minutes_is_refused_by_the_rate_limit() {
         "{r}"
     );
 }
+
+#[test]
+fn twelve_progress_lines_do_not_crowd_out_the_result() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    register(&b);
+    ask(&a, &b, "r1");
+    let m = take_spark(&a);
+    for i in 0..12 {
+        assert_eq!(progress(&a, &m["request_id"], &format!("p{i}"))["ok"], true);
+    }
+    let r = person(
+        &a,
+        json!({"id":2,"op":"send","from":"spark","reply_to":"r1","kind":"result",
+        "status":"done","text":"ok","request_id":"res1"}),
+    );
+    assert!(r["receipt"]["state"] != "refused", "{r}");
+}

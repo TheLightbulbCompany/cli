@@ -604,6 +604,14 @@ fn answers_assign(m: &Message, to: &str) -> bool {
     m.kind == "assign" && (m.to_key == to || Some(&m.to_key) == new_key_of(to).as_ref())
 }
 
+/// Whether `kind` from `from` to `to` is the one terminal answer to an assign: never refused by
+/// the rate limit, or progress lines could crowd the result out (a plain message answering an
+/// assign becomes its result).
+fn is_final_answer(kind: &str, parent: Option<&Message>, from: &str, to: &str) -> bool {
+    matches!(kind, "result" | "message")
+        && parent.is_some_and(|p| answers_assign(p, from) && p.from_key == to)
+}
+
 /// `<m>/<p>:<conv>` as the address a worker for it was asked at: `<m>/<p>:new`.
 pub fn new_key_of(session: &str) -> Option<String> {
     let (member, rest) = sessions::split_addr(session)?;
@@ -817,7 +825,7 @@ pub fn prepare(
         params![from.0, to.0, since],
         |r| r.get(0),
     )?;
-    if loop_refused(recent as usize) {
+    if loop_refused(recent as usize) && !is_final_answer(kind, parent.as_ref(), &from.0, &to.0) {
         return looped(RATE);
     }
 
@@ -1134,7 +1142,9 @@ pub fn receive(
     let same_member =
         |(_, origin): &(String, String)| origin.strip_prefix("net:") == Some(peer.short.as_str());
     let recent = store.net_mail_to(to, since)?;
-    if loop_refused(recent.iter().filter(|r| same_member(r)).count()) {
+    if loop_refused(recent.iter().filter(|r| same_member(r)).count())
+        && !is_final_answer(kind, parent.as_ref(), from, to)
+    {
         return looped(RATE);
     }
     // Not in my own roster (removed): nothing here is mine to accept. Every member of the
@@ -1738,6 +1748,45 @@ mod tests {
             panic!("empty went")
         };
         assert_eq!(r.reason.as_deref(), Some("bad_request"));
+    }
+
+    #[test]
+    fn a_delivered_progress_is_no_trigger_for_hops() {
+        let (_d, s) = setup();
+        let mk = |id: &str, hops: i64, kind: &str, rid: &str, at: i64| {
+            let m = Message {
+                id: id.into(),
+                request_id: rid.into(),
+                from_key: "p/x".into(),
+                to_key: "a/x".into(),
+                kind: kind.into(),
+                hops,
+                body: "x".into(),
+                sent_at: 1,
+                ..Default::default()
+            };
+            s.put_message(&m).unwrap();
+            s.conn()
+                .execute("INSERT INTO receipts (from_key, request_id, state, updated_at) VALUES ('p/x', ?1, 'delivered', ?2)", params![rid, at])
+                .unwrap();
+        };
+        mk("t1", 8, "message", "tr", 10);
+        mk("t2", 2, "progress", "pr", 12);
+        let Prep::Go(p) = prepare(
+            &s,
+            &k("a/x"),
+            Some(&k("q/x")),
+            "go",
+            "n1",
+            None,
+            "message",
+            Meta::default(),
+            20,
+        )
+        .unwrap() else {
+            panic!("refused")
+        };
+        assert_eq!(p.hops, 9);
     }
 
     fn k(s: &str) -> Key {
