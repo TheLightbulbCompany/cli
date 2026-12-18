@@ -2006,7 +2006,6 @@ fn running_version() -> Option<String> {
 /// hand, in tmux, by a hook) kept running the old binary. Restart it on this one.
 fn restart_if_old() -> Result<()> {
     if running_version().is_some_and(|v| v != VERSION) {
-        require_person()?;
         stop_daemon()?;
         daemon::ensure_running()?;
         println!("Background service: restarted on {VERSION}.");

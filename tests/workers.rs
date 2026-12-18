@@ -95,10 +95,7 @@ fn hosted(script: Value, o: Opts) -> Pair {
         .unwrap();
     }
     if o.pin {
-        let birth = lightbulb::os::process(std::process::id())
-            .unwrap()
-            .birth_micros;
-        b.pin = Some(format!("{}:{birth}", std::process::id()));
+        b.pin = Some(common::this_pin());
     }
     let log = ui.path().join("fake.log").display().to_string();
     let (harness, mut env) = match o.harness {

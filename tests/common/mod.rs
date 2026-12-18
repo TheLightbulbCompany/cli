@@ -235,6 +235,15 @@ impl Drop for Env {
 }
 
 /// `seed_team` (kept for the tests that name a pair: members trust each other).
+/// `pid:birth` of this test process, for `LIGHTBULB_CONNECT_HOOK_CALLER` / `Env::pin`: the
+/// daemon then takes the test for an agent.
+pub fn this_pin() -> String {
+    let birth = lightbulb::os::process(std::process::id())
+        .unwrap()
+        .birth_micros;
+    format!("{}:{birth}", std::process::id())
+}
+
 pub fn seed_pair(a: &Env, b: &Env) -> [Entry; 2] {
     seed_team(a, b)
 }

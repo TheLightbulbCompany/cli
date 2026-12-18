@@ -491,13 +491,9 @@ fn send_with_group_target_from_a_session_is_refused() {
     let short = e.short();
     sent_nothing(&e.run(&["send", &format!("{short}/*"), "hi", "--from", &key]));
     // The agent-ancestry route: the (debug-build) caller override names a process.
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
     sent_nothing(
         &e.cmd(&["send", "*", "hi"])
-            .env(
-                "LIGHTBULB_CONNECT_HOOK_CALLER",
-                format!("{}:{birth}", std::process::id()),
-            )
+            .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
             .output()
             .unwrap(),
     );
@@ -752,13 +748,9 @@ fn the_frame_names_the_terminal_and_name_senders() {
 fn send_from_an_agent_shell_sends_as_its_session_or_refuses() {
     let e = Env::new();
     let key = e.session(); // this test process, as a codex session
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
     let o = e
         .cmd(&["send", "bob", "from my shell", "--request-id", "s1"])
-        .env(
-            "LIGHTBULB_CONNECT_HOOK_CALLER",
-            format!("{}:{birth}", std::process::id()),
-        )
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
@@ -776,10 +768,7 @@ fn send_from_an_agent_shell_sends_as_its_session_or_refuses() {
     // --from cannot speak for the terminal (or anyone else) from that shell; its own is fine.
     let pinned = |from: &str| {
         e.cmd(&["send", "bob", "x", "--from", from])
-            .env(
-                "LIGHTBULB_CONNECT_HOOK_CALLER",
-                format!("{}:{birth}", std::process::id()),
-            )
+            .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
             .output()
             .unwrap()
     };
@@ -1379,10 +1368,7 @@ fn install_boots_the_job_out_before_it_stops_the_daemon() {
 #[test]
 fn install_from_an_agent_changes_nothing() {
     let e = Env::new();
-    let birth = lightbulb::os::process(std::process::id())
-        .unwrap()
-        .birth_micros;
-    let pin = format!("{}:{birth}", std::process::id());
+    let pin = common::this_pin();
     // A daemon that takes this test process for an agent above its callers.
     let o = e
         .cmd(&["who"])
@@ -1442,10 +1428,7 @@ fn remove_from_an_agent_changes_nothing() {
     let o = e.person(&["setup"]);
     assert!(o.status.success(), "{}", err(&o));
     let before = tree(e.home.path());
-    let birth = lightbulb::os::process(std::process::id())
-        .unwrap()
-        .birth_micros;
-    let pin = format!("{}:{birth}", std::process::id());
+    let pin = common::this_pin();
     let o = e
         .cmd(&["who"])
         .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
@@ -1809,8 +1792,7 @@ fn memory_share_twice_is_refused() {
 #[test]
 fn memory_share_from_agent_shell_is_refused() {
     let mut e = Env::new();
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let id = remember(&e, "editor", "vim", "me")["entry_id"]
         .as_str()
@@ -1851,8 +1833,7 @@ fn Config_on(e: &Env) -> bool {
 #[test]
 fn sessions_turns_is_person_only() {
     let mut e = Env::new();
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let o = e.run(&["sessions", "turns", "off"]);
     assert!(
@@ -1918,8 +1899,7 @@ fn memory_list_repo_takes_a_bare_name() {
 fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
     let mut e = Env::new();
     // Pinned before the daemon starts: it is the daemon that refuses an agent (`common::Env`).
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let o = e.person(&["workers", "on"]);
     assert_eq!(o.status.code(), Some(1));
@@ -1987,8 +1967,7 @@ fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
 fn workers_commands_are_person_only_and_print_the_table() {
     let mut e = Env::new();
     // Pinned before the daemon starts: it is the daemon that refuses an agent (`common::Env`).
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let pin = e.pin.clone().unwrap();
     for args in [&["workers"][..], &["workers", "off"], &["workers", "on"]] {

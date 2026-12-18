@@ -1087,15 +1087,33 @@ fn in_chain(caller: Caller, p: Proc) -> bool {
         .any(|(a, _)| (a.pid, a.birth_micros) == p)
 }
 
-/// `owns`, after checking a `caller` the body claims: it is never trusted, so one outside the
+/// `owns`, after checking the `caller` a body claims: it is never trusted, so one outside the
 /// peer's chain is refused (`false`).
-fn owns_as_claimed(daemon: &Daemon, peer: Caller, body: &Value, key: &str) -> crate::Result<bool> {
-    if let Ok(Some(c)) = caller(body) {
-        if !in_chain(peer, c) {
-            return Ok(false);
-        }
+fn owns_as_claimed(
+    daemon: &Daemon,
+    peer: Caller,
+    claimed: Option<Proc>,
+    key: &str,
+) -> crate::Result<bool> {
+    if claimed.is_some_and(|c| !in_chain(peer, c)) {
+        return Ok(false);
     }
     owns(daemon, peer, key)
+}
+
+/// `Some(reply)` when `peer` may not act as `key` (`not_owner`, or `internal` on a store error).
+fn deny_unless_owns(
+    id: u64,
+    daemon: &Daemon,
+    peer: Caller,
+    claimed: Option<Proc>,
+    key: &str,
+) -> Option<Response> {
+    match owns_as_claimed(daemon, peer, claimed, key) {
+        Ok(true) => None,
+        Ok(false) => Some(refused(id, "not_owner")),
+        Err(_) => Some(Response::err(id, INTERNAL)),
+    }
 }
 
 pub(crate) fn refused(id: u64, reason: &str) -> Response {
@@ -1106,19 +1124,17 @@ pub(crate) fn refused(id: u64, reason: &str) -> Response {
 /// tell the session) is set only when `key` has open assignments (no result, deadline ahead)
 /// and something changed since the last block (a new assignment or a result for one); the
 /// answer is given once per change, so a session can end on its second Stop with nothing new.
-/// Only the session's own process (the peer or above it) may ask, as for `inbox`. Network workers off:
-/// `{}`.
+/// Only the session's own process (the peer or above it, `owns`) may ask, as for `inbox`; a
+/// `caller` outside the peer's chain is refused. Network workers off: `{}`.
 fn assignments_guard(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
-    let Some(key) = body["key"].as_str().filter(|_| caller(body).is_ok()) else {
+    let (Some(key), Ok(claimed)) = (body["key"].as_str(), caller(body)) else {
         return Response::err(id, BAD_REQUEST);
     };
     if !daemon.team.lock().unwrap().config.network_workers {
         return Response::ok(id, json!({}));
     }
-    match owns_as_claimed(daemon, peer, body, key) {
-        Ok(true) => {}
-        Ok(false) => return refused(id, "not_owner"),
-        Err(_) => return Response::err(id, INTERNAL),
+    if let Some(r) = deny_unless_owns(id, daemon, peer, claimed, key) {
+        return r;
     }
     let now = now() as i64;
     let store = daemon.store.lock().unwrap();
@@ -1142,13 +1158,14 @@ fn assignments_guard(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Re
 
 /// `end {key, caller?, if_gone?, reason?}` -> `{ended}`: ends the session row (kept, ended);
 /// `reason` is `process-exited` (default), `moved-on`, `job-done` or `session-end`;
-/// its mail stays for the hold. Only the row's own process (the peer or above it, `owns`) may end it; with
-/// `if_gone`, also anyone once the row's process is dead. `ended: false` when refused. A
-/// `caller` outside the peer's chain is never trusted.
+/// its mail stays for the hold. Only a peer that `owns` the key (the row's process or below
+/// it, or nothing alive owns it) may end it; with `if_gone`, also anyone once the row's
+/// process is dead. `ended: false` when refused. A `caller` outside the peer's chain is never
+/// trusted.
 fn end(id: u64, key: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
-    if caller(body).is_err() {
+    let Ok(claimed) = caller(body) else {
         return Response::err(id, BAD_REQUEST);
-    }
+    };
     let reason = match body["reason"].as_str() {
         None => "process-exited",
         Some(r @ ("process-exited" | "moved-on" | "job-done" | "session-end")) => r,
@@ -1156,15 +1173,15 @@ fn end(id: u64, key: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Respo
     };
     let if_gone = body["if_gone"] == true;
     // `owns` takes the store lock itself, so it runs outside the lock below.
-    let gone = {
+    let gone = if_gone && {
         let store = daemon.store.lock().unwrap();
         match row_process(&store, key) {
             Ok(r) => !r.is_some_and(|(p, b)| sessions::alive(p, b)),
             Err(_) => return Response::err(id, INTERNAL),
         }
     };
-    if !(if_gone && gone) {
-        match owns_as_claimed(daemon, peer, body, key) {
+    if !gone {
+        match owns_as_claimed(daemon, peer, claimed, key) {
             Ok(true) => {}
             Ok(false) => return Response::ok(id, json!({ "ended": false })),
             Err(_) => return Response::err(id, INTERNAL),
@@ -1766,10 +1783,14 @@ pub(crate) fn send(
         false => from.to_string(),
     };
     let from = Key(from);
-    match owns_as_claimed(daemon, caller, body, &from.0) {
-        Ok(true) => {}
-        Ok(false) => return Err(refused(id, "not_owner")),
-        Err(_) => return Err(Response::err(id, INTERNAL)),
+    if let Some(r) = deny_unless_owns(
+        id,
+        daemon,
+        caller,
+        self::caller(body).ok().flatten(),
+        &from.0,
+    ) {
+        return Err(r);
     }
     if kind == "assign" {
         // An integer in 1..=14 400 seconds; anything else is refused, never clamped.
@@ -2114,16 +2135,16 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
 /// `inbox.peek {key, caller}` -> `{messages}` (`records`), left waiting; `inbox.ack {key,
 /// caller, ids}` -> `{acked}` takes those messages from `key`'s mailbox, so delivers them (an
 /// id not waiting for `key`, another session's or one acked before, is skipped). Only the
-/// row's own process may do either (`bad_request`, reason `not_owner`, otherwise).
+/// row's own process (`owns`, the `caller` in the peer's chain) may do either (`bad_request`,
+/// reason `not_owner`, otherwise).
 async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
-    let (Some(key), Ok(Some(_))) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
+    let (Some(key), Ok(Some(claimed))) =
+        (body["key"].as_str().map(|k| Key(k.into())), caller(body))
     else {
         return Response::err(id, BAD_REQUEST);
     };
-    match owns_as_claimed(daemon, peer, body, &key.0) {
-        Ok(true) => {}
-        Ok(false) => return refused(id, "not_owner"),
-        Err(_) => return Response::err(id, INTERNAL),
+    if let Some(r) = deny_unless_owns(id, daemon, peer, Some(claimed), &key.0) {
+        return r;
     }
     // Under the key's lock, like `inbox`: nothing else takes this mail meanwhile.
     let lock = daemon.key_lock(&key.0);
@@ -2160,7 +2181,8 @@ async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Cal
 
 /// `inbox {key, wait_secs?}` -> `{messages}` (`records`): takes (and so delivers) what waits for `key`;
 /// with `wait_secs` (at most 600) it first waits for something to arrive. Only
-/// the row's own process (the peer or above it) may take it (`bad_request`, reason `not_owner`, otherwise).
+/// the peer that `owns` the key (a `caller`, if sent, in the peer's chain) may take it
+/// (`bad_request`, reason `not_owner`, otherwise).
 async fn inbox(
     id: u64,
     body: &Value,
@@ -2168,13 +2190,12 @@ async fn inbox(
     peer: &mut Lines<BufReader<OwnedReadHalf>>,
     who: Caller,
 ) -> Response {
-    let (Some(key), Ok(_)) = (body["key"].as_str().map(|k| Key(k.into())), caller(body)) else {
+    let (Some(key), Ok(claimed)) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
+    else {
         return Response::err(id, BAD_REQUEST);
     };
-    match owns_as_claimed(daemon, who, body, &key.0) {
-        Ok(true) => {}
-        Ok(false) => return refused(id, "not_owner"),
-        Err(_) => return Response::err(id, INTERNAL),
+    if let Some(r) = deny_unless_owns(id, daemon, who, claimed, &key.0) {
+        return r;
     }
     let wait = match body.get("wait_secs") {
         None | Some(Value::Null) => 0,

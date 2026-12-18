@@ -3,7 +3,6 @@
 
 use lightbulb::daemon::net_ops;
 use lightbulb::identity::Identity;
-use lightbulb::os;
 use lightbulb::roster::{self, Entry, Kind};
 use lightbulb::store::Store;
 use serde_json::json;
@@ -18,9 +17,8 @@ use common::{err, out, Env, EXE};
 impl Env {
     /// A daemon that takes this test process for an agent.
     fn pinned() -> Env {
-        let birth = os::process(std::process::id()).unwrap().birth_micros;
         let mut e = Env::new();
-        e.pin = Some(format!("{}:{birth}", std::process::id()));
+        e.pin = Some(common::this_pin());
         e
     }
 

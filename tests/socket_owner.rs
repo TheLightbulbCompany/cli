@@ -12,9 +12,8 @@ use common::{person, Env};
 impl Env {
     /// A daemon that takes this test process for an agent.
     fn pinned() -> Env {
-        let birth = os::process(std::process::id()).unwrap().birth_micros;
         let mut e = Env::new();
-        e.pin = Some(format!("{}:{birth}", std::process::id()));
+        e.pin = Some(common::this_pin());
         e
     }
 
