@@ -1042,9 +1042,8 @@ pub fn receive(
         return refused("unsupported");
     }
     // Network workers off: plain messages only (the rule before assignments existed), except
-    // to and from a Spark, which takes any member's requests.
-    let spark = crate::spark::is_spark(from) || crate::spark::is_spark(to);
-    if kind != "message" && !config.network_workers && !spark {
+    // a Spark's requests and answers (`spark::exempt`).
+    if kind != "message" && !config.network_workers && !crate::spark::exempt(kind, from, Some(to)) {
         return refused("unsupported");
     }
     if !address(to) {
@@ -2965,6 +2964,10 @@ mod tests {
                 "{kind}"
             );
         }
+        // A Spark's assign to a coding session is no Spark request: still refused.
+        let env = peer_env("p/spark", "m/codex:a", "r2", "assign", terms("x", 1060));
+        let got = receive(&s, &env, None, &peer, &roster, "m", &config, 1000).unwrap();
+        assert_eq!(got.reason.as_deref(), Some("unsupported"));
         assert!(crate::holds::open(&s).unwrap().is_empty());
     }
 

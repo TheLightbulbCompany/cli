@@ -19,6 +19,13 @@ pub fn is_spark(addr: &str) -> bool {
     sessions::split_addr(addr).is_some_and(|(_, rest)| rest == ADDRESS)
 }
 
+/// Whether `kind` from `from` to `to` goes even with network workers off: anything to a Spark
+/// (its own rules decide), and a Spark's answers (`result`, `progress`, `cancel`) to anyone. A
+/// Spark's `assign` to a coding session is not a Spark request.
+pub fn exempt(kind: &str, from: &str, to: Option<&str>) -> bool {
+    to.is_some_and(is_spark) || is_spark(from) && matches!(kind, "result" | "progress" | "cancel")
+}
+
 /// Whether this computer's Spark (`<me_short>/spark`) is registered: its row exists, not ended.
 pub fn registered(store: &Store, me_short: &str) -> Result<bool> {
     Ok(store.session(&format!("{me_short}/{ADDRESS}"))?.is_some())

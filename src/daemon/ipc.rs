@@ -1818,10 +1818,10 @@ pub(crate) fn send(
         false => from.to_string(),
     };
     let from = Key(from);
-    // Network workers off: plain messages only, as before assignments existed, except to and
-    // from a Spark, which takes any member's requests.
+    // Network workers off: plain messages only, as before assignments existed, except a
+    // Spark's requests and answers (`spark::exempt`).
     let plain = kind == "message" && body.get("status").is_none_or(Value::is_null);
-    let spark = spark::is_spark(&from.0) || to.as_ref().is_some_and(|t| spark::is_spark(&t.0));
+    let spark = spark::exempt(kind, &from.0, to.as_ref().map(|t| t.0.as_str()));
     if !plain && !spark && !daemon.team.lock().unwrap().config.network_workers {
         return Err(Response::err(id, UNSUPPORTED));
     }
@@ -1990,12 +1990,14 @@ fn fresh_worker(
     let log = |e: Box<dyn std::error::Error + Send + Sync>| {
         eprintln!("workers: {} {}: {e}", p.kind, p.message_id)
     };
-    if let Some(Taken::Start) = taken.filter(|_| spark::is_spark(&p.to.0)) {
-        spark::release(daemon, &p.message_id);
-    } else if let Some(Taken::Start) = taken {
-        if let Err(e) = workers::start(daemon, &p.message_id) {
-            log(e);
+    match taken {
+        Some(Taken::Start) if spark::is_spark(&p.to.0) => spark::release(daemon, &p.message_id),
+        Some(Taken::Start) => {
+            if let Err(e) = workers::start(daemon, &p.message_id) {
+                log(e);
+            }
         }
+        _ => {}
     }
     if let Some(assign) = cancelled {
         workers::cancel(daemon, &assign, &p.from.0).unwrap_or_else(log);

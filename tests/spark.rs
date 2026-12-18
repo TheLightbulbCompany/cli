@@ -106,6 +106,31 @@ fn an_agent_sessions_assign_is_stored_like_any_teammates() {
         "request_id":"r1","wait":true}),
     );
     assert_eq!(r["receipt"]["state"], "stored", "{r}");
+    // a's Spark answers the session (network workers off on both).
+    let m = take_spark(&a);
+    let r = person(
+        &a,
+        json!({"id":1,"op":"send","from":"spark","reply_to":m["request_id"],"kind":"result",
+        "status":"done","text":"Thursday 2-4pm","request_id":"res1"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let got = b.take_one(&from);
+    assert_eq!(
+        (got["kind"].as_str(), got["text"].as_str()),
+        (Some("result"), Some("Thursday 2-4pm")),
+        "{got}"
+    );
+}
+
+#[test]
+fn a_sparks_assign_to_a_coding_session_is_unsupported_without_network_workers() {
+    let (a, b) = pair(&[]);
+    let r = person(
+        &b,
+        json!({"id":1,"op":"send","from":"spark","to":format!("{}/codex:x", a.short()),
+        "kind":"assign","text":"t","done_when":"d","request_id":"r1"}),
+    );
+    assert_eq!(r["error"], "unsupported", "{r}");
 }
 
 #[test]
