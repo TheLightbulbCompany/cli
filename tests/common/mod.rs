@@ -588,10 +588,20 @@ pub fn register(e: &Env) {
 /// Waits up to 10 s for a message to `e`'s Spark and takes it (as a person: the address is
 /// person-only); the first when more wait.
 pub fn take_spark(e: &Env) -> Value {
+    take_spark_into(e, Value::Null)
+}
+
+/// `take_spark`, its files written into `out`.
+pub fn take_spark_with_files(e: &Env, out: &std::path::Path) -> Value {
+    take_spark_into(e, json!(out))
+}
+
+fn take_spark_into(e: &Env, files_to: Value) -> Value {
     let key = format!("{}/spark", e.short());
     let mut got = vec![];
     until(10, "a message for Spark", || {
-        let r = person(e, json!({"id": 1, "op": "inbox", "key": key}));
+        let req = json!({"id": 1, "op": "inbox", "key": key, "files_to": files_to});
+        let r = person(e, req);
         got = r["messages"].as_array().cloned().unwrap_or_default();
         !got.is_empty()
     });

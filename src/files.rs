@@ -1,19 +1,26 @@
 //! Files on the envelope: only to a Spark address (`<member>/spark`), as an `assign` or a
 //! `result`. A person stages them (`stage`, by sha256, 0600 in `<state>/files/`); the envelope
-//! carries refs (`FileRef::wire`); the reader's `inbox` hands them over (`hand_over`). Never
-//! opened or run here.
+//! carries refs (`FileRef::wire`); the receiving computer fetches them once the message is
+//! stored (`spark::release`, `fetch`), each on its own stream of the member connection; the
+//! reader's `inbox` hands them over (`hand_over`). Never opened or run here.
 
-use crate::mail;
+use crate::daemon::Daemon;
+use crate::net::frames::{self, Frame};
 use crate::store::{Message, Store};
-use crate::Result;
+use crate::{mail, net, Result};
 use data_encoding::HEXLOWER;
+use iroh::endpoint::Connection;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
 
 /// At most this many files on one message.
 pub const MAX_FILES: usize = 10;
@@ -36,9 +43,8 @@ impl FileRef {
     pub fn parse(s: &str) -> Option<FileRef> {
         let mut parts = s.splitn(3, ':');
         let (sha256, size, name) = (parts.next()?, parts.next()?, parts.next()?);
-        let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
         let digits = !size.is_empty() && size.bytes().all(|c| c.is_ascii_digit());
-        if sha256.len() != 64 || !sha256.bytes().all(hex) || !digits || !name_ok(name) {
+        if !is_sha(sha256) || !digits || !name_ok(name) {
             return None;
         }
         Some(FileRef {
@@ -53,11 +59,20 @@ impl FileRef {
     }
 }
 
+/// 64 lowercase hex digits.
+fn is_sha(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// One visible file name, never a path: 1..=255 bytes, no `/`, no leading `.` (no hidden
-/// file such as `.zshenv`, and so not `.` or `..`), no control or bidi/zero-width format
-/// characters (which can disguise an extension).
+/// file such as `.zshenv`, and so not `.` or `..`), no control or invisible format characters
+/// (which can disguise an extension), except the joiners U+200C and U+200D, which real Persian
+/// and emoji names have.
 fn name_ok(name: &str) -> bool {
-    let format = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let format = |c: char| {
+        matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    };
     (1..=255).contains(&name.len())
         && !name.contains('/')
         && !name.starts_with('.')
@@ -191,7 +206,7 @@ pub fn hand_over(
 ) -> Result<Vec<Value>> {
     let (out, delivered) = deliver_all(state, m, files_to);
     if delivered {
-        drop_copies(store, state, m)?;
+        drop_copies(store, state, m, &[])?;
     }
     Ok(out)
 }
@@ -231,11 +246,20 @@ pub fn deliver_all(state: &Path, m: &Message, files_to: Option<&Path>) -> (Vec<V
     (out, all)
 }
 
-/// Removes the store copies of `m`'s files that no other message needs now (`shared`).
-pub fn drop_copies(store: &Store, state: &Path, m: &Message) -> Result<()> {
+/// Removes the store copies of `m`'s files that no other message needs now (`shared`), nor any
+/// of `undelivered`: those taken with `m` whose reader was given store paths.
+pub fn drop_copies(
+    store: &Store,
+    state: &Path,
+    m: &Message,
+    undelivered: &[&Message],
+) -> Result<()> {
     let d = dir(state);
-    for f in m.files.iter().filter_map(|f| FileRef::parse(f)) {
-        if !shared(store, &m.id, &f.sha256)? {
+    let refs = |m: &Message| m.files.iter().filter_map(|f| FileRef::parse(f)).collect();
+    let files: Vec<FileRef> = refs(m);
+    let kept: Vec<FileRef> = undelivered.iter().flat_map(|m| refs(m)).collect();
+    for f in files {
+        if !kept.iter().any(|k| k.sha256 == f.sha256) && !shared(store, &m.id, &f.sha256)? {
             match std::fs::remove_file(d.join(&f.sha256)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -317,14 +341,18 @@ fn quarantine(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn quarantine(_: &Path) {}
 
-/// Whether a message other than `id` still needs `sha`: one in a mailbox, or one sent from
-/// this computer within `HOLD_S` (a teammate may still fetch it, `may_serve`).
+/// Whether a message other than `id` still needs `sha`: one in a mailbox, a teammate's not yet
+/// released to its (`UNRELEASED`), or one sent from this computer within `HOLD_S` (a teammate
+/// may still fetch it, `may_serve`).
 fn shared(store: &Store, id: &str, sha: &str) -> Result<bool> {
     let since = crate::daemon::ipc::now() as i64 - mail::HOLD_S as i64;
     Ok(store.conn().query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.id != ?1 AND m.files LIKE ?2 \
-         AND (EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) \
-              OR (COALESCE(m.origin, 'local') = 'local' AND m.sent_at > ?3)))",
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.id != ?1 AND m.files LIKE ?2 \
+             AND (EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) \
+                  OR (m.origin LIKE 'net:%' AND {UNRELEASED}) \
+                  OR (COALESCE(m.origin, 'local') = 'local' AND m.sent_at > ?3)))"
+        ),
         params![id, format!("%\"{sha}:%"), since],
         |r| r.get(0),
     )?)
@@ -364,21 +392,210 @@ pub fn gc(store: &Store, state: &Path, now: i64) -> Result<usize> {
 /// Whether member `member_short` may fetch `sha256` from here at `now`: a message sent from
 /// this computer to one of its addresses lists it, within `HOLD_S`.
 pub fn may_serve(store: &Store, member_short: &str, sha256: &str, now: i64) -> Result<bool> {
-    let word = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric());
-    // Neither may carry a LIKE pattern.
-    if !word(member_short) || !word(sha256) {
+    // No LIKE pattern in either (`json_each` reads the refs themselves, whatever a name holds).
+    if !member_short.bytes().all(|c| c.is_ascii_alphanumeric()) || !is_sha(sha256) {
         return Ok(false);
     }
     Ok(store.conn().query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE COALESCE(origin, 'local') = 'local' \
-         AND to_key LIKE ?1 AND files LIKE ?2 AND sent_at > ?3)",
+        "SELECT EXISTS (SELECT 1 FROM messages m, json_each(m.files) f \
+         WHERE COALESCE(m.origin, 'local') = 'local' AND m.to_key LIKE ?1 \
+         AND substr(f.value, 1, 65) = ?2 AND m.sent_at > ?3)",
         params![
             format!("{member_short}/%"),
-            format!("%\"{sha256}:%"),
+            format!("{sha256}:"),
             now - mail::HOLD_S as i64
         ],
         |r| r.get(0),
     )?)
+}
+
+/// Bytes read or written at a time.
+const CHUNK: usize = 64 * 1024;
+/// How long a peer has to ask on a stream it opened.
+const ASK: Duration = Duration::from_secs(10);
+/// How long a file stream may go without a byte moving.
+const IDLE: Duration = Duration::from_secs(30);
+/// The longest one fetch may take (the next goes on from its part).
+const FETCH: Duration = Duration::from_secs(30 * 60);
+
+/// Serves member `member_key`'s file streams on `conn`, one at a time, until it closes.
+pub async fn serve(d: Arc<Daemon>, member_key: String, conn: Connection) {
+    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        // Mail goes first.
+        let _ = send.set_priority(-1);
+        // A stream that fails is the peer's to open again.
+        let _ = answer(&d, &member_key, &mut send, &mut recv).await;
+    }
+}
+
+/// Answers one `FileGet` from `member_key`: `not_found` unless `may_serve` says it may have the
+/// file, the file is here and `offset` is within it.
+async fn answer(
+    d: &Daemon,
+    member_key: &str,
+    send: &mut (impl AsyncWrite + Unpin),
+    recv: &mut (impl AsyncRead + Unpin),
+) -> Result<()> {
+    let Frame::FileGet { sha256, offset } = timeout(ASK, frames::read(recv)).await?? else {
+        return Err("not a file_get".into());
+    };
+    let Some((mut file, size)) = to_serve(d, member_key, &sha256).filter(|(_, n)| offset <= *n)
+    else {
+        let (size, refused) = (0, Some("not_found".into()));
+        return frames::write(send, &Frame::FileHead { size, refused }).await;
+    };
+    let refused = None;
+    timeout(
+        IDLE,
+        frames::write(send, &Frame::FileHead { size, refused }),
+    )
+    .await??;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut file = file.take(size - offset);
+    let mut buf = vec![0; CHUNK];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        timeout(IDLE, send.write_all(&buf[..n])).await??;
+    }
+}
+
+/// The store's file `sha256`, opened, and its size, if `member_key` is a member that may have it.
+fn to_serve(d: &Daemon, member_key: &str, sha256: &str) -> Option<(File, u64)> {
+    if !is_sha(sha256) {
+        return None;
+    }
+    let team = d.team.lock().unwrap();
+    let short = team.roster.members.get(member_key)?.short.clone();
+    drop(team);
+    let now = crate::daemon::ipc::now() as i64;
+    if !may_serve(&d.store.lock().unwrap(), &short, sha256, now).ok()? {
+        return None;
+    }
+    let file = open_nofollow(&dir(&d.dir).join(sha256)).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta.len()))
+}
+
+/// Appends what `r` yields to `part` until it holds `size` bytes (nothing past them is read),
+/// then renames it to `<sha256>` beside it, 0600, if that is what the whole of it hashes to; a
+/// mismatch deletes it. A stream that ends or stalls leaves the part to go on from.
+pub async fn receive_into(
+    mut r: impl AsyncRead + Unpin,
+    part: &Path,
+    size: u64,
+    sha256: &str,
+) -> Result<()> {
+    if size > MAX_FILE_BYTES {
+        return Err("file over the size cap".into());
+    }
+    let mut out = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(part)?;
+    let meta = out.metadata()?;
+    if !meta.is_file() {
+        return Err("not a file".into());
+    }
+    out.set_permissions(Permissions::from_mode(0o600))?;
+    let mut held = meta.len();
+    let mut buf = vec![0; CHUNK];
+    while held < size {
+        let want = (size - held).min(CHUNK as u64) as usize;
+        let n = timeout(IDLE, r.read(&mut buf[..want])).await??;
+        if n == 0 {
+            return Err("the stream ended early".into());
+        }
+        out.write_all(&buf[..n])?;
+        held += n as u64;
+    }
+    let sum = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        out.sync_all()?;
+        out.rewind()?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut out, &mut hash)?;
+        Ok(HEXLOWER.encode(&hash.finalize()))
+    })
+    .await??;
+    if sum != sha256 {
+        std::fs::remove_file(part)?;
+        return Err("hash mismatch".into());
+    }
+    Ok(std::fs::rename(part, part.with_file_name(sha256))?)
+}
+
+/// Fetches `f` from member `member_key` into the store, going on from the part an earlier try
+/// left; nothing to do when it is here.
+// ponytail: one file at a time per member (so one peer holds one stream and one part open, and
+// never delays another's); by file if a big one ahead of a small one is ever felt.
+pub async fn fetch(d: &Arc<Daemon>, member_key: &str, f: &FileRef) -> Result<()> {
+    let one = d.key_lock(&format!("files:{member_key}"));
+    let _one = one.lock().await;
+    if have(&d.dir, f) {
+        return Ok(());
+    }
+    let conn = d.peers.conn_of(member_key).ok_or("not connected")?;
+    // A part per member: one that sends other bytes spoils only its own.
+    let part = dir(&d.dir).join(format!("{}.{}.part", f.sha256, net::short(member_key)));
+    let mut offset = std::fs::symlink_metadata(&part).map_or(0, |m| m.len());
+    if offset > f.size {
+        std::fs::remove_file(&part)?;
+        offset = 0;
+    }
+    if !room(&d.dir, f.size - offset) {
+        return Err("no room".into());
+    }
+    let (mut send, mut recv) = timeout(IDLE, conn.open_bi()).await??;
+    let sha256 = f.sha256.clone();
+    frames::write(&mut send, &Frame::FileGet { sha256, offset }).await?;
+    send.finish()?;
+    match timeout(IDLE, frames::read(&mut recv)).await?? {
+        Frame::FileHead {
+            size,
+            refused: None,
+        } if size == f.size => {}
+        Frame::FileHead { refused: None, .. } => return Err("another size".into()),
+        _ => return Err("refused".into()),
+    }
+    timeout(FETCH, receive_into(recv, &part, f.size, &f.sha256)).await?
+}
+
+/// SQL: message `m` is stored here and not yet released to its mailbox (`spark::release`).
+const UNRELEASED: &str = "NOT EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) \
+    AND EXISTS (SELECT 1 FROM receipts r WHERE r.from_key = m.from_key \
+                AND r.request_id = m.request_id AND r.state = 'stored')";
+
+/// Whether message `id` is stored here and not yet released to its mailbox.
+pub fn unreleased(store: &Store, id: &str) -> Result<bool> {
+    Ok(store.conn().query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM messages m WHERE m.id = ?1 AND {UNRELEASED})"),
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The teammates' messages still waiting for their files, by id.
+pub fn pending(store: &Store) -> Result<Vec<String>> {
+    let mut stmt = store.conn().prepare(&format!(
+        "SELECT m.id FROM messages m WHERE m.files IS NOT NULL AND m.origin LIKE 'net:%' \
+         AND {UNRELEASED} ORDER BY m.rowid"
+    ))?;
+    let ids = stmt.query_map([], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// At the daemon's start: goes on fetching for every message still waiting (`pending`).
+pub fn resume(d: &Arc<Daemon>) {
+    let ids = pending(&d.store.lock().unwrap());
+    match ids {
+        Ok(ids) => ids.iter().for_each(|id| crate::spark::release(d, id)),
+        Err(e) => eprintln!("files: resume: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -445,11 +662,22 @@ mod tests {
             "a\u{200B}b",
             "a\u{200E}b",
             "\u{2066}x",
+            "a\u{200F}b",
+            "a\u{061C}b",
+            "a\u{2060}b",
+            "a\u{FEFF}b",
         ] {
             assert_eq!(
                 FileRef::parse(&format!("{}:3:{bad}", "a".repeat(64))),
                 None,
                 "{bad:?}"
+            );
+        }
+        // Real names: Persian (a zero-width non-joiner) and a joined emoji.
+        for good in ["می\u{200C}خواهم.pdf", "👩\u{200D}💻.png"] {
+            assert!(
+                FileRef::parse(&format!("{}:3:{good}", "a".repeat(64))).is_some(),
+                "{good:?}"
             );
         }
         let long = "n".repeat(256);
@@ -760,6 +988,12 @@ mod tests {
         };
         put(&s, "m2", "bbbbbbbbbbbb/spark", &[&named], now);
         assert!(!may_serve(&s, "bbbbbbbbbbbb", &other, now).unwrap());
+        let quoted = FileRef {
+            name: format!("x\"{other}:3:y"),
+            ..ok_ref()
+        };
+        put(&s, "m3", "bbbbbbbbbbbb/spark", &[&quoted], now);
+        assert!(!may_serve(&s, "bbbbbbbbbbbb", &other, now).unwrap());
         // A message that arrived from a teammate is not ours to serve.
         s.conn()
             .execute("UPDATE messages SET origin = 'net:bbbbbbbbbbbb'", [])
@@ -781,5 +1015,119 @@ mod tests {
         let f = ok_ref();
         put(&s, "m2", "b/spark", &[&f], 1);
         assert_eq!(s.message("m2").unwrap().unwrap().files, vec![f.wire()]);
+    }
+
+    const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    #[tokio::test]
+    async fn receive_into_resumes_from_the_part_and_checks_the_hash() {
+        let (d, _s) = setup();
+        let state = d.path();
+        let (part, part2) = (dir(state).join("1.part"), dir(state).join("2.part"));
+        std::fs::write(&part, b"hel").unwrap();
+        receive_into(&b"lo"[..], &part, 5, HELLO_SHA).await.unwrap();
+        let stored = dir(state).join(HELLO_SHA);
+        assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
+        let mode = std::fs::metadata(&stored).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!part.exists());
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(&part2, b"hel").unwrap();
+        assert!(receive_into(&b"LO"[..], &part2, 5, HELLO_SHA)
+            .await
+            .is_err());
+        assert!(!part2.exists() && !stored.exists());
+    }
+
+    #[tokio::test]
+    async fn receive_into_keeps_a_cut_part_and_reads_no_more_than_the_size() {
+        let (d, _s) = setup();
+        let part = dir(d.path()).join("1.part");
+        assert!(receive_into(&b"hel"[..], &part, 5, HELLO_SHA)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), b"hel", "kept to resume");
+        // What a peer sends past the size is never read.
+        let mut more = &b"lo and a lot more"[..];
+        receive_into(&mut more, &part, 5, HELLO_SHA).await.unwrap();
+        assert_eq!(more, b" and a lot more");
+        let over = receive_into(&b"x"[..], &part, MAX_FILE_BYTES + 1, HELLO_SHA).await;
+        assert!(over.is_err() && !part.exists());
+        // Never through a symlink.
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"").unwrap();
+        std::os::unix::fs::symlink(&victim, &part).unwrap();
+        assert!(receive_into(&b"hello"[..], &part, 5, HELLO_SHA)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"");
+    }
+
+    /// `m`, as it arrived from teammate `bbbbbbbbbbbb` with receipt `state`.
+    fn from_net(s: &Store, m: &Message, state: mail::State) {
+        s.conn()
+            .execute(
+                "UPDATE messages SET origin = 'net:bbbbbbbbbbbb' WHERE id = ?1",
+                [&m.id],
+            )
+            .unwrap();
+        mail::advance(
+            s.conn(),
+            &m.from_key,
+            &m.request_id,
+            state,
+            None,
+            None,
+            m.sent_at as u64,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pending_lists_released_messages_waiting_for_files() {
+        let (_d, s) = setup();
+        let f = ok_ref();
+        let to = "aaaaaaaaaaaa/spark";
+        let stored = mail::State::Stored;
+        from_net(&s, &put(&s, "waiting", to, &[&f], 1), stored);
+        from_net(&s, &put(&s, "no-files", to, &[], 1), stored);
+        from_net(&s, &put(&s, "refused", to, &[&f], 1), mail::State::Refused);
+        let placed = put(&s, "placed", to, &[&f], 1);
+        from_net(&s, &placed, stored);
+        s.put_mailbox(to, &placed.id, 1, i64::MAX).unwrap();
+        from_net(&s, &put(&s, "taken", to, &[&f], 1), mail::State::Delivered);
+        put(&s, "mine", "bbbbbbbbbbbb/spark", &[&f], 1);
+        assert_eq!(pending(&s).unwrap(), ["waiting"]);
+    }
+
+    #[test]
+    fn a_copy_stays_while_a_teammates_message_waits_for_its_files() {
+        let (d, s) = setup();
+        let state = d.path();
+        let f = stage(state, &src_with(state, "a.txt", b"a"), None).unwrap();
+        let to = "aaaaaaaaaaaa/spark";
+        let m1 = put(&s, "m1", to, &[&f], 1);
+        let m2 = put(&s, "m2", to, &[&f], 1);
+        from_net(&s, &m1, mail::State::Delivered);
+        from_net(&s, &m2, mail::State::Stored);
+        drop_copies(&s, state, &m1, &[]).unwrap();
+        assert!(have(state, &f), "m2 is not released yet");
+        from_net(&s, &m2, mail::State::Delivered);
+        drop_copies(&s, state, &m1, &[]).unwrap();
+        assert!(!have(state, &f));
+    }
+
+    #[test]
+    fn a_copy_stays_while_another_message_of_the_batch_was_not_delivered() {
+        let (d, s) = setup();
+        let state = d.path();
+        let f = stage(state, &src_with(state, "a.txt", b"a"), None).unwrap();
+        let g = stage(state, &src_with(state, "b.txt", b"b"), None).unwrap();
+        let to = "aaaaaaaaaaaa/spark";
+        let m1 = put(&s, "m1", to, &[&f, &g], 1);
+        let m2 = put(&s, "m2", to, &[&f], 1);
+        drop_copies(&s, state, &m1, &[&m2]).unwrap();
+        assert!(have(state, &f), "m2's reader was given the store path");
+        assert!(!have(state, &g));
     }
 }

@@ -289,6 +289,16 @@ pub enum Frame {
         /// Base64, at most 65 536 bytes decoded.
         bytes: String,
     },
+    /// Asks for the file `sha256` from byte `offset`, on a stream of its own (`files::fetch`);
+    /// never on the main stream.
+    FileGet { sha256: String, offset: u64 },
+    /// The answer, on the same stream: `refused` (why), or the file's whole `size`, then exactly
+    /// `size - offset` raw bytes and the stream's end.
+    FileHead {
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
 }
 
 impl Frame {
@@ -309,6 +319,8 @@ impl Frame {
             Frame::JoinDecision { .. } => "join_decision",
             Frame::ShareGrant { .. } => "share_grant",
             Frame::Stream { .. } => "stream",
+            Frame::FileGet { .. } => "file_get",
+            Frame::FileHead { .. } => "file_head",
         }
     }
 }
@@ -359,7 +371,7 @@ pub fn verify_envelope_sig(member_key: &str, frame: &serde_json::Value) -> bool 
 /// checked by `mail::receive`. An `ack` or `receipt` names a state past `queued`, with a known
 /// reason exactly when it is `refused`, and a `limit` only on a `loop` refusal (that it is bound
 /// to this member is `outbox::acked`'s check). A `share_grant` (retired) is ignored. A
-/// `stream` never rides the control stream, and a `hold_notice` or a
+/// `stream`, `file_get` or `file_head` never rides the control stream, and a `hold_notice` or a
 /// `decision` (retired) is served nowhere. `Err` names the check.
 pub fn from_peer_ok(f: &Frame, peer: &Member) -> std::result::Result<(), &'static str> {
     let check = |ok: bool, why| if ok { Ok(()) } else { Err(why) };
@@ -410,6 +422,7 @@ pub fn from_peer_ok(f: &Frame, peer: &Member) -> std::result::Result<(), &'stati
         }
         // Retired with the desktop app's streams: decoded, then ignored.
         Frame::ShareGrant { .. } => Ok(()),
+        Frame::FileGet { .. } | Frame::FileHead { .. } => Err("a file frame on the main stream"),
         _ => Err("not served"),
     }
 }
@@ -456,6 +469,31 @@ mod tests {
             known: Vec<String>,
             kept: Vec<String>,
         },
+    }
+
+    #[test]
+    fn file_frames_on_the_main_stream_are_dropped() {
+        let peer = Member {
+            key: "k".into(),
+            short: "k".into(),
+            name: "bob".into(),
+            computer: "mbp".into(),
+            person_id: "k".into(),
+            role: crate::roster::Role::Member,
+            admitted_at: 0,
+            by: None,
+        };
+        let (sha256, offset) = ("a".repeat(64), 0);
+        let (size, refused) = (1, None);
+        for f in [
+            Frame::FileGet { sha256, offset },
+            Frame::FileHead { size, refused },
+        ] {
+            assert_eq!(
+                from_peer_ok(&f, &peer),
+                Err("a file frame on the main stream")
+            );
+        }
     }
 
     fn sample_session(status: sessions::Status, waiting_for: Option<&str>) -> sessions::Session {

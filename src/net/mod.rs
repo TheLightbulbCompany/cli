@@ -14,6 +14,8 @@
 //! Mail: an `envelope` is checked and stored by `mail::receive` and answered with an `ack`;
 //! later changes to it go back as `receipt`s. The sender's outbox (`outbox`) is flushed on
 //! each `hello` and every second.
+//!
+//! Files: every stream after the first asks for one file (`files::serve`).
 
 pub mod frames;
 mod memsync;
@@ -26,7 +28,7 @@ use crate::sessions::Key;
 use crate::spark;
 use crate::workers::{self, Taken};
 use crate::Result;
-use crate::{holds, identity, outbox, relay};
+use crate::{files, holds, identity, outbox, relay};
 use frames::Frame;
 use iroh::endpoint::{presets, Connection, VarInt};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, Watcher};
@@ -589,6 +591,11 @@ impl Peers {
             .map(f)
     }
 
+    /// `member`'s connection, for a file stream of its own (`files::fetch`).
+    pub fn conn_of(&self, member: &str) -> Option<Connection> {
+        self.ok_link(member, |l| l.conn.clone())
+    }
+
     /// Queues `f` on `member`'s connection; fails when it has none.
     pub fn send(&self, member: &str, f: Frame) -> Result<()> {
         match self.ok_link(member, |l| l.tx.send((f, None)).is_ok()) {
@@ -1080,6 +1087,7 @@ impl Net {
             tokio::select! {
                 _ = writer => {}
                 _ = reader => {}
+                _ = files::serve(d.clone(), key.clone(), conn.clone()) => {}
             }
         }
         // The peer took another connection from our key in this one's place: for a workspace's

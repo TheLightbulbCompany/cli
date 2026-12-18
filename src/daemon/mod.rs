@@ -361,6 +361,7 @@ pub async fn run(dir: &Path) -> Result<()> {
     crate::workers::reap(&daemon);
     // The dialogs of the holds still open went with the last daemon.
     crate::holds::reraise(&daemon);
+    crate::files::resume(&daemon);
 
     // We hold the lock, so any socket file left behind is stale.
     let sock = dir.join(paths::SOCKET);
@@ -684,6 +685,117 @@ fn answers_ping(sock: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::{self, FileRef};
+    use crate::mail::State;
+    use crate::store::Message;
+    use serde_json::json;
+
+    /// A running daemon in a temp state dir (no local network).
+    async fn booted() -> (tempfile::TempDir, Arc<Daemon>, net::Net) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            lan: false,
+            relay: Some("http://127.0.0.1:9".into()),
+            ..Config::default()
+        };
+        let (d, net) = boot(dir.path(), config).await.unwrap();
+        (dir, d, net)
+    }
+
+    /// Message `id` from teammate `bbbbbbbbbbbb` to `d`'s Spark, listing `f`, stored at `at`.
+    fn arrived(d: &Daemon, id: &str, f: &FileRef, at: i64) {
+        let m = Message {
+            id: id.into(),
+            request_id: id.into(),
+            from_key: "bbbbbbbbbbbb/spark".into(),
+            to_key: format!("{}/spark", d.identity.short),
+            kind: "assign".into(),
+            origin: Some("net:bbbbbbbbbbbb".into()),
+            sent_at: at,
+            files: vec![f.wire()],
+            ..Default::default()
+        };
+        let s = d.store.lock().unwrap();
+        s.put_message(&m).unwrap();
+        let (stored, at) = (State::Stored, at as u64);
+        mail::advance(s.conn(), &m.from_key, id, stored, None, None, at).unwrap();
+    }
+
+    /// Message `id`'s receipt here, and whether it is in a mailbox.
+    fn at(d: &Daemon, id: &str) -> (State, bool) {
+        let s = d.store.lock().unwrap();
+        let from = Key("bbbbbbbbbbbb/spark".into());
+        let r = mail::receipt(&s, &from, id).unwrap().unwrap();
+        let q = "SELECT EXISTS (SELECT 1 FROM mailbox WHERE message_id = ?1)";
+        let queued = s.conn().query_row(q, [id], |r| r.get(0)).unwrap();
+        (r.state, queued)
+    }
+
+    /// A file staged in `d`'s store, and one that is not there.
+    fn here_and_missing(d: &Daemon) -> (FileRef, FileRef) {
+        let src = d.dir.join("src");
+        fs::write(&src, b"hello").unwrap();
+        let here = files::stage(&d.dir, &src, None).unwrap();
+        let sha256 = "a".repeat(64);
+        let missing = FileRef {
+            sha256,
+            ..here.clone()
+        };
+        (here, missing)
+    }
+
+    #[tokio::test]
+    async fn a_send_whose_staged_file_went_is_retryable() {
+        let (_dir, d, _net) = booted().await;
+        let (here, missing) = here_and_missing(&d);
+        let send = |f: &FileRef| {
+            let body = json!({"from": "desk", "to": "spark", "kind": "assign", "text": "x",
+                "done_when": "y", "request_id": "r1"});
+            ipc::send(1, &body, &d, ipc::Caller(None), Some(vec![f.wire()]))
+        };
+        let Err(r) = send(&missing) else {
+            panic!("sent without its file");
+        };
+        assert_eq!((r.ok, &r.body["error"]), (false, &json!("internal")));
+        assert_eq!(r.body["reason"], "file_gone");
+        // Nothing was stored: the same request id goes on (refused only for want of a Spark).
+        let Ok((_, r)) = send(&here) else {
+            panic!("not routed");
+        };
+        assert_eq!(r.reason.as_deref(), Some("no_worker"));
+    }
+
+    #[tokio::test]
+    async fn a_message_is_released_once_its_files_are_here_or_given_up() {
+        let (_dir, d, _net) = booted().await;
+        let (here, missing) = here_and_missing(&d);
+        let now = ipc::now() as i64;
+        arrived(&d, "here", &here, now);
+        arrived(&d, "waits", &missing, now);
+        arrived(&d, "old", &missing, now - mail::HOLD_S as i64 - 1);
+        arrived(&d, "cancelled", &missing, now);
+        let cancel = Message {
+            id: "c".into(),
+            request_id: "c".into(),
+            from_key: "bbbbbbbbbbbb/spark".into(),
+            to_key: format!("{}/spark", d.identity.short),
+            kind: "cancel".into(),
+            reply_to: Some("cancelled".into()),
+            ..Default::default()
+        };
+        d.store.lock().unwrap().put_message(&cancel).unwrap();
+        // What a daemon's start does.
+        files::resume(&d);
+        assert_eq!(at(&d, "here"), (State::Stored, true));
+        assert_eq!(at(&d, "waits"), (State::Stored, false));
+        assert_eq!(at(&d, "old"), (State::Expired, false));
+        assert_eq!(at(&d, "cancelled"), (State::Expired, false));
+        // A message already taken is not put back.
+        let to = Key(format!("{}/spark", d.identity.short));
+        mail::take(&d.store.lock().unwrap(), &to, now as u64).unwrap();
+        crate::spark::release(&d, "here");
+        assert_eq!(at(&d, "here"), (State::Delivered, false));
+    }
 
     #[test]
     fn a_read_is_due_sooner_while_a_session_waits() {

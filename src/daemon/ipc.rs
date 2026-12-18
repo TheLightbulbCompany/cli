@@ -1783,7 +1783,8 @@ pub fn now() -> u64 {
 /// (`super::deliver`) if its tier is `push`; mail under another member's prefix goes to the
 /// outbox (`queued`, `where` that member's computer), `not_member` for a prefix no member has.
 /// `staged` are its files' refs (`stage_files`); `None`, or files `files::check` refuses for
-/// where the message goes, are refused `unsupported`.
+/// where the message goes, are refused `unsupported`; one no longer in the store is `internal`
+/// with reason `file_gone` (send again).
 pub(crate) fn send(
     id: u64,
     body: &Value,
@@ -1875,7 +1876,16 @@ pub(crate) fn send(
         mail::Prep::Done(r) => return Ok((from, r)),
     };
     match staged.filter(|f| files::check(f, &p.to.0, &p.kind).is_ok()) {
-        Some(f) => p.files = f,
+        Some(f) => {
+            // Staged before the lock: a hand-over of the same file may have dropped the copy
+            // since. Nothing is stored yet, so the same request may be sent again.
+            let mut refs = f.iter().filter_map(|f| files::FileRef::parse(f));
+            if !refs.all(|f| files::have(&daemon.dir, &f)) {
+                let gone = json!({ "reason": "file_gone" });
+                return Err(Response::err_with(id, INTERNAL, gone));
+            }
+            p.files = f;
+        }
         None => {
             let r = mail::refuse(store.conn(), &from, rid, "unsupported", None, now());
             return Ok((from, r.map_err(internal)?));
@@ -2302,9 +2312,12 @@ async fn hand_over(
         return eprintln!("ipc: hand over: the copy task failed");
     };
     {
+        let (delivered, not): (Vec<_>, Vec<_>) =
+            with.iter().zip(&done).partition(|(_, (_, all))| *all);
+        let not: Vec<_> = not.into_iter().map(|(m, _)| m).collect();
         let store = daemon.store.lock().unwrap();
-        for (m, _) in with.iter().zip(&done).filter(|(_, (_, all))| *all) {
-            if let Err(e) = files::drop_copies(&store, &daemon.dir, m) {
+        for (m, _) in delivered {
+            if let Err(e) = files::drop_copies(&store, &daemon.dir, m, &not) {
                 eprintln!("ipc: hand over {}: {e}", m.id);
             }
         }
