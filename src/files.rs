@@ -13,6 +13,7 @@ use iroh::endpoint::Connection;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -188,6 +189,56 @@ pub fn room(state: &Path, incoming: u64) -> bool {
         .map(|m| m.len())
         .sum();
     used.saturating_add(incoming) <= MAX_STORE_BYTES
+}
+
+/// Whether member `short`'s `incoming` files keep it within half the store: with each file
+/// (once) of its messages whose copies are kept (`gc`), at its full size while the message
+/// waits for it (`UNRELEASED`), else at what is on disk, its part included.
+pub fn share_ok(
+    store: &Store,
+    state: &Path,
+    short: &str,
+    incoming: &[FileRef],
+    now: i64,
+) -> Result<bool> {
+    let d = dir(state);
+    let on_disk = |name: String| std::fs::symlink_metadata(d.join(name)).map_or(0, |m| m.len());
+    let mut held: HashMap<String, u64> = HashMap::new();
+    let mut hold = |sha: String, size: u64| {
+        let n = held.entry(sha).or_default();
+        *n = size.max(*n);
+    };
+    for f in incoming {
+        hold(f.sha256.clone(), f.size);
+    }
+    let mut stmt = store.conn().prepare(&format!(
+        "SELECT f.value, ({UNRELEASED}) FROM messages m, json_each(m.files) f \
+         WHERE m.origin = ?1 AND (m.sent_at > ?2 OR ({UNRELEASED}) \
+         OR EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id))"
+    ))?;
+    let since = now - mail::HOLD_S as i64;
+    let rows = stmt.query_map(params![format!("net:{short}"), since], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    for row in rows {
+        let (wire, waits) = row?;
+        let Some(f) = FileRef::parse(&wire) else {
+            continue;
+        };
+        let size = if waits {
+            f.size
+        } else {
+            on_disk(f.sha256.clone()) + on_disk(part_name(&f.sha256, short))
+        };
+        hold(f.sha256, size);
+    }
+    Ok(held.values().sum::<u64>() <= MAX_STORE_BYTES / 2)
+}
+
+/// The part of `sha256` that member `short` sends: its own, so one that sends other bytes
+/// spoils no one else's.
+fn part_name(sha256: &str, short: &str) -> String {
+    format!("{sha256}.{short}.part")
 }
 
 /// Whether `<files>/<sha>` is here with `f.size` bytes.
@@ -409,6 +460,8 @@ pub fn may_serve(store: &Store, member_short: &str, sha256: &str, now: i64) -> R
     )?)
 }
 
+/// `fetch`'s error for bytes that do not hash to the file's sha.
+pub const MISMATCH: &str = "hash mismatch";
 /// Bytes read or written at a time.
 const CHUNK: usize = 64 * 1024;
 /// How long a peer has to ask on a stream it opened.
@@ -428,6 +481,15 @@ pub async fn serve(d: Arc<Daemon>, member_key: String, conn: Connection) {
     }
 }
 
+/// Writes `f` within `limit`: a peer may never give the stream credit.
+async fn write_within(
+    send: &mut (impl AsyncWrite + Unpin),
+    f: &Frame,
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, frames::write(send, f)).await?
+}
+
 /// Answers one `FileGet` from `member_key`: `not_found` unless `may_serve` says it may have the
 /// file, the file is here and `offset` is within it.
 async fn answer(
@@ -442,14 +504,10 @@ async fn answer(
     let Some((mut file, size)) = to_serve(d, member_key, &sha256).filter(|(_, n)| offset <= *n)
     else {
         let (size, refused) = (0, Some("not_found".into()));
-        return frames::write(send, &Frame::FileHead { size, refused }).await;
+        return write_within(send, &Frame::FileHead { size, refused }, IDLE).await;
     };
     let refused = None;
-    timeout(
-        IDLE,
-        frames::write(send, &Frame::FileHead { size, refused }),
-    )
-    .await??;
+    write_within(send, &Frame::FileHead { size, refused }, IDLE).await?;
     file.seek(SeekFrom::Start(offset))?;
     let mut file = file.take(size - offset);
     let mut buf = vec![0; CHUNK];
@@ -524,7 +582,7 @@ pub async fn receive_into(
     .await??;
     if sum != sha256 {
         std::fs::remove_file(part)?;
-        return Err("hash mismatch".into());
+        return Err(MISMATCH.into());
     }
     Ok(std::fs::rename(part, part.with_file_name(sha256))?)
 }
@@ -540,8 +598,7 @@ pub async fn fetch(d: &Arc<Daemon>, member_key: &str, f: &FileRef) -> Result<()>
         return Ok(());
     }
     let conn = d.peers.conn_of(member_key).ok_or("not connected")?;
-    // A part per member: one that sends other bytes spoils only its own.
-    let part = dir(&d.dir).join(format!("{}.{}.part", f.sha256, net::short(member_key)));
+    let part = dir(&d.dir).join(part_name(&f.sha256, net::short(member_key)));
     let mut offset = std::fs::symlink_metadata(&part).map_or(0, |m| m.len());
     if offset > f.size {
         std::fs::remove_file(&part)?;
@@ -552,7 +609,7 @@ pub async fn fetch(d: &Arc<Daemon>, member_key: &str, f: &FileRef) -> Result<()>
     }
     let (mut send, mut recv) = timeout(IDLE, conn.open_bi()).await??;
     let sha256 = f.sha256.clone();
-    frames::write(&mut send, &Frame::FileGet { sha256, offset }).await?;
+    write_within(&mut send, &Frame::FileGet { sha256, offset }, IDLE).await?;
     send.finish()?;
     match timeout(IDLE, frames::read(&mut recv)).await?? {
         Frame::FileHead {
@@ -1081,6 +1138,52 @@ mod tests {
             m.sent_at as u64,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn one_member_holds_at_most_half_the_store() {
+        let (d, s) = setup();
+        let state = d.path();
+        let to = "aaaaaaaaaaaa/spark";
+        let now = crate::daemon::ipc::now() as i64;
+        let file = |c: char, n: usize| FileRef {
+            sha256: format!("{c}{n:063}"),
+            size: MAX_FILE_BYTES,
+            name: "x".into(),
+        };
+        let ten = |c: char| (0..10).map(|n| file(c, n)).collect::<Vec<_>>();
+        let fits = |short: &str, f: &[FileRef]| share_ok(&s, state, short, f, now).unwrap();
+        let bob = "bbbbbbbbbbbb";
+        assert!(fits(bob, &ten('a')), "a full message fits");
+        // Expected: stored here, not fetched yet.
+        let waits = ten('a');
+        let m = put(&s, "m1", to, &waits.iter().collect::<Vec<_>>(), now);
+        from_net(&s, &m, mail::State::Stored);
+        assert!(!fits(bob, &[file('b', 0)]));
+        assert!(fits(bob, &[file('a', 0)]), "the same file counts once");
+        assert!(fits("cccccccccccc", &ten('b')), "another member's share");
+        // Given up: only what is on disk counts, a part too.
+        from_net(&s, &m, mail::State::Expired);
+        assert!(fits(bob, &[file('b', 0)]));
+        let sized = |name: String| {
+            let f = File::create(dir(state).join(name)).unwrap();
+            f.set_len(MAX_FILE_BYTES).unwrap();
+        };
+        (0..9).for_each(|n| sized(file('a', n).sha256));
+        sized(format!("{}.{bob}.part", file('a', 9).sha256));
+        assert!(!fits(bob, &[file('b', 0)]));
+        assert!(fits("cccccccccccc", &ten('b')));
+    }
+
+    #[tokio::test]
+    async fn a_frame_a_peer_never_takes_is_given_up() {
+        // One byte of credit, never read.
+        let (mut tx, _rx) = tokio::io::duplex(1);
+        let (size, refused) = (0, None);
+        let f = Frame::FileHead { size, refused };
+        let wrote = write_within(&mut tx, &f, Duration::from_millis(50));
+        let wrote = timeout(Duration::from_secs(5), wrote).await;
+        assert!(wrote.expect("given up").is_err());
     }
 
     #[test]

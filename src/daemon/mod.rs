@@ -784,12 +784,22 @@ mod tests {
             ..Default::default()
         };
         d.store.lock().unwrap().put_message(&cancel).unwrap();
+        // Cancelled too, its file here by now: never handed over after its cancel.
+        arrived(&d, "cancelled-here", &here, now);
+        let cancel = Message {
+            id: "c2".into(),
+            request_id: "c2".into(),
+            reply_to: Some("cancelled-here".into()),
+            ..cancel
+        };
+        d.store.lock().unwrap().put_message(&cancel).unwrap();
         // What a daemon's start does.
         files::resume(&d);
         assert_eq!(at(&d, "here"), (State::Stored, true));
         assert_eq!(at(&d, "waits"), (State::Stored, false));
         assert_eq!(at(&d, "old"), (State::Expired, false));
         assert_eq!(at(&d, "cancelled"), (State::Expired, false));
+        assert_eq!(at(&d, "cancelled-here"), (State::Expired, false));
         // A message already taken is not put back.
         let to = Key(format!("{}/spark", d.identity.short));
         mail::take(&d.store.lock().unwrap(), &to, now as u64).unwrap();

@@ -1035,7 +1035,7 @@ pub fn send(
 /// its reason; `hops` at
 /// `MAX_HOPS` or more, or below one past a message of ours it answers (`hops_ok`), or the
 /// `LOOP_LIMIT`th send in `LOOP_WINDOW_S` from one member to `to`, is `loop`; files past
-/// `files::room` are `busy`; then
+/// `files::room`, or past the member's share of it (`files::share_ok`), are `busy`; then
 /// stored for `to` with origin `net:<peer short>`, timed by its arrival (`now`), and
 /// remembered in `seen_ids`. (No one holds a member's message: membership is the gate.)
 #[allow(clippy::too_many_arguments)]
@@ -1174,8 +1174,13 @@ pub fn receive(
     {
         return looped(RATE);
     }
-    if !refs.is_empty() && !crate::files::room(store.dir(), refs.iter().map(|f| f.size).sum()) {
-        return refused("busy");
+    if !refs.is_empty() {
+        let (dir, bytes) = (store.dir(), refs.iter().map(|f| f.size).sum());
+        if !crate::files::room(dir, bytes)
+            || !crate::files::share_ok(store, dir, &peer.short, &refs, now as i64)?
+        {
+            return refused("busy");
+        }
     }
     // Not in my own roster (removed): nothing here is mine to accept. Every member of the
     // network is trusted: membership is the gate.

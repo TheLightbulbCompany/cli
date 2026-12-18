@@ -79,8 +79,8 @@ pub fn release(d: &Arc<Daemon>, message_id: &str) {
 
 /// One try at releasing `message_id`; the message when it still waits for files. The check that
 /// they are here and the mailbox row are under one store lock, so no hand-over drops one in
-/// between (`files::drop_copies`). It stops waiting (receipt `expired`, the sender told) once
-/// `HOLD_S` old, or when its asker cancelled it.
+/// between (`files::drop_copies`). A teammate's message with files is given up (`give_up`) when
+/// its asker cancelled it (the cancel went ahead of it), or once `HOLD_S` old without them.
 fn place(d: &Arc<Daemon>, message_id: &str) -> Result<Option<Message>> {
     let store = d.store.lock().unwrap();
     let Some(m) = store.message(message_id)? else {
@@ -90,21 +90,22 @@ fn place(d: &Arc<Daemon>, message_id: &str) -> Result<Option<Message>> {
         return Ok(None);
     }
     let from_net = m.origin.as_deref().is_some_and(|o| o.starts_with("net:"));
-    let mut refs = m.files.iter().filter_map(|f| FileRef::parse(f));
-    if from_net && !refs.all(|f| files::have(&d.dir, &f)) {
-        let now = ipc::now();
+    if from_net && !m.files.is_empty() {
         let cancelled: bool = store.conn().query_row(
             "SELECT EXISTS (SELECT 1 FROM messages WHERE kind = 'cancel' AND reply_to = ?1)",
             [&m.id],
             |r| r.get(0),
         )?;
-        if !cancelled && m.sent_at > now as i64 - mail::HOLD_S as i64 {
+        let mut refs = m.files.iter().filter_map(|f| FileRef::parse(f));
+        let waits = !refs.all(|f| files::have(&d.dir, &f));
+        let old = m.sent_at <= ipc::now() as i64 - mail::HOLD_S as i64;
+        if cancelled || waits && old {
+            give_up(d, &store, &m)?;
+            return Ok(None);
+        }
+        if waits {
             return Ok(Some(m));
         }
-        let (conn, expired) = (store.conn(), State::Expired);
-        mail::advance(conn, &m.from_key, &m.request_id, expired, None, None, now)?;
-        d.peers.outbox.notify_one();
-        return Ok(None);
     }
     store.put_mailbox(&m.to_key, &m.id, m.sent_at, i64::MAX)?;
     drop(store);
@@ -112,28 +113,59 @@ fn place(d: &Arc<Daemon>, message_id: &str) -> Result<Option<Message>> {
     Ok(None)
 }
 
-/// Fetches teammate message `m`'s files from its sender, then `place`s it, until that is done
-/// with it.
+/// Ends waiting message `m`: its receipt `expired`, its sender told.
+fn give_up(d: &Daemon, store: &Store, m: &Message) -> Result<()> {
+    let (conn, expired, now) = (store.conn(), State::Expired, ipc::now());
+    mail::advance(conn, &m.from_key, &m.request_id, expired, None, None, now)?;
+    d.peers.outbox.notify_one();
+    Ok(())
+}
+
+/// How many times a file may arrive as other bytes before its message is given up.
+const MAX_MISMATCHES: u32 = 3;
+
+/// Fetches teammate message `m`'s files from its sender, `place`s it after each, until that is
+/// done with it, or a file came as other bytes `MAX_MISMATCHES` times (asked for again at once).
 async fn fetch_then_place(d: Arc<Daemon>, m: Message) {
     let from = sessions::member_of(&m.from_key).unwrap_or_default();
+    let mut refs: Vec<_> = (m.files.iter().filter_map(|f| FileRef::parse(f)))
+        .map(|f| (f, 0))
+        .collect();
     let mut said = String::new();
     loop {
-        let member = d.team.lock().unwrap().roster.by_short(from).cloned();
-        for f in m.files.iter().filter_map(|f| FileRef::parse(f)) {
-            let Some(member) = &member else { break };
-            if let Err(e) = files::fetch(&d, &member.key, &f).await {
-                // Once per cause, not on every try.
-                let why = format!("files: {} of {}: {e}", f.sha256, m.id);
-                if why != said {
-                    eprintln!("{why}");
-                    said = why;
+        for (f, bad) in &mut refs {
+            loop {
+                let member = d.team.lock().unwrap().roster.by_short(from).cloned();
+                let fetched = match &member {
+                    Some(member) => files::fetch(&d, &member.key, f).await,
+                    None => Err("its sender is no member".into()),
+                };
+                let why = fetched.err().map(|e| e.to_string());
+                let mismatch = why.as_deref() == Some(files::MISMATCH);
+                if let Some(why) = why {
+                    // Once per cause, not on every try.
+                    let why = format!("files: {} of {}: {why}", f.sha256, m.id);
+                    if why != said {
+                        eprintln!("{why}");
+                        said = why;
+                    }
+                }
+                *bad += u32::from(mismatch);
+                let placed = if *bad >= MAX_MISMATCHES {
+                    give_up(&d, &d.store.lock().unwrap(), &m).map(|()| None)
+                } else {
+                    place(&d, &m.id)
+                };
+                match placed {
+                    Ok(None) => return,
+                    Ok(Some(_)) => {}
+                    Err(e) => eprintln!("spark: release {}: {e}", m.id),
+                }
+                // On a store error too: the next try is after `RETRY`.
+                if !mismatch || *bad >= MAX_MISMATCHES {
+                    break;
                 }
             }
-        }
-        match place(&d, &m.id) {
-            Ok(None) => return,
-            Ok(Some(_)) => {}
-            Err(e) => eprintln!("spark: release {}: {e}", m.id),
         }
         tokio::time::sleep(RETRY).await;
     }
