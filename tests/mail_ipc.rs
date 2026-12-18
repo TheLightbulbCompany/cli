@@ -402,6 +402,7 @@ async fn an_assignment_is_delivered_with_its_fields_and_its_reply_is_its_result(
     assert_eq!(m["kind"], "result");
     assert_eq!(m["status"], "done");
     assert_eq!(m["reply_to"], assign_id);
+    assert_eq!(m["reply_to_request"], "as1");
     let f = m["framed"].as_str().unwrap();
     assert!(f.starts_with("[Lightbulb result from "), "{f}");
     assert!(f.contains("\"replyTo\":\"as1\""), "{f}");
@@ -520,6 +521,7 @@ async fn an_assignment_past_its_deadline_fails_timed_out_in_the_askers_inbox() {
     assert_eq!(ms[0]["status"], "failed");
     assert_eq!(ms[0]["reason"], "timed_out");
     assert_eq!(ms[0]["reply_to"], assign_id);
+    assert_eq!(ms[0]["reply_to_request"], "as1");
     assert_eq!(ms[0]["from"], b);
     let r = call(
         &mut l,

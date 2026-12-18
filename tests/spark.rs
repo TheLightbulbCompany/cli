@@ -252,6 +252,7 @@ fn a_progress_reaches_the_askers_spark_and_leaves_the_request_open() {
         got["reply_to"].is_string() && got["reply_to"] == got["thread"],
         "{got}"
     );
+    assert_eq!(got["reply_to_request"], "r1", "{got}");
     // The answer still lands.
     person(
         &a,
