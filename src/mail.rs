@@ -3018,12 +3018,12 @@ mod tests {
     }
 
     /// A cancel must target the session its assignment targeted.
+    /// An answer's state and `limit`.
+    type Seen = (State, Option<String>);
+
     /// `m/codex:1`'s assign to `p/claude:new` is answered by `p/claude:abc` (`n` messages first,
     /// then a result, then another result); the answers' states.
-    fn flood(
-        n: usize,
-        kinds: &[&str],
-    ) -> (Vec<(State, Option<String>)>, Vec<(State, Option<String>)>) {
+    fn flood(n: usize, kinds: &[&str]) -> (Vec<Seen>, Vec<Seen>) {
         let (_d, s) = setup();
         let (peer, roster, _) = peer_mail("m/codex:1", "x");
         let a = assigned_new(&s, "m/codex:1", "p/claude:new", "a1");
