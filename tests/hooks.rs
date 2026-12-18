@@ -681,6 +681,12 @@ fn session_end_pinned_to_another_live_process_does_not_end_the_row() {
     // A hook from this test's own (live, different) process.
     assert_eq!(net.hook("claude", "session-end", "claude-session-end"), "");
     assert!(net.session(&key).is_some());
+    // The same hook for a row this process owns ends it.
+    let mine = Net::new();
+    let me = os::process(std::process::id()).unwrap();
+    let key = register(&mine, C1, me.pid, me.birth_micros);
+    assert_eq!(mine.hook("claude", "session-end", "claude-session-end"), "");
+    assert!(mine.session(&key).is_none());
 }
 
 #[test]
@@ -689,6 +695,7 @@ fn register_cannot_overwrite_a_key_owned_by_another_live_process() {
     let other = Other::new();
     let key = register(&net, C1, other.1.pid, other.1.birth_micros);
     let me = os::process(std::process::id()).unwrap();
+    // Under its own pid.
     let r = net.call(
         json!({"id": 1, "op": "register", "session": {"provider": "claude",
         "conversation": C1, "pid": me.pid, "birth_micros": me.birth_micros, "cwd": "/"},
@@ -698,12 +705,33 @@ fn register_cannot_overwrite_a_key_owned_by_another_live_process() {
         (r["error"].clone(), r["reason"].clone()),
         (json!("bad_request"), json!("owned_by_live_process"))
     );
-    assert_eq!(net.session(&key).unwrap()["pid"], other.1.pid);
-    // The owner itself may re-register.
+    // Forging the owner as `caller` is no better: the peer's own process chain decides.
     let r = net.call(
         json!({"id": 1, "op": "register", "session": {"provider": "claude",
-        "conversation": C1, "pid": other.1.pid, "birth_micros": other.1.birth_micros,
-        "cwd": "/"}, "caller": {"pid": other.1.pid, "birth_micros": other.1.birth_micros}}),
+        "conversation": C1, "pid": me.pid, "birth_micros": me.birth_micros, "cwd": "/"},
+        "caller": {"pid": other.1.pid, "birth_micros": other.1.birth_micros}}),
+    );
+    assert_eq!(
+        (r["error"].clone(), r["reason"].clone()),
+        (json!("bad_request"), json!("not_owner")),
+        "{r}"
+    );
+    assert_eq!(net.session(&key).unwrap()["pid"], other.1.pid);
+}
+
+/// A hook whose process chain includes the owner may re-register: this process is above it.
+#[test]
+fn the_owners_own_hook_may_re_register() {
+    let net = Net::new();
+    let me = os::process(std::process::id()).unwrap();
+    let key = register(&net, C1, me.pid, me.birth_micros);
+    net.hook("claude", "user-prompt-submit", "claude-user-prompt-submit");
+    assert_eq!(net.session(&key).unwrap()["status"], "live");
+    assert_eq!(net.session(&key).unwrap()["pid"], me.pid);
+    let r = net.call(
+        json!({"id": 1, "op": "register", "session": {"provider": "claude",
+        "conversation": C1, "pid": me.pid, "birth_micros": me.birth_micros, "cwd": "/"},
+        "caller": {"pid": me.pid, "birth_micros": me.birth_micros}}),
     );
     assert_eq!(r["ok"], true, "{r}");
 }

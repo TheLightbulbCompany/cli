@@ -253,12 +253,14 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
                 }),
             )
         }
+        // `person {}` -> `{person}`: whether a person asks (`setup` checks before it changes anything).
+        "person" => Response::ok(id, json!({ "person": for_a_person() })),
         "shutdown" if !for_a_person() => refused(id, "not_a_person"),
         "shutdown" => {
             daemon.shutdown.notify_one();
             Response::ok(id, json!({}))
         }
-        "register" => register(id, body, daemon),
+        "register" => register(id, body, daemon, caller),
         // `sessions {handle?, headless?}`: `headless` adds the runs no list shows, for telling who
         // is calling; with a handle, the live session of it (`not_found` when none
         // is; `bad_request` for a string that is no handle, which is a name).
@@ -1104,7 +1106,7 @@ pub(crate) fn refused(id: u64, reason: &str) -> Response {
 /// tell the session) is set only when `key` has open assignments (no result, deadline ahead)
 /// and something changed since the last block (a new assignment or a result for one); the
 /// answer is given once per change, so a session can end on its second Stop with nothing new.
-/// With `caller`, only the session's own process may ask (as `inbox`). Network workers off:
+/// Only the session's own process (the peer or above it) may ask, as for `inbox`. Network workers off:
 /// `{}`.
 fn assignments_guard(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
     let Some(key) = body["key"].as_str().filter(|_| caller(body).is_ok()) else {
@@ -1140,9 +1142,9 @@ fn assignments_guard(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Re
 
 /// `end {key, caller?, if_gone?, reason?}` -> `{ended}`: ends the session row (kept, ended);
 /// `reason` is `process-exited` (default), `moved-on`, `job-done` or `session-end`;
-/// its mail stays for the hold. With `caller`, only the row's own process may end it; with `if_gone`, also
-/// anyone once the row's process is dead. `ended: false` when refused. Neither field (the
-/// CLI) ends it outright.
+/// its mail stays for the hold. Only the row's own process (the peer or above it, `owns`) may end it; with
+/// `if_gone`, also anyone once the row's process is dead. `ended: false` when refused. A
+/// `caller` outside the peer's chain is never trusted.
 fn end(id: u64, key: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
     if caller(body).is_err() {
         return Response::err(id, BAD_REQUEST);
@@ -1211,7 +1213,7 @@ struct Register {
 /// live process is refused (`bad_request`, reason `owned_by_live_process`). `status` is `idle` (default),
 /// `busy` (stored as live) or `waiting` (with `waiting_for`, at most 64 characters, what for); `conversation` is `[A-Za-z0-9._-]{1,128}`. `repo` and `branch` are
 /// what the hook read from `cwd`'s `.git` (it has the folder access the person gave the agent).
-fn register(id: u64, body: &Value, daemon: &Daemon) -> Response {
+fn register(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
     let Ok(r) = serde_json::from_value::<Register>(body["session"].clone()) else {
         return Response::err(id, BAD_REQUEST);
     };
@@ -1234,6 +1236,11 @@ fn register(id: u64, body: &Value, daemon: &Daemon) -> Response {
     let Ok(caller) = caller(body) else {
         return Response::err(id, BAD_REQUEST);
     };
+    // A `caller` is never trusted: it must be the peer or above it, else any process could
+    // name a live owner and take its key (and with it `owns`).
+    if caller.is_some_and(|c| !in_chain(peer, c)) {
+        return refused(id, "not_owner");
+    }
     let me = caller.unwrap_or((r.pid, r.birth_micros));
     let key = Key::new(&daemon.identity.short, &r.provider, &r.conversation);
     // A folder turned off is not shown to anyone: its sessions are not registered at all, and
@@ -2148,8 +2155,8 @@ async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Cal
 }
 
 /// `inbox {key, wait_secs?}` -> `{messages}` (`records`): takes (and so delivers) what waits for `key`;
-/// with `wait_secs` (at most 600) it first waits for something to arrive. With `caller`, only
-/// the row's own process may take it (`bad_request`, reason `not_owner`, otherwise).
+/// with `wait_secs` (at most 600) it first waits for something to arrive. Only
+/// the row's own process (the peer or above it) may take it (`bad_request`, reason `not_owner`, otherwise).
 async fn inbox(
     id: u64,
     body: &Value,

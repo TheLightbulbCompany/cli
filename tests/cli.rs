@@ -1373,6 +1373,48 @@ fn install_boots_the_job_out_before_it_stops_the_daemon() {
     );
 }
 
+/// `setup` run by an agent is refused before it touches anything: the launchd job stays
+/// loaded, the plist is not written, and the daemon keeps running.
+#[cfg(target_os = "macos")]
+#[test]
+fn install_from_an_agent_changes_nothing() {
+    let e = Env::new();
+    let birth = lightbulb::os::process(std::process::id())
+        .unwrap()
+        .birth_micros;
+    let pin = format!("{}:{birth}", std::process::id());
+    // A daemon that takes this test process for an agent above its callers.
+    let o = e
+        .cmd(&["who"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let (shim, log) = launchctl_shim(&e.state.path().join("sock"));
+    let path = format!("{}:/usr/bin:/bin", shim.path().display());
+    let o = e
+        .cmd(&["daemon", "--install"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .env_remove("LIGHTBULB_CONNECT_NO_LAUNCHCTL")
+        .env("LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE", "1")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("Run this from your own terminal"),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        !log.exists(),
+        "launchctl was called: {:?}",
+        std::fs::read_to_string(&log)
+    );
+    assert!(!e.home.path().join("Library/LaunchAgents").exists());
+    assert!(e.cmd(&["who"]).output().unwrap().status.success());
+}
+
 #[test]
 fn the_command_is_lightbulb() {
     let e = Env::new();

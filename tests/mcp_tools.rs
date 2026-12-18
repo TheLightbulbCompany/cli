@@ -223,13 +223,13 @@ impl Drop for Mcp {
     }
 }
 
-/// Another live process for a session to belong to; killed on drop.
 /// Ends `o`'s process, so the sessions it owned can be read and ended by anyone.
 fn stop(o: &mut Other) {
     o.0.kill().unwrap();
     o.0.wait().unwrap();
 }
 
+/// Another live process for a session to belong to; killed on drop.
 struct Other(Child, os::Process);
 
 impl Other {
@@ -342,21 +342,15 @@ fn opencode_calls_pick_and_register_their_session_from_meta() {
         net.call(json!({"id": 1, "op": "sessions"}))["sessions"],
         before
     );
-    let v = m
-        .tool_meta("find_sessions", json!({}), meta("ses_new"))
-        .json();
-    let new = this(&v);
-    assert_eq!(new.len(), 1, "{v}");
-    assert!(new[0].ends_with("/opencode:ses_new"), "{v}");
-    let row = net.call(json!({"id": 1, "op": "sessions"}))["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["key"] == new[0].as_str())
-        .cloned()
-        .unwrap();
-    assert_eq!(row["pid"], oc.1.pid);
-    assert_eq!(row["birth_micros"], oc.1.birth_micros);
+    // The fake OpenCode is not above this MCP server in the process tree (the test spawns
+    // both), so the daemon refuses its pid as the registering caller: a process that merely
+    // names an agent cannot take a session for it. (A real OpenCode is the server's parent.)
+    let out = m.tool_meta("find_sessions", json!({}), meta("ses_new"));
+    assert_eq!(out.text, r#"{"error":"source_unidentified"}"#);
+    assert_eq!(
+        net.call(json!({"id": 1, "op": "sessions"}))["sessions"],
+        before
+    );
 }
 
 /// A subagent's tool call names its child session, which no hook registers (the plugin skips

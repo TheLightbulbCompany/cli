@@ -2006,6 +2006,7 @@ fn running_version() -> Option<String> {
 /// hand, in tmux, by a hook) kept running the old binary. Restart it on this one.
 fn restart_if_old() -> Result<()> {
     if running_version().is_some_and(|v| v != VERSION) {
+        require_person()?;
         stop_daemon()?;
         daemon::ensure_running()?;
         println!("Background service: restarted on {VERSION}.");
@@ -2062,9 +2063,22 @@ pub fn stop_daemon() -> Result<()> {
     .into())
 }
 
+/// Refuses, before anything changes, when a daemon runs and this is an agent's call: stopping it
+/// is person-only (`shutdown`), and by then the launchd job would already be unloaded.
+fn require_person() -> Result<()> {
+    let Ok(mut conn) = Conn::open() else {
+        return Ok(());
+    };
+    match conn.call("person", json!({})) {
+        Ok(r) if r["person"] == false => Err(refusal(&json!({"reason": "not_a_person"})).into()),
+        _ => Ok(()),
+    }
+}
+
 /// Writes and loads the launchd job that runs `exe daemon`, after stopping the daemon that
 /// runs now (`stop_daemon`), so the one that answers after is `exe`'s.
 pub fn install_job(home: &Path, exe: &Path) -> Result<i32> {
+    require_person()?;
     let uid = unsafe { libc::getuid() };
     let path = plist_path(home);
     let (domain, service, file) = (
