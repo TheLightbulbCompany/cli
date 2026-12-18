@@ -310,8 +310,10 @@ fn mail_run(rel: &str, down: bool) -> (Env, Output) {
     let o = e.claude_hook("session-start", e.payload("SessionStart", &cwd, json!({})));
     assert!(o.status.success(), "{}", err(&o));
     let to = format!("{}/claude:c1", e.short());
-    let r = e.ask(json!({"id": 1, "op": "send", "from": "x/codex:a", "to": to,
-        "text": "hello from a teammate", "request_id": "r1"}));
+    let r = e.ask(
+        json!({"id": 1, "op": "send", "from": format!("{}/codex:a", e.short()), "to": to,
+        "text": "hello from a teammate", "request_id": "r1"}),
+    );
     assert_eq!(r["receipt"]["state"], "stored", "{r}");
     let env: &[(&str, &str)] = if down {
         &[("LIGHTBULB_CONNECT_DEBUG_CAPTURE_DOWN", "1")]

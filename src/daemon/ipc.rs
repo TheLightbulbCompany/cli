@@ -146,7 +146,7 @@ async fn handle(
             *subscribed = true;
             Response::ok(id, json!({}))
         }
-        "inbox" => inbox(id, &req.body, daemon, peer).await,
+        "inbox" => inbox(id, &req.body, daemon, peer, Caller(peer_pid)).await,
         op => self::op(id, op, &req.body, daemon, Caller(peer_pid)).await,
     }
 }
@@ -214,7 +214,7 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
     let for_a_person = || caller.is_person();
     match op {
         "ping" => Response::ok(id, json!({})),
-        "inbox.peek" | "inbox.ack" => peek_or_ack(id, op, body, daemon).await,
+        "inbox.peek" | "inbox.ack" => peek_or_ack(id, op, body, daemon, caller).await,
         "status" => {
             // Before the team lock: `live_sessions` takes it.
             let sessions = live_count(daemon);
@@ -253,6 +253,7 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
                 }),
             )
         }
+        "shutdown" if !for_a_person() => refused(id, "not_a_person"),
         "shutdown" => {
             daemon.shutdown.notify_one();
             Response::ok(id, json!({}))
@@ -287,14 +288,14 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             },
         },
         "end" => match body["key"].as_str() {
-            Some(key) => end(id, key, body, daemon),
+            Some(key) => end(id, key, body, daemon, caller),
             None => Response::err(id, BAD_REQUEST),
         },
         // Hops restart at a person: an agent may not speak as one.
         "send" if body["from"].as_str().is_some_and(mail::is_person) && !caller.is_person() => {
             refused(id, "not_a_person")
         }
-        "send" => match send(id, body, daemon) {
+        "send" => match send(id, body, daemon, caller) {
             Ok((from, r)) => {
                 let r = finish(daemon, &from, r, body["wait"] == true).await;
                 Response::ok(id, json!({ "receipt": r }))
@@ -388,7 +389,7 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             r
         }
         "memory.remember" => memory_remember(id, body, daemon),
-        "assignments.guard" => assignments_guard(id, body, daemon),
+        "assignments.guard" => assignments_guard(id, body, daemon, caller),
         "memory.recall" => memory_recall(id, body, daemon),
         #[cfg(feature = "bench")]
         "bench.ingest_turns" => bench_ingest_turns(id, body, daemon),
@@ -1048,6 +1049,53 @@ fn owner_process(daemon: &Daemon, key: &str) -> rusqlite::Result<Option<Proc>> {
     )
 }
 
+/// Whether the socket peer `caller` may act as `key` (send as it, read its inbox, end it).
+/// A key under another member's prefix: no. `<me>/terminal` and `<me>/spark`: a person. Any
+/// other name (`listen --as`): yes. A session key: yes when nothing alive owns it, else only
+/// when its owner is the peer or above it in the peer's process chain.
+pub(crate) fn owns(daemon: &Daemon, caller: Caller, key: &str) -> crate::Result<bool> {
+    let Some((member, rest)) = sessions::split_addr(key) else {
+        return Ok(false);
+    };
+    if member != daemon.identity.short {
+        return Ok(false);
+    }
+    if rest == "terminal" || rest == "spark" {
+        return Ok(caller.is_person());
+    }
+    if sessions::valid_name(rest) {
+        return Ok(true);
+    }
+    let Some((pid, birth)) = owner_process(daemon, key)? else {
+        return Ok(true);
+    };
+    if !sessions::alive(pid, birth) {
+        return Ok(true);
+    }
+    Ok(in_chain(caller, (pid, birth)))
+}
+
+/// Whether `p` is the peer or one of its ancestors.
+fn in_chain(caller: Caller, p: Proc) -> bool {
+    let Caller(Some(pid)) = caller else {
+        return false;
+    };
+    crate::agents::caller::ancestors_from(pid)
+        .map_while(Result::ok)
+        .any(|(a, _)| (a.pid, a.birth_micros) == p)
+}
+
+/// `owns`, after checking a `caller` the body claims: it is never trusted, so one outside the
+/// peer's chain is refused (`false`).
+fn owns_as_claimed(daemon: &Daemon, peer: Caller, body: &Value, key: &str) -> crate::Result<bool> {
+    if let Ok(Some(c)) = caller(body) {
+        if !in_chain(peer, c) {
+            return Ok(false);
+        }
+    }
+    owns(daemon, peer, key)
+}
+
 pub(crate) fn refused(id: u64, reason: &str) -> Response {
     Response::err_with(id, BAD_REQUEST, json!({ "reason": reason }))
 }
@@ -1058,19 +1106,17 @@ pub(crate) fn refused(id: u64, reason: &str) -> Response {
 /// answer is given once per change, so a session can end on its second Stop with nothing new.
 /// With `caller`, only the session's own process may ask (as `inbox`). Network workers off:
 /// `{}`.
-fn assignments_guard(id: u64, body: &Value, daemon: &Daemon) -> Response {
-    let (Some(key), Ok(caller)) = (body["key"].as_str(), caller(body)) else {
+fn assignments_guard(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
+    let Some(key) = body["key"].as_str().filter(|_| caller(body).is_ok()) else {
         return Response::err(id, BAD_REQUEST);
     };
     if !daemon.team.lock().unwrap().config.network_workers {
         return Response::ok(id, json!({}));
     }
-    if let Some(c) = caller {
-        match owner_process(daemon, key) {
-            Ok(Some(owner)) if owner == c => {}
-            Ok(_) => return refused(id, "not_owner"),
-            Err(_) => return Response::err(id, INTERNAL),
-        }
+    match owns_as_claimed(daemon, peer, body, key) {
+        Ok(true) => {}
+        Ok(false) => return refused(id, "not_owner"),
+        Err(_) => return Response::err(id, INTERNAL),
     }
     let now = now() as i64;
     let store = daemon.store.lock().unwrap();
@@ -1097,33 +1143,34 @@ fn assignments_guard(id: u64, body: &Value, daemon: &Daemon) -> Response {
 /// its mail stays for the hold. With `caller`, only the row's own process may end it; with `if_gone`, also
 /// anyone once the row's process is dead. `ended: false` when refused. Neither field (the
 /// CLI) ends it outright.
-fn end(id: u64, key: &str, body: &Value, daemon: &Daemon) -> Response {
-    let Ok(caller) = caller(body) else {
+fn end(id: u64, key: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
+    if caller(body).is_err() {
         return Response::err(id, BAD_REQUEST);
-    };
+    }
     let reason = match body["reason"].as_str() {
         None => "process-exited",
         Some(r @ ("process-exited" | "moved-on" | "job-done" | "session-end")) => r,
         Some(_) => return Response::err(id, BAD_REQUEST),
     };
     let if_gone = body["if_gone"] == true;
-    let row = {
+    // `owns` takes the store lock itself, so it runs outside the lock below.
+    let gone = {
         let store = daemon.store.lock().unwrap();
-        if caller.is_some() || if_gone {
-            let row = match row_process(&store, key) {
-                Ok(r) => r,
-                Err(_) => return Response::err(id, INTERNAL),
-            };
-            let owned = caller.is_some() && row == caller;
-            let dead = !row.is_some_and(|(p, b)| sessions::alive(p, b));
-            if !(owned || (if_gone && dead)) {
-                return Response::ok(id, json!({ "ended": false }));
-            }
-        }
-        match store.session(key) {
-            Ok(r) => r,
+        match row_process(&store, key) {
+            Ok(r) => !r.is_some_and(|(p, b)| sessions::alive(p, b)),
             Err(_) => return Response::err(id, INTERNAL),
         }
+    };
+    if !(if_gone && gone) {
+        match owns_as_claimed(daemon, peer, body, key) {
+            Ok(true) => {}
+            Ok(false) => return Response::ok(id, json!({ "ended": false })),
+            Err(_) => return Response::err(id, INTERNAL),
+        }
+    }
+    let row = match daemon.store.lock().unwrap().session(key) {
+        Ok(r) => r,
+        Err(_) => return Response::err(id, INTERNAL),
     };
     // Off the store lock: a transcript's tail.
     let title = row
@@ -1663,6 +1710,7 @@ pub(crate) fn send(
     id: u64,
     body: &Value,
     daemon: &Arc<Daemon>,
+    caller: Caller,
 ) -> Result<(Key, mail::Receipt), Response> {
     let (Some(from), Some(text), Some(rid)) = (
         body["from"].as_str(),
@@ -1707,6 +1755,11 @@ pub(crate) fn send(
         false => from.to_string(),
     };
     let from = Key(from);
+    match owns_as_claimed(daemon, caller, body, &from.0) {
+        Ok(true) => {}
+        Ok(false) => return Err(refused(id, "not_owner")),
+        Err(_) => return Err(Response::err(id, INTERNAL)),
+    }
     if kind == "assign" {
         // An integer in 1..=14 400 seconds; anything else is refused, never clamped.
         let secs = match body.get("deadline_s") {
@@ -2051,14 +2104,14 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
 /// caller, ids}` -> `{acked}` takes those messages from `key`'s mailbox, so delivers them (an
 /// id not waiting for `key`, another session's or one acked before, is skipped). Only the
 /// row's own process may do either (`bad_request`, reason `not_owner`, otherwise).
-async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon) -> Response {
-    let (Some(key), Ok(Some(c))) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
+async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
+    let (Some(key), Ok(Some(_))) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
     else {
         return Response::err(id, BAD_REQUEST);
     };
-    match owner_process(daemon, &key.0) {
-        Ok(Some(owner)) if owner == c => {}
-        Ok(_) => return refused(id, "not_owner"),
+    match owns_as_claimed(daemon, peer, body, &key.0) {
+        Ok(true) => {}
+        Ok(false) => return refused(id, "not_owner"),
         Err(_) => return Response::err(id, INTERNAL),
     }
     // Under the key's lock, like `inbox`: nothing else takes this mail meanwhile.
@@ -2102,17 +2155,15 @@ async fn inbox(
     body: &Value,
     daemon: &Arc<Daemon>,
     peer: &mut Lines<BufReader<OwnedReadHalf>>,
+    who: Caller,
 ) -> Response {
-    let (Some(key), Ok(caller)) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
-    else {
+    let (Some(key), Ok(_)) = (body["key"].as_str().map(|k| Key(k.into())), caller(body)) else {
         return Response::err(id, BAD_REQUEST);
     };
-    if let Some(c) = caller {
-        match owner_process(daemon, &key.0) {
-            Ok(Some(owner)) if owner == c => {}
-            Ok(_) => return refused(id, "not_owner"),
-            Err(_) => return Response::err(id, INTERNAL),
-        }
+    match owns_as_claimed(daemon, who, body, &key.0) {
+        Ok(true) => {}
+        Ok(false) => return refused(id, "not_owner"),
+        Err(_) => return Response::err(id, INTERNAL),
     }
     let wait = match body.get("wait_secs") {
         None | Some(Value::Null) => 0,

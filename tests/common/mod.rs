@@ -15,7 +15,7 @@ use lightbulb::net::{ALPN, PROTOCOL};
 use lightbulb::roster::{self, Entry, Kind};
 use lightbulb::store::Store;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -227,9 +227,9 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        if let Ok(mut s) = UnixStream::connect(self.state.path().join("sock")) {
-            let _ = writeln!(s, r#"{{"id":1,"op":"shutdown"}}"#);
-            let _ = s.read(&mut [0; 64]);
+        // Detached: `shutdown` is person-only, and the suite may run under an agent.
+        if self.state.path().join("sock").exists() {
+            socket_call(self, &json!({"id":1,"op":"shutdown"}));
         }
     }
 }
@@ -366,10 +366,16 @@ pub fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 /// One request from a person: a line over `e`'s socket from a detached `perl`, which returns
 /// as soon as the answer arrives (the daemon refuses person-only ops from an agent's tree).
 pub fn person(e: &Env, req: Value) -> Value {
+    let o = socket_call(e, &req);
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}{}", out(&o), err(&o)))
+}
+
+/// One request on `e`'s socket, from a process with no agent above it.
+fn socket_call(e: &Env, req: &Value) -> Output {
     let sock = e.state.path().join("sock");
     let script = "my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die $!; \
                   print $s scalar <STDIN>; print scalar <$s>;";
-    let o = e.detached(
+    e.detached(
         &[
             "/usr/bin/perl",
             "-MIO::Socket::UNIX",
@@ -378,8 +384,7 @@ pub fn person(e: &Env, req: Value) -> Value {
             sock.to_str().unwrap(),
         ],
         &format!("{req}\n"),
-    );
-    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}{}", out(&o), err(&o)))
+    )
 }
 
 /// `LIGHTBULB_CONNECT_DIALOG`: every dialog answers `button` (empty: no answer).

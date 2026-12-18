@@ -2040,7 +2040,12 @@ pub fn stop_daemon() -> Result<()> {
         return Ok(());
     }
     if let Ok(mut conn) = Conn::open() {
-        let _ = conn.call("shutdown", json!({}));
+        if conn
+            .call("shutdown", json!({}))
+            .is_ok_and(|r| r["reason"] == "not_a_person")
+        {
+            return Err(refusal(&json!({"reason": "not_a_person"})).into());
+        }
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {

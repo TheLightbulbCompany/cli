@@ -149,6 +149,7 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
         // from (`config`, `team`, `default` or `none`); the snapshot `status` reads too.
         "relay.get" => Response::ok(id, json!(*daemon.peers.relays.lock().unwrap())),
         "relay.set" => relay_set(id, body, daemon, caller),
+        "reload" if !caller.is_person() => super::ipc::refused(id, "not_a_person"),
         "reload" => match reload(daemon) {
             Ok(()) => Response::ok(id, json!({})),
             Err(e) => {
@@ -162,7 +163,7 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
 
 /// `reload {}` -> `{}`: re-reads `config.toml` into `TeamState`, and rebuilds the presence (a
 /// session under a folder turned off leaves it). Every file the daemon reads at start and may
-/// read again is re-read here. Not person-only: `config.toml` is the agent's to write anyway.
+/// read again is re-read here. Person-only over the socket (`handle`).
 pub fn reload(daemon: &Daemon) -> crate::Result<()> {
     let config = crate::config::Config::load(&daemon.dir)?;
     let off = super::canonical_off(&config);

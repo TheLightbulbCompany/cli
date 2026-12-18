@@ -64,6 +64,28 @@ impl Net {
         panic!("daemon socket never came up");
     }
 
+    /// `call` from a process reparented to launchd, so no agent is above it (a person's
+    /// terminal), for the ops only a person may ask.
+    fn person(&self, req: Value) -> Value {
+        let out = tempfile::tempdir().unwrap();
+        let script = r#"( printf '%s\n' "$REQ" | /usr/bin/perl -MIO::Socket::UNIX -e 'my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die $!; print $s scalar <STDIN>; print scalar <$s>;' "$SOCK" >"$D/out.tmp"; mv "$D/out.tmp" "$D/out" ) &"#;
+        let ok = Command::new("/bin/sh")
+            .args(["-c", script])
+            .env("REQ", req.to_string())
+            .env("SOCK", self.dir.path().join(paths::SOCKET))
+            .env("D", out.path())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        for _ in 0..300 {
+            if let Ok(line) = std::fs::read_to_string(out.path().join("out")) {
+                return serde_json::from_str(&line).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no answer from the daemon");
+    }
+
     fn call(&self, req: Value) -> Value {
         let mut s = UnixStream::connect(self.dir.path().join(paths::SOCKET)).unwrap();
         s.write_all(format!("{req}\n").as_bytes()).unwrap();
@@ -81,14 +103,17 @@ impl Net {
     }
 
     fn send(&self, to: &str, text: &str, rid: &str) {
-        let r = self.call(json!({"id": 1, "op": "send", "from": "x/codex:a", "to": to,
-            "text": text, "request_id": rid}));
+        let r = self.call(
+            json!({"id": 1, "op": "send", "from": self.key("codex", "a"), "to": to,
+            "text": text, "request_id": rid}),
+        );
         assert_eq!(r["receipt"]["state"], "stored", "{r}");
     }
 
     fn receipt(&self, rid: &str) -> Value {
-        self.call(json!({"id": 1, "op": "receipt", "from": "x/codex:a", "request_id": rid}))
-            ["receipt"]["state"]
+        self.call(
+            json!({"id": 1, "op": "receipt", "from": self.key("codex", "a"), "request_id": rid}),
+        )["receipt"]["state"]
             .clone()
     }
 
@@ -547,20 +572,22 @@ fn a_session_end_on_exit_ends_the_row_as_session_end() {
 #[test]
 fn a_hand_run_session_end_cannot_end_a_live_session() {
     let net = Net::new();
-    let me = os::process(std::process::id()).unwrap();
+    let mut other = Other::new();
     let key = register(
         &net,
         "00000000-0000-4000-8000-0000000000c1",
-        me.pid,
-        me.birth_micros,
+        other.1.pid,
+        other.1.birth_micros,
     );
     assert_eq!(
         net.hook_as("claude", "session-end", "claude-session-end", None),
         ""
     );
     assert!(net.session(&key).is_some());
-    // The agent itself ending it works.
-    net.hook("claude", "session-end", "claude-session-end");
+    // Once its process is gone, the same hook ends it.
+    other.0.kill().unwrap();
+    other.0.wait().unwrap();
+    net.hook_as("claude", "session-end", "claude-session-end", None);
     assert!(net.session(&key).is_none());
 }
 
@@ -650,35 +677,17 @@ const C1: &str = "00000000-0000-4000-8000-0000000000c1";
 fn session_end_pinned_to_another_live_process_does_not_end_the_row() {
     let net = Net::new();
     let other = Other::new();
-    net.hook_as(
-        "claude",
-        "session-start",
-        "claude-session-start",
-        Some(&other.1),
-    );
-    let key = net.key("claude", C1);
+    let key = register(&net, C1, other.1.pid, other.1.birth_micros);
     // A hook from this test's own (live, different) process.
     assert_eq!(net.hook("claude", "session-end", "claude-session-end"), "");
     assert!(net.session(&key).is_some());
-    net.hook_as(
-        "claude",
-        "session-end",
-        "claude-session-end",
-        Some(&other.1),
-    );
-    assert!(net.session(&key).is_none());
 }
 
 #[test]
 fn register_cannot_overwrite_a_key_owned_by_another_live_process() {
     let net = Net::new();
     let other = Other::new();
-    net.hook_as(
-        "claude",
-        "session-start",
-        "claude-session-start",
-        Some(&other.1),
-    );
+    let key = register(&net, C1, other.1.pid, other.1.birth_micros);
     let me = os::process(std::process::id()).unwrap();
     let r = net.call(
         json!({"id": 1, "op": "register", "session": {"provider": "claude",
@@ -689,40 +698,42 @@ fn register_cannot_overwrite_a_key_owned_by_another_live_process() {
         (r["error"].clone(), r["reason"].clone()),
         (json!("bad_request"), json!("owned_by_live_process"))
     );
-    let key = net.key("claude", C1);
     assert_eq!(net.session(&key).unwrap()["pid"], other.1.pid);
     // The owner itself may re-register.
-    net.hook_as(
-        "claude",
-        "user-prompt-submit",
-        "claude-user-prompt-submit",
-        Some(&other.1),
+    let r = net.call(
+        json!({"id": 1, "op": "register", "session": {"provider": "claude",
+        "conversation": C1, "pid": other.1.pid, "birth_micros": other.1.birth_micros,
+        "cwd": "/"}, "caller": {"pid": other.1.pid, "birth_micros": other.1.birth_micros}}),
     );
-    assert_eq!(net.session(&key).unwrap()["status"], "live");
+    assert_eq!(r["ok"], true, "{r}");
 }
 
 #[test]
 fn inbox_from_another_process_is_refused() {
     let net = Net::new();
     let other = Other::new();
-    net.hook_as(
-        "grok",
-        "session-start",
-        "grok-session-start",
-        Some(&other.1),
+    let key = register(
+        &net,
+        "019a0000-0000-7000-8000-0000000000f1",
+        other.1.pid,
+        other.1.birth_micros,
     );
-    let key = net.key("grok", "019a0000-0000-7000-8000-0000000000f1");
     net.send(&key, "body r1", "r1");
     let me = os::process(std::process::id()).unwrap();
-    let r = net.call(json!({"id": 1, "op": "inbox", "key": key,
-        "caller": {"pid": me.pid, "birth_micros": me.birth_micros}}));
-    assert_eq!(
-        (r["error"].clone(), r["reason"].clone()),
-        (json!("bad_request"), json!("not_owner"))
-    );
-    let r = net.call(json!({"id": 1, "op": "inbox", "key": key,
-        "caller": {"pid": other.1.pid, "birth_micros": other.1.birth_micros}}));
-    assert_eq!(r["messages"][0]["text"], "body r1");
+    for req in [
+        json!({"id": 1, "op": "inbox", "key": key}),
+        json!({"id": 1, "op": "inbox", "key": key,
+            "caller": {"pid": me.pid, "birth_micros": me.birth_micros}}),
+        // A forged owner is no owner: the peer's own process chain decides.
+        json!({"id": 1, "op": "inbox", "key": key,
+            "caller": {"pid": other.1.pid, "birth_micros": other.1.birth_micros}}),
+    ] {
+        let r = net.call(req);
+        assert_eq!(
+            (r["error"].clone(), r["reason"].clone()),
+            (json!("bad_request"), json!("not_owner"))
+        );
+    }
 }
 
 #[test]
@@ -791,10 +802,10 @@ fn a_claude_hook_fired_by_cursor_registers_nothing() {
     assert!(net.session(&key).is_none());
     let _ = cursor.kill();
     let _ = cursor.wait();
-    // The same hook from a plain process registers the Claude session.
-    let other = Other::new();
+    // The same hook from a plain process (this one, above the hook) registers the Claude session.
+    let other = os::process(std::process::id()).unwrap();
     // Nothing on stderr but, on a loaded machine, capture's one "not waiting" line.
-    let err = claude_start_as(&net, &other.1);
+    let err = claude_start_as(&net, &other);
     assert!(
         err.lines()
             .all(|l| l.contains(": capture took over 10 ms; not waiting for it")),
@@ -1365,7 +1376,7 @@ fn the_stop_guard_is_silent_when_network_workers_is_off() {
         "network_workers = false\n",
     )
     .unwrap();
-    assert_eq!(net.call(json!({"id": 2, "op": "reload"}))["ok"], true);
+    assert_eq!(net.person(json!({"id": 2, "op": "reload"}))["ok"], true);
     assert_eq!(net.hook("claude", "stop", "claude-stop"), "");
 }
 
