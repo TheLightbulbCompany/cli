@@ -604,12 +604,20 @@ fn answers_assign(m: &Message, to: &str) -> bool {
     m.kind == "assign" && (m.to_key == to || Some(&m.to_key) == new_key_of(to).as_ref())
 }
 
-/// Whether `kind` from `from` to `to` is the one terminal answer to an assign: never refused by
-/// the rate limit, or progress lines could crowd the result out (a plain message answering an
-/// assign becomes its result).
-fn is_final_answer(kind: &str, parent: Option<&Message>, from: &str, to: &str) -> bool {
-    matches!(kind, "result" | "message")
-        && parent.is_some_and(|p| answers_assign(p, from) && p.from_key == to)
+/// Whether `kind` from `from` to `to` is the first terminal answer to an assign: exempt from the
+/// rate limit, or progress lines could crowd the result out (a plain message answering an assign
+/// becomes its result). Once a result exists, further answers count like any message.
+fn is_final_answer(
+    store: &Store,
+    kind: &str,
+    parent: Option<&Message>,
+    from: &str,
+    to: &str,
+) -> Result<bool> {
+    let Some(p) = parent.filter(|_| matches!(kind, "result" | "message")) else {
+        return Ok(false);
+    };
+    Ok(answers_assign(p, from) && p.from_key == to && store.result_of(&p.id)?.is_none())
 }
 
 /// `<m>/<p>:<conv>` as the address a worker for it was asked at: `<m>/<p>:new`.
@@ -825,7 +833,9 @@ pub fn prepare(
         params![from.0, to.0, since],
         |r| r.get(0),
     )?;
-    if loop_refused(recent as usize) && !is_final_answer(kind, parent.as_ref(), &from.0, &to.0) {
+    if loop_refused(recent as usize)
+        && !is_final_answer(store, kind, parent.as_ref(), &from.0, &to.0)?
+    {
         return looped(RATE);
     }
 
@@ -1143,7 +1153,7 @@ pub fn receive(
         |(_, origin): &(String, String)| origin.strip_prefix("net:") == Some(peer.short.as_str());
     let recent = store.net_mail_to(to, since)?;
     if loop_refused(recent.iter().filter(|r| same_member(r)).count())
-        && !is_final_answer(kind, parent.as_ref(), from, to)
+        && !is_final_answer(store, kind, parent.as_ref(), from, to)?
     {
         return looped(RATE);
     }

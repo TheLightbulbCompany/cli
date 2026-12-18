@@ -302,3 +302,25 @@ fn twelve_progress_lines_do_not_crowd_out_the_result() {
     );
     assert!(r["receipt"]["state"] != "refused", "{r}");
 }
+
+#[test]
+fn only_the_first_result_to_an_assign_passes_the_rate_limit() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    register(&b);
+    ask(&a, &b, "r1");
+    let m = take_spark(&a);
+    for i in 0..12 {
+        progress(&a, &m["request_id"], &format!("p{i}"));
+    }
+    let send = |i: usize| {
+        person(
+            &a,
+            json!({"id":2,"op":"send","from":"spark","reply_to":"r1","kind":"result",
+            "status":"done","text":"ok","request_id":format!("res{i}")}),
+        )["receipt"]["state"]
+            .clone()
+    };
+    assert_ne!(send(0), "refused");
+    assert_eq!(send(1), "refused");
+}
