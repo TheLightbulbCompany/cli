@@ -1,0 +1,58 @@
+name: service-install
+
+# What an app that bundles lightbulb does on a Mac with real launchd: a first install, an update
+# over a running older release, and a start after the login job was unloaded. Run it before a tag.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [Cargo.toml, src/cli.rs, .github/workflows/service-install.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+      - name: Install, update over a running release, start an unloaded job
+        run: |
+          set -euo pipefail
+          NEW="$PWD/target/debug/lightbulb"
+          want=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          job="gui/$(id -u)/company.thelightbulb.connect"
+          running() { printf '{"op":"status"}\n' | nc -U -w 5 "$HOME/.lightbulb/connect/sock" | head -1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])'; }
+          is() { for _ in $(seq 1 30); do [ "$(running 2>/dev/null)" = "$1" ] && return 0; sleep 1; done; echo "want $1, got $(running 2>&1)"; launchctl print "$job" | head -30; return 1; }
+
+          echo "--- a first install by an app"
+          before=$(ls -la "$HOME/.claude" "$HOME/.codex" 2>&1 || true)
+          "$NEW" service start
+          is "$want"
+          launchctl print "$job" > /dev/null
+          [ "$before" = "$(ls -la "$HOME/.claude" "$HOME/.codex" 2>&1 || true)" ] || { echo "service start touched a coding tool's folder"; exit 1; }
+
+          echo "--- setup over it"
+          mkdir -p "$HOME/.claude"
+          "$NEW" setup --no-downgrade
+          is "$want"
+
+          echo "--- an update over a running older release"
+          "$NEW" uninstall || "$NEW" setup --remove
+          curl -fsSL https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.sh | LIGHTBULB_VERSION=v0.10.5 sh
+          is 0.10.5
+          "$NEW" service start
+          is "$want"
+          "$NEW" setup --no-downgrade
+          is "$want"
+
+          echo "--- a start after the login job was unloaded"
+          launchctl bootout "$job"
+          "$NEW" service start
+          is "$want"
+          launchctl print "$job" > /dev/null
+          [ "$(pgrep -f 'lightbulb daemon' | wc -l | tr -d ' ')" = 1 ] || { pgrep -fl 'lightbulb daemon'; exit 1; }
