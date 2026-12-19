@@ -98,7 +98,12 @@ fn want() -> String {
 fn echo_in(dir: &str) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let exe = Path::new(dir).join("echo.exe");
-    std::fs::copy(env!("CARGO_BIN_EXE_spike"), &exe).unwrap();
+    // Tests share folders, and a running program cannot be written over (S10). Runners start clean.
+    static COPY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = COPY.lock();
+    if !exe.exists() {
+        std::fs::copy(env!("CARGO_BIN_EXE_spike"), &exe).unwrap();
+    }
     exe
 }
 
