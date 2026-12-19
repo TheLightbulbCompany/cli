@@ -9,6 +9,10 @@ Each computer has one Ed25519 key pair. The background service makes it the firs
 starts and keeps the secret half in `~/.lightbulb/connect/identity.key` (32 bytes, mode `0600`).
 The key never leaves the computer.
 
+On Windows `identity.key` is sealed with the Data Protection API: only the Windows account that made
+it, on that computer, can open it. A copy taken elsewhere is of no use. If Windows cannot open it,
+Lightbulb says so and makes no new key in its place.
+
 The public half is the computer's **member key** (lowercase base32). Its first 12 characters
 are the computer's short address, which you see in addresses such as `<short>/codex:<id>`.
 The same key is the computer's network identity: other computers dial it by this key.
@@ -203,7 +207,15 @@ from a team, it logs the team's name and the name of whoever removed it.
 ## Data on your computer
 
 Everything lives in `~/.lightbulb/connect/`, which is private to your user (`0700`; its socket
-is `0600`):
+is `0600`).
+
+On Windows that folder is `%USERPROFILE%\.lightbulb\connect`. Only your account and Windows' own SYSTEM
+account may open it and what is in it; nothing is inherited from the folders above. An
+administrator can still take that right, as root can elsewhere. The service listens on a named pipe
+that only your account may open, whose name is new at each start, and it takes no connection from another
+computer. `sock` there is a text file with the pipe's name and a secret, the proof. The service sends
+the proof first on each connection, and Lightbulb sends nothing to a pipe that does not, so another
+program cannot pose as the service ([socket](socket.md)).
 
 | File | What it holds |
 |---|---|
@@ -237,6 +249,14 @@ computer's key and messages, run `lightbulb setup --remove`, then delete `~/.lig
 
 ```sh
 rm -rf ~/.lightbulb/connect ~/.local/bin/lightbulb
+```
+
+On Windows, close your agent sessions, then run this in PowerShell (there is no link; for the PATH
+entry see [Uninstall](usage.md#uninstall)):
+
+```powershell
+lightbulb setup --remove
+Remove-Item -Recurse -Force "$HOME\.lightbulb\connect"
 ```
 
 ## What teammates see

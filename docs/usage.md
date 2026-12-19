@@ -178,6 +178,15 @@ the service. It prints `Lightbulb is off. Your settings and messages are kept in
 ~/.lightbulb/connect.` To erase this computer's key and messages too, delete that folder.
 Restart any open agent sessions so they drop the tool server.
 
+On Windows, to take everything away:
+
+1. Close your agent sessions. Each runs Lightbulb's tool server, and Windows does not delete a program
+   that runs.
+2. Run `lightbulb setup --remove` in PowerShell.
+3. Delete the folder there: `Remove-Item -Recurse -Force "$HOME\.lightbulb\connect"`.
+4. Take `%USERPROFILE%\.lightbulb\connect\bin` off your PATH: search Start for "Edit environment
+   variables for your account", open `Path` under the user variables, and delete that line.
+
 ## Reporting problems
 
 Open an issue on the repository's

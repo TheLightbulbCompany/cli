@@ -30,7 +30,7 @@ On Windows the scheduled task is missing or turned off. Fix: `lightbulb setup`. 
 from an administrator terminal is in the way, open PowerShell as administrator and run the
 `schtasks /Delete` line it prints, then run `lightbulb setup` again.
 
-On macOS (Linux has no such line). The login item (`~/Library/LaunchAgents/company.thelightbulb.connect.plist`) is not loaded, so
+On macOS (Linux has no such line) the login item (`~/Library/LaunchAgents/company.thelightbulb.connect.plist`) is not loaded, so
 the service will not start at login. Fix: `lightbulb setup`.
 
 If `setup` prints `Background service: could not start it (…)`, macOS refused to load the job.
