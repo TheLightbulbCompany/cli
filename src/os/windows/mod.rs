@@ -1,6 +1,7 @@
 //! What only Windows does, one concern a file. A body marked `windows: task N` is not written
 //! yet: it says `Unsupported`, or the nearest answer its type allows.
 
+mod dialog;
 pub mod files;
 mod firewall;
 pub mod ipc;
@@ -10,6 +11,7 @@ mod secret;
 pub mod service;
 mod tools;
 
+pub use dialog::{ask_person, dialog_args, dialog_program};
 pub use firewall::firewall_blocks;
 pub use process::*;
 pub use secret::*;
@@ -154,16 +156,43 @@ pub fn lan_refused(_e: &io::Error) -> bool {
     false
 }
 
-/// Whether an interface other than loopback is up and can multicast.
-// windows: task 11
+/// Whether an interface other than loopback would carry a multicast: Windows is asked which
+/// address it would send one from (nothing is sent).
+// ponytail: it asks about one route. With a VPN or a virtual switch (Hyper-V, WSL) that route can
+// be theirs, and this says yes without a real local network; listing the adapters
+// (`GetAdaptersAddresses`) and telling them apart would be the next step.
 pub fn multicast_up() -> bool {
-    false
+    use std::net::{Ipv4Addr, UdpSocket};
+    let from = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+        s.connect(("224.0.0.251", 5353))?;
+        s.local_addr()
+    });
+    from.is_ok_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
 }
 
-/// The folder where this user's daemons on this computer find each other.
-// windows: task 11
+/// `%LOCALAPPDATA%\Lightbulb\local`, this user's only, where this user's daemons on this computer
+/// find each other; one log line the first time it cannot be.
 pub fn same_computer_dir() -> Option<PathBuf> {
-    None
+    static OURS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if let Some(d) = OURS.get() {
+        return Some(d.clone());
+    }
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
+    let local = local
+        .map(PathBuf::from)
+        .or_else(|| Some(passwd_home()?.join(r"AppData\Local")))?;
+    let d = local.join(r"Lightbulb\local");
+    if let Err(e) = files::private_dir(&d) {
+        WARNED.call_once(|| {
+            eprintln!(
+                "net: {} cannot be kept private to this user ({e}); daemons on this computer are not found through it",
+                d.display()
+            )
+        });
+        return None;
+    }
+    Some(OURS.get_or_init(|| d).clone())
 }
 
 #[cfg(test)]
@@ -182,6 +211,13 @@ mod tests {
         ] {
             assert_eq!(without_verbatim(Path::new(from)), PathBuf::from(to));
         }
+    }
+
+    #[test]
+    fn daemons_meet_in_a_private_folder() {
+        let d = same_computer_dir().unwrap();
+        assert!(d.ends_with(r"Lightbulb\local"), "{}", d.display());
+        assert!(files::is_private(&d).unwrap());
     }
 
     #[test]

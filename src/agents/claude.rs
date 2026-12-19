@@ -1,5 +1,6 @@
 //! Push into Claude Code: a user frame written to Claude Code's per-session messaging socket
-//! (the `messagingSocketPath` of `~/.claude/sessions/<pid>.json`).
+//! (the `messagingSocketPath` of `~/.claude/sessions/<pid>.json`). Never reached on Windows:
+//! `sessions` leaves `push_via` empty there (`os::PEER_PID`), so mail waits for the next hook.
 
 use super::PushError;
 use crate::os;

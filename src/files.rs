@@ -99,7 +99,7 @@ fn create_dir(state: &Path) -> std::io::Result<PathBuf> {
 /// Opens `path` for reading without following a symlink there, and without waiting on a FIFO
 /// (the caller checks what it opened).
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
-    os::files::no_follow(OpenOptions::new().read(true)).open(path)
+    os::files::open_nofollow(path)
 }
 
 /// Copies the regular file at `path` (a symlink, directory or anything over `MAX_FILE_BYTES`
@@ -122,7 +122,8 @@ pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
     }
     let mut src = open_nofollow(path)?;
     // Checked again on what was opened: the path may have changed since.
-    if !os::files::is_plain(&src)? || !ok(&src.metadata()?) {
+    let m = src.metadata()?;
+    if !os::files::is_plain(&src)? || !ok(&m) {
         return Err("not a regular file within the size cap".into());
     }
     let d = create_dir(state)?;
@@ -145,6 +146,10 @@ pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
             }
             hash.update(&buf[..n]);
             out.write_all(&buf[..n])?;
+        }
+        // A file OneDrive still had to fetch is never sent cut.
+        if os::WINDOWS && size < m.len() {
+            return Err("only a part of the file could be read; open it once, then send it".into());
         }
         out.sync_all()?;
         let sha256 = HEXLOWER.encode(&hash.finalize());
@@ -805,6 +810,22 @@ mod tests {
         // Nothing left half-written.
         let left: Vec<_> = std::fs::read_dir(dir(state)).unwrap().collect();
         assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_takes_a_file_whole_and_refuses_a_link() {
+        let (d, _s) = setup();
+        let state = d.path();
+        let src = src_with(state, "notes.txt", b"hello");
+        let f = stage(state, &src, None).unwrap();
+        assert_eq!((f.sha256.as_str(), f.size), (HELLO_SHA, 5));
+        assert_eq!(std::fs::read(dir(state).join(HELLO_SHA)).unwrap(), b"hello");
+        let link = state.join("link");
+        std::os::windows::fs::symlink_file(&src, &link).unwrap();
+        for p in [&link, state, Path::new(r"\\.\NUL")] {
+            assert!(stage(state, p, Some("x")).is_err(), "{p:?}");
+        }
     }
 
     #[test]

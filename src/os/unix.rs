@@ -210,6 +210,48 @@ pub fn same_computer_dir() -> Option<PathBuf> {
     ok.then(|| OURS.get_or_init(|| d).clone())
 }
 
+/// The program that shows a dialog; Linux has none, and an empty one answers nothing.
+pub fn dialog_program() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        "/usr/bin/osascript".into()
+    } else {
+        PathBuf::new()
+    }
+}
+
+/// `osascript` arguments for one dialog (`dialog::args`).
+pub fn dialog_args(title: &str, text: &str, buttons: &[&str]) -> Vec<String> {
+    let items: Vec<String> = (3..3 + buttons.len())
+        .map(|i| format!("item {i} of argv"))
+        .collect();
+    let show = format!(
+        "display dialog (item 2 of argv) with title (item 1 of argv) buttons {{{}}} \
+         default button 1 giving up after 600",
+        items.join(", ")
+    );
+    let mut a: Vec<String> = [
+        "-e",
+        "on run argv",
+        "-e",
+        &show,
+        "-e",
+        "end run",
+        "--",
+        title,
+        text,
+    ]
+    .map(String::from)
+    .into();
+    a.extend(buttons.iter().map(|b| b.to_string()));
+    a
+}
+
+/// `lightbulb ask-person` is Windows' way to show a dialog: no command here.
+pub fn ask_person(_args: &[String]) -> i32 {
+    eprintln!("Unknown command: ask-person. Run lightbulb --help.");
+    2
+}
+
 pub mod files {
     use std::borrow::Cow;
     use std::fs::{DirBuilder, File, OpenOptions, Permissions};
@@ -268,6 +310,11 @@ pub mod files {
     /// checks what it opened: `is_plain`).
     pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
         o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    }
+
+    /// Opens `p` for reading, as `no_follow` does.
+    pub fn open_nofollow(p: &Path) -> io::Result<File> {
+        no_follow(OpenOptions::new().read(true)).open(p)
     }
 
     /// `o` never waits on a FIFO or a device; a link is followed.

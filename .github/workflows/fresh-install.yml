@@ -3,7 +3,10 @@ name: fresh-install
 # A first run on a machine with nothing installed: the public install line, then two people on
 # one runner (two home folders, two background services) going invite → join by code →
 # message → receipt (an invite is the approval: nothing waits for an Allow). It uses the released
-# CLI only and needs no secret. Run it after each release, once it is signed.
+# CLI only and needs no secret. Run it after each release, once it is signed. `fresh-windows`
+# is the same on the two Windows runners; it can only pass once a signed Windows release exists,
+# and it starts by hand only (a release's own run races the uploads and would be red for a
+# release with no Windows files).
 
 on:
   workflow_dispatch:
@@ -96,3 +99,113 @@ jobs:
             echo "| invite → join by code → connected | ${JOIN_S:-} |"
             echo "| first message → read → receipt | ${MESSAGE_S:-} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  fresh-windows:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # Steps run in PowerShell 7; only the install step runs in 5.1. Without a checkout and without
+    # Rust: only the public install line, as a person on Windows 10 runs it (5.1).
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Install from the public line
+        shell: powershell
+        run: |
+          $t0 = Get-Date
+          irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          if (-not (Test-Path -LiteralPath $lb)) { throw "the install line left no $lb" }
+          $s = [int]((Get-Date) - $t0).TotalSeconds
+          # Not `>> $env:GITHUB_ENV`: 5.1 writes UTF-16 there. The next step, in 7, passes it on.
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'install_s'), "$s")
+
+      - name: Invite, join by code, message, receipt
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          $b = Join-Path $env:RUNNER_TEMP 'b'
+          New-Item -ItemType Directory -Force $b | Out-Null
+          function Add-Env($line) { Add-Content -Path $env:GITHUB_ENV -Value $line -Encoding utf8 }
+          Add-Env "INSTALL_S=$((Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'install_s')).Trim())"
+          # The first person is this account's own state folder; the second is the same program
+          # with a state folder of its own (a second daemon and a second pipe).
+          function Lb { & $lb @args }
+          function As-B {
+            $env:LIGHTBULB_CONNECT_HOME = $b
+            try { & $lb @args } finally { Remove-Item Env:LIGHTBULB_CONNECT_HOME -ErrorAction SilentlyContinue }
+          }
+          function Out-Text { param([Parameter(ValueFromPipeline)]$x) begin { $all = @() } process { $all += "$x" } end { ($all -join "`n") } }
+
+          $latest = (gh release view --repo TheLightbulbCompany/cli --json tagName --jq .tagName | Out-String).Trim()
+          if ($LASTEXITCODE) { throw 'could not read the latest release' }
+          $version = (Lb --version | Out-String).Trim()
+          Write-Host "version: $version (latest $latest)"
+          if ($version -cne "lightbulb $($latest.TrimStart('v'))") { throw "the installed version is not the latest release" }
+          Lb doctor
+          # doctor may say something is wrong; this step is about what comes after it.
+
+          $t0 = Get-Date
+          $inv = Lb invite 2>&1 | Out-Text
+          if ($LASTEXITCODE) { throw "invite failed (exit $LASTEXITCODE)" }
+          $m = [regex]::Match($inv, 'join ([a-z]+-[a-z]+-[a-z]+-[a-z]+)')
+          if (-not $m.Success) { throw 'no code in the invite output' }
+          $code = $m.Groups[1].Value
+          Write-Host "::add-mask::$code"
+          if ($inv -cnotmatch 'the code works for 10 minutes') { throw 'the invite does not say how long the code works' }
+
+          $joined = As-B join $code --name ci-b 2>&1 | Out-Text
+          if ($LASTEXITCODE) {
+            Write-Host $joined
+            Get-Content -Tail 5 (Join-Path $b 'daemon.log') -ErrorAction SilentlyContinue
+            throw "join failed (exit $LASTEXITCODE)"
+          }
+          Write-Host $joined
+          if ($joined -cnotmatch 'Connected as ci-b') { throw 'join did not say Connected as ci-b' }
+          Add-Env "JOIN_S=$([int]((Get-Date) - $t0).TotalSeconds)"
+
+          # The second person's first message to the first arrives and is read.
+          $t1 = Get-Date
+          $sent = As-B send "$($env:USERNAME)/inbox" 'hello from a fresh install' 2>&1 | Out-Text
+          if ($LASTEXITCODE) { throw "send failed (exit $LASTEXITCODE): $sent" }
+          Write-Host $sent
+          $m = [regex]::Match($sent, 'receipt ([0-9A-Z]{26})')
+          if (-not $m.Success) { throw 'no receipt in the send output' }
+          $rid = $m.Groups[1].Value
+          for ($i = 0; $i -lt 60; $i++) {
+            if ((As-B receipt $rid | Out-Text) -cmatch '(?m)^(Delivered|Read)') { break }
+            Start-Sleep -Seconds 1
+          }
+          $read = Lb listen --as inbox --once 2>&1 | Out-Text
+          Write-Host $read
+          if ($read -cnotmatch 'hello from a fresh install') { throw 'the first person did not read the message' }
+          $state = ''
+          for ($i = 0; $i -lt 30; $i++) {
+            $state = As-B receipt $rid | Out-Text
+            if ($state -cmatch '(?m)^(Delivered|Read)') { break }
+            Start-Sleep -Seconds 1
+          }
+          Write-Host "receipt: $state"
+          if ($state -cnotmatch '(?m)^(Delivered|Read)') { throw 'the receipt never reached Delivered or Read' }
+          Add-Env "MESSAGE_S=$([int]((Get-Date) - $t1).TotalSeconds)"
+          exit 0
+
+      - name: Summary
+        if: always()
+        run: |
+          $lines = @(
+            "### ${{ matrix.os }}",
+            '| step | seconds |',
+            '|---|---|',
+            "| install from the public line | $($env:INSTALL_S) |",
+            "| invite -> join by code -> connected | $($env:JOIN_S) |",
+            "| first message -> read -> receipt | $($env:MESSAGE_S) |"
+          )
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $lines -Encoding utf8

@@ -12,7 +12,7 @@ pub const NO_ANSWER_HINT: &str = "Try again.";
 #[cfg(not(windows))]
 pub const LAN_BLOCKED: &str = "net: macOS refuses this program the local network, so computers on it cannot find this one. Allow lightbulb in System Settings > Privacy & Security > Local Network.";
 #[cfg(windows)]
-pub const LAN_BLOCKED: &str = FIREWALL_BLOCKS;
+pub const LAN_BLOCKED: &str = "net: this program was refused a send to the local network, so computers on it may not find this one. Other routes still work.";
 
 /// What `doctor` says of `Local network` when Windows Firewall blocks the program.
 pub const FIREWALL_BLOCKS: &str = "Windows Firewall blocks lightbulb.exe, so teammates on the same network may not be found or connect directly. Other routes still work. An administrator can allow lightbulb.exe in Windows Security.";
@@ -47,7 +47,7 @@ pub const HELP_EXECUTABLE: &str = "The engine binary the hooks, MCP entries and 
 /// `doctor`'s `State folder` fix.
 pub fn state_folder_fix(dir: &std::path::Path, setup: &str) -> String {
     if cfg!(windows) {
-        format!("{setup}. If it names a file of another Windows account, move or delete that file (an administrator can), then run it again")
+        setup.to_string()
     } else {
         format!("Run: chmod 700 {}", dir.display())
     }
@@ -82,7 +82,7 @@ mod tests {
                 }
             }
             let fix = state_folder_fix(std::path::Path::new("x"), "Run: lightbulb setup");
-            assert!(fix.starts_with("Run: lightbulb setup. If it names a file of another"));
+            assert_eq!(fix, "Run: lightbulb setup");
         }
     }
 }

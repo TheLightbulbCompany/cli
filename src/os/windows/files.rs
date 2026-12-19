@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr::{null, null_mut};
@@ -29,9 +29,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetFileInformationByHandle, GetFileType, GetVolumeInformationByHandleW,
-    ReOpenFile, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    ReOpenFile, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -161,19 +161,39 @@ pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
     o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
+/// Opens `p` for reading; a link there is not followed (the caller checks what it opened:
+/// `is_plain`). Not read through `no_follow`'s handle: that one goes around the program that keeps
+/// the file's content (OneDrive), and Windows does not say what a file not on this computer then
+/// reads as. An ordinary open has the content fetched, or fails.
+pub fn open_nofollow(p: &Path) -> io::Result<File> {
+    let itself = no_follow(OpenOptions::new().read(true)).open(p)?;
+    if !is_plain(&itself)? {
+        return Ok(itself);
+    }
+    let f = File::open(p)?;
+    // Not a link put there since.
+    if id_of(&f)? != id_of(&itself)? {
+        return Err(io::Error::other(
+            "the file was replaced while it was opened",
+        ));
+    }
+    Ok(f)
+}
+
 /// `o` never waits on a pipe or a device, as no open here does; a link is followed.
 pub fn no_wait(o: &mut OpenOptions) -> &mut OpenOptions {
     o
 }
 
-/// Whether `f` is a regular file: on a disk, and neither a folder nor a link.
+/// Whether `f` is a regular file: on a disk, and neither a folder nor a link. A file OneDrive
+/// keeps is one, though it is a reparse point: only a tag that stands for another name makes a
+/// link (`FileType::is_file`).
 pub fn is_plain(f: &File) -> io::Result<bool> {
     // SAFETY: a live file handle.
     if unsafe { GetFileType(f.as_raw_handle()) } != FILE_TYPE_DISK {
         return Ok(false);
     }
-    let m = f.metadata()?;
-    Ok(m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    Ok(f.metadata()?.is_file())
 }
 
 /// Moves `from` over `to`, waiting up to 2 s for another program (an antivirus, an editor, a
@@ -195,7 +215,10 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 
 /// The (volume, index) of the file at `p`: another file there has another id.
 pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
-    let f = open_acl(p, 0)?;
+    id_of(&open_acl(p, 0)?)
+}
+
+fn id_of(f: &File) -> io::Result<(u64, u64)> {
     let mut i = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: a live file handle and one out pointer.
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } == 0 {
@@ -343,7 +366,7 @@ fn can_be_ours(f: &File) -> io::Result<()> {
         o if o == user_sid()? => Ok(()),
         _ => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "this belongs to another Windows account",
+            "this belongs to another Windows account; move or delete it, then run this again",
         )),
     }
 }
@@ -830,7 +853,10 @@ mod tests {
             let e = private_dir(&p).unwrap_err().to_string();
             assert_eq!(
                 e,
-                format!("{}: this belongs to another Windows account", f.display())
+                format!(
+                    "{}: this belongs to another Windows account; move or delete it, then run this again",
+                    f.display()
+                )
             );
             assert!(!is_private(&p).unwrap());
         }
@@ -924,6 +950,77 @@ mod tests {
         // Followed, the link is the file.
         let f = no_wait(OpenOptions::new().read(true)).open(at("link"));
         assert!(is_plain(&f.unwrap()).unwrap());
+    }
+
+    /// Makes the file `p` a reparse point with `tag`, which no program here keeps.
+    fn mark(p: &Path, tag: u32) {
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        // The tag, no content, and whose it is: any GUID, for a tag that is not Microsoft's.
+        let mut b = tag.to_le_bytes().to_vec();
+        b.extend([0; 4]);
+        b.extend([7; 16]);
+        let f = no_follow(OpenOptions::new().write(true)).open(p).unwrap();
+        let mut n = 0;
+        // SAFETY: a live file handle, a buffer with its length, and no overlapped call.
+        let ok = unsafe {
+            DeviceIoControl(
+                f.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                b.as_ptr().cast(),
+                b.len() as u32,
+                null_mut(),
+                0,
+                &mut n,
+                null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// As OneDrive's files are: a reparse point that is no link. OneDrive itself is on the hand
+    /// list.
+    #[test]
+    fn a_kept_file_is_a_file_and_one_nobody_can_fetch_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, link) = (dir.path().join("kept"), dir.path().join("link"));
+        for p in [&kept, &link] {
+            std::fs::write(p, "content").unwrap();
+        }
+        mark(&kept, 0x0000_1234);
+        // The bit of a tag that stands for another name.
+        mark(&link, 0x2000_1234);
+        let itself = |p: &Path| no_follow(OpenOptions::new().read(true)).open(p).unwrap();
+        assert!(is_plain(&itself(&kept)).unwrap());
+        assert!(!is_plain(&itself(&link)).unwrap());
+        // Its keeper is not running: refused, never read as it lies on the disk.
+        println!("{}", open_nofollow(&kept).unwrap_err());
+        assert!(!is_plain(&open_nofollow(&link).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn open_nofollow_reads_a_file_whole_and_gives_no_link_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let text = "content ".repeat(10_000);
+        std::fs::write(at("file"), &text).unwrap();
+        // Its content comes through a filter from now on, as a cloud file's does.
+        let out = Command::new("compact")
+            .args(["/c", "/exe:lzx"])
+            .arg(at("file"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let f = open_nofollow(&at("file")).unwrap();
+        assert!(is_plain(&f).unwrap());
+        assert!(io::read_to_string(f).unwrap() == text);
+        std::os::windows::fs::symlink_file(at("file"), at("link")).unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        junction(&at("junction"), &at("folder"));
+        for p in ["link", "junction", "folder"] {
+            let plain = open_nofollow(&at(p)).and_then(|f| is_plain(&f));
+            assert!(!plain.unwrap_or(false), "{p}");
+        }
     }
 
     #[test]

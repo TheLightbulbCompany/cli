@@ -568,6 +568,40 @@ pub fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     p
 }
 
+/// A fake of the program that shows dialogs, in `dir`: the script `sh`. Windows runs no script as
+/// a program, so there it is `fixtures/fake-dialog.rs`, which notes every dialog as the scripts do
+/// and answers by `rules`: the answer beside the first text its arguments hold (`#1`: beside the
+/// first dialog). With no such text it waits for `<title>.answer`.
+pub fn fake_dialog(dir: &std::path::Path, sh: &str, rules: &[(&str, &str)]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = rules;
+        script(dir, sh)
+    }
+    #[cfg(windows)]
+    {
+        let _ = sh;
+        static BUILT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let built = BUILT.get_or_init(|| {
+            let name = format!("fake-dialog-{}.exe", std::process::id());
+            let exe = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            let mut rustc = Command::new("rustc");
+            rustc.args(["--edition", "2021", "-o"]).arg(&exe);
+            rustc.arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake-dialog.rs"
+            ));
+            assert!(rustc.status().unwrap().success());
+            exe
+        });
+        let rules: String = rules.iter().map(|(t, a)| format!("{t}\t{a}\n")).collect();
+        std::fs::write(dir.join("rules"), rules).unwrap();
+        let exe = dir.join("osascript.exe");
+        std::fs::copy(built, &exe).unwrap();
+        exe
+    }
+}
+
 /// One request from a person: a line over `e`'s socket from a detached `perl` (on Windows
 /// `orphan::ask`), which returns
 /// as soon as the answer arrives (the daemon refuses person-only ops from an agent's tree).
