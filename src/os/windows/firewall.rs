@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Enabled (1), inbound (1) and Block (4) are the values `Get-NetFirewallRule` holds, whatever
-/// language the computer speaks. The filters are matched here, not by `-Program`: a rule Windows
-/// made itself often holds a lower-case path, and others hold `%variables%`; `-eq` ignores case.
-const SCRIPT: &str = "$n = 0; Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
-    Where-Object { $_.Program -and [Environment]::ExpandEnvironmentVariables($_.Program) -eq \
-    $env:LIGHTBULB_FIREWALL_EXE } | Get-NetFirewallRule -ErrorAction SilentlyContinue | \
-    ForEach-Object { if ([int]$_.Enabled -eq 1 -and [int]$_.Direction -eq 1 -and \
-    [int]$_.Action -eq 4) { $n++ } }; $n";
+/// Inbound (1) and block (0) are the values `INetFwRule` holds, whatever language the computer
+/// speaks. A rule Windows made itself often holds a lower-case path, and others hold
+/// `%variables%`; `-eq` ignores case. The firewall's own object, not `Get-NetFirewall…`: those
+/// first load a module, then ask for each rule's program apart, and took over 10 s on Windows on arm.
+const SCRIPT: &str = "$n = 0; (New-Object -ComObject HNetCfg.FwPolicy2).Rules | \
+    Where-Object { $_.Enabled -and $_.Direction -eq 1 -and $_.Action -eq 0 -and \
+    $_.ApplicationName -and [Environment]::ExpandEnvironmentVariables($_.ApplicationName) -eq \
+    $env:LIGHTBULB_FIREWALL_EXE } | ForEach-Object { $n++ }; $n";
 
 /// Windows PowerShell, by its full path: nothing on PATH stands in for it.
 fn powershell() -> PathBuf {
@@ -93,6 +93,13 @@ mod tests {
             println!("firewall_blocks took {:?}", t.elapsed());
             found
         };
+        // How much of that is PowerShell's own start, and what the question itself says.
+        let t = std::time::Instant::now();
+        run("1", &ours);
+        println!("PowerShell alone took {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let said = run(SCRIPT, &ours);
+        println!("with no limit: {:?}, {said:?}", t.elapsed());
         assert!(!ask(&ours));
         let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
         let _other = Rule::block(&format!("lightbulb-test-other-{id}"), &lower(&other));
