@@ -165,9 +165,10 @@ fn ask_within(limit: Duration, verb: &str, more: &[&str]) -> io::Result<String> 
 /// `ERROR_FILE_NOT_FOUND` as an HRESULT.
 const NO_SUCH_TASK: i32 = 0x8007_0002_u32 as i32;
 
-/// Whether `query`, an answer to `/Query`, says there is no task. No answer in time says nothing.
+/// Whether `query`, an answer to `/Query`, says there is no task. Any other error (access denied, no
+/// answer in time) does not say so.
 fn gone(query: &io::Result<String>) -> bool {
-    (query.as_ref()).is_err_and(|e| e.kind() != io::ErrorKind::TimedOut)
+    (query.as_ref()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 fn create(definition: &Path) -> io::Result<()> {
@@ -508,8 +509,9 @@ mod tests {
     #[test]
     fn a_task_is_gone_only_when_task_scheduler_says_so() {
         let says = |kind| gone(&Err(io::Error::from(kind)));
-        assert!(says(io::ErrorKind::NotFound) && says(io::ErrorKind::Other));
-        assert!(!says(io::ErrorKind::TimedOut));
+        assert!(says(io::ErrorKind::NotFound));
+        assert!(!says(io::ErrorKind::TimedOut) && !says(io::ErrorKind::Other));
+        assert!(!says(io::ErrorKind::PermissionDenied));
         assert!(!gone(&Ok(String::new())));
     }
 

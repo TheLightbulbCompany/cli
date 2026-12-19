@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -326,10 +326,20 @@ pub(crate) fn lock_path(dir: &Path) -> PathBuf {
     dir.join("daemon.lock")
 }
 
+/// Whether, on Windows, the file this process was started from has been replaced or is gone since
+/// the first call: an update puts the new program there while the old one runs.
+fn replaced() -> bool {
+    static FIRST: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    let now = || os::files::file_id(&std::env::current_exe().ok()?).ok();
+    let first = *FIRST.get_or_init(now);
+    os::WINDOWS && now() != first
+}
+
 /// `dir`'s `daemon.lock`, held (and our pid written in it) until the file drops: one daemon
 /// per state dir. With `wait` it blocks until the holder is gone;
-/// without, it fails at once.
+/// without, it fails at once. It also fails when we were `replaced` in the meantime.
 pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
+    replaced(); // notes the file before the wait
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -340,6 +350,9 @@ pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
         lock.lock()?;
     } else if lock.try_lock().is_err() {
         return Err("already running: another engine holds this state dir".into());
+    }
+    if replaced() {
+        return Err("this program was replaced by another; start that one".into());
     }
     os::proc::note_holder(dir, &lock)?;
     Ok(lock)
@@ -356,7 +369,9 @@ fn lock_dir_within(dir: &Path, limit: Duration) -> Result<File> {
     let until = Instant::now() + limit;
     loop {
         match lock_dir(dir, false) {
-            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) if Instant::now() < until && !replaced() => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
             r => return r,
         }
     }
@@ -365,14 +380,22 @@ fn lock_dir_within(dir: &Path, limit: Duration) -> Result<File> {
 /// Runs the daemon for `dir` until a `shutdown` op. While another daemon holds `daemon.lock`
 /// it waits, touching nothing, and takes over when that one exits: so launchd's copy, started
 /// while a spawned daemon serves, neither exits into a respawn loop nor serves twice. One started
-/// directly on Windows gives up instead (`DIRECT_ENV`).
+/// directly on Windows gives up instead (`DIRECT_ENV`), and one whose program was replaced while
+/// it waited runs the new one in its place.
 pub async fn run(dir: &Path) -> Result<()> {
     // Blocks this (otherwise idle) thread; nothing else runs until the lock is ours.
-    let _lock = if os::WINDOWS && std::env::var_os(DIRECT_ENV).is_some() {
-        lock_dir_within(dir, DIRECT_WAIT)?
+    let lock = if os::WINDOWS && std::env::var_os(DIRECT_ENV).is_some() {
+        lock_dir_within(dir, DIRECT_WAIT)
     } else {
-        lock_dir(dir, true)?
+        lock_dir(dir, true)
     };
+    if lock.is_err() && replaced() {
+        // At once, and as our child: what watches us (`lightbulbw`) watches it.
+        let mut new = Command::new(std::env::current_exe()?);
+        new.arg("daemon");
+        return Err(os::proc::hand_over(new).into());
+    }
+    let _lock = lock?;
     let config = Config::load(dir)?;
     let (daemon, net) = boot(dir, config).await?;
     // Workers whose process went with the last daemon end; live ones are re-adopted.
@@ -683,15 +706,8 @@ pub fn ensure_running_at(exe: &Path, dir: &Path, wait: Duration) -> Result<()> {
         }
     }
     // A child that lost the lock to another daemon would wait for it forever: stop it, so
-    // bursts of callers do not pile up waiting daemons. On Windows also when none answered: it
-    // would take over much later, perhaps after an update, as the old program.
-    let holder = os::proc::lock_holder(dir);
-    let waits = if up {
-        holder.is_some_and(|h| h != child.id())
-    } else {
-        os::WINDOWS && holder != Some(child.id())
-    };
-    if waits {
+    // bursts of callers do not pile up waiting daemons.
+    if up && os::proc::lock_holder(dir).is_some_and(|h| h != child.id()) {
         let _ = child.kill();
     }
     // Reap the last child whenever it exits, so a long-lived caller is not

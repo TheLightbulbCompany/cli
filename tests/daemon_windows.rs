@@ -291,3 +291,64 @@ fn a_directly_started_daemon_in_the_default_folder_is_the_installed_one() {
     until("the leftover goes", || !left.exists());
     shutdown(&state);
 }
+
+/// A daemon of a program of its own, waiting behind this process for `dir`'s lock.
+fn waiter(dir: &Path) -> (Child, PathBuf, std::fs::File) {
+    let lock = std::fs::File::create(dir.join("daemon.lock")).unwrap();
+    lock.lock().unwrap();
+    let program = dir.join("lightbulb.exe");
+    std::fs::copy(EXE, &program).unwrap();
+    let mut child = Command::new(&program)
+        .arg("daemon")
+        .env(paths::HOME_ENV, dir)
+        .env("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Nothing tells that it waits; by now it does.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(lock_holder(dir), None);
+    (child, program, lock)
+}
+
+#[test]
+fn a_daemon_that_waited_serves_when_its_program_is_still_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, _, lock) = waiter(dir.path());
+    drop(lock);
+    until("it answers", || ask(dir.path(), "ping").is_some());
+    assert_eq!(lock_holder(dir.path()), Some(child.id()));
+    ask(dir.path(), "shutdown").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// An update installed by the daemon that held the lock: the old program behind it must not serve.
+#[test]
+fn a_daemon_that_waited_hands_over_to_the_program_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, program, lock) = waiter(dir.path());
+    let new = dir.path().join("new.tmp");
+    std::fs::copy(EXE, &new).unwrap();
+    lightbulb::os::proc::replace_exe(&[(new, program)]).unwrap();
+    drop(lock);
+    until("the new one answers", || ask(dir.path(), "ping").is_some());
+    let serves = lock_holder(dir.path()).unwrap();
+    assert_ne!(serves, child.id());
+    assert!(children(child.id()).contains(&serves));
+    ask(dir.path(), "shutdown").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn a_daemon_that_waited_ends_when_its_program_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, program, lock) = waiter(dir.path());
+    std::fs::rename(&program, dir.path().join("lightbulb.exe.old-1")).unwrap();
+    drop(lock);
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    // It opened and wrote nothing.
+    assert_eq!(lock_holder(dir.path()), None);
+    assert!(!dir.path().join("state.db").exists());
+}
