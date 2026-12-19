@@ -7,7 +7,7 @@ $Dir = (Resolve-Path $Dir).Path
 $repo = Split-Path $PSScriptRoot -Parent
 $install = Join-Path $repo 'install.ps1'
 $shell = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh' } else { 'powershell' }
-$arch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x86_64' }
+$arch = if ([Runtime.InteropServices.RuntimeInformation,mscorlib]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x86_64' }
 $asset = "lightbulb-windows-$arch.zip"
 function Check($ok, $what) { if (-not $ok) { throw "FAIL: $what" }; Write-Host "ok: $what" }
 
@@ -27,7 +27,9 @@ function Start-Server($root, $port, $log) {
     $l.Prefixes.Add("http://127.0.0.1:$port/")
     $l.Start()
     while ($true) {
-      $c = $l.GetContext()
+      $t = $l.GetContextAsync()
+      while (-not $t.Wait(200)) { }   # short steps, so Stop-Job never stalls on a blocked call
+      $c = $t.Result
       $p = $c.Request.Url.AbsolutePath
       Add-Content $log $p
       $file = Join-Path $root (Split-Path $p -Leaf)
@@ -40,10 +42,18 @@ function Start-Server($root, $port, $log) {
     }
   }
 }
-function Run-Install([string[]]$a) {
-  $out = & $shell -NoProfile -ExecutionPolicy Bypass -File $install @a 2>&1 | Out-String
-  [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
+# 5.1 turns the first stderr line of `native 2>&1` into a terminating error under 'Stop', so run with Continue.
+function Run-Shell([string[]]$shellArgs) {
+  $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $shell -NoProfile -ExecutionPolicy Bypass @shellArgs 2>&1 | Out-String
+    [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
+  } finally { $ErrorActionPreference = $old }
 }
+function Run-Install([string[]]$a) { Run-Shell (@('-File', $install) + $a) }
+$lbDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.lightbulb\connect\bin'
+$lbExe = Join-Path $lbDir 'lightbulb.exe'
+function Stop-Lightbulb { Get-Process lightbulb, lightbulbw -ErrorAction SilentlyContinue | Stop-Process -Force }
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('lbtest-' + [guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
@@ -56,6 +66,9 @@ Copy-Item (Join-Path $Dir $asset) $nosum
 $jobs = @((Start-Server $Dir 18741 $log), (Start-Server $bad 18742 $log), (Start-Server $nosum 18743 $log))
 try {
   Start-Sleep 2
+  # A clean start: a runner that already ran the other shell's test has Lightbulb installed.
+  if (Test-Path $lbExe) { & $lbExe setup --remove 2>&1 | Out-Null }
+  Stop-Lightbulb
   $env:LIGHTBULB_BASE = 'http://127.0.0.1:18741/releases'
   Remove-Item Env:LIGHTBULB_VERSION -ErrorAction SilentlyContinue
 
@@ -66,6 +79,12 @@ try {
   $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
   Check ($null -ne (Get-Command lightbulb.exe -ErrorAction SilentlyContinue)) 'lightbulb.exe is on the user PATH'
 
+  # Make sure a service is really running before the second install.
+  if (-not (Get-Process lightbulb -ErrorAction SilentlyContinue)) {
+    Start-Process $lbExe -ArgumentList 'daemon' -WindowStyle Hidden
+    Start-Sleep 3
+  }
+  Check ($null -ne (Get-Process lightbulb -ErrorAction SilentlyContinue)) 'lightbulb is running before the second install'
   $r = Run-Install @()
   Check ($r.Code -eq 0) "a second run over the installed (and possibly running) program exits 0`n$($r.Out)"
 
@@ -79,25 +98,37 @@ try {
   foreach ($case in @(@(18742, 'wrong checksum'), @(18743, 'missing checksum'))) {
     $env:LIGHTBULB_BASE = "http://127.0.0.1:$($case[0])/releases"
     $r = Run-Install @()
-    Check ($r.Code -ne 0) "$($case[1]) refuses (exit $($r.Code))"
+    Check ($r.Code -eq 1) "$($case[1]) refuses with exit 1 (was $($r.Code))"
     Check ($r.Out -notmatch 'setup') "$($case[1]) ran nothing"
     Check ((Get-Item $before).LastWriteTimeUtc -eq $stamp) "$($case[1]) changed nothing"
   }
 
-  # A download cut off before the last line runs nothing.
-  $cut = Join-Path $tmp 'cut.ps1'
-  $lines = Get-Content $install
-  Set-Content $cut ($lines[0..($lines.Count - 2)])
+  # A download cut off runs nothing: before the call, and in the middle of it (a parse error).
   $env:LIGHTBULB_BASE = 'http://127.0.0.1:18741/releases'
-  $n = (Get-Content $log).Count
-  $out = & $shell -NoProfile -ExecutionPolicy Bypass -File $cut 2>&1 | Out-String
-  Check (($LASTEXITCODE -eq 0) -and ((Get-Content $log).Count -eq $n) -and -not $out.Trim()) 'a cut-off install.ps1 downloads and runs nothing'
+  $lines = Get-Content $install
+  $call = [Array]::IndexOf($lines, ($lines | Where-Object { $_ -like 'try { Install-Lightbulb*' }))
+  foreach ($keep in $call, ($lines.Count - 1)) {
+    $cut = Join-Path $tmp 'cut.ps1'
+    Set-Content $cut ($lines[0..($keep - 1)])
+    $n = @(Get-Content $log).Count
+    $r = Run-Shell @('-File', $cut)
+    Check ((@(Get-Content $log).Count -eq $n) -and ($r.Out -notmatch 'Downloading')) "a cut-off install.ps1 (kept $keep lines) downloads and runs nothing"
+  }
+
+  # The route people really use: `irm | iex` in an interactive 5.1 window, where PSReadLine is loaded.
+  $r = Run-Shell @('-Command', "Import-Module PSReadLine -ErrorAction SilentlyContinue; Get-Content -Raw '$install' | iex; 'STILL-HERE'")
+  Check ($r.Code -eq 0 -and $r.Out -match 'Downloading' -and $r.Out -match 'STILL-HERE') "iex route works (PSReadLine imported)`n$($r.Out)"
+  $env:LIGHTBULB_BASE = 'http://127.0.0.1:18742/releases'
+  $r = Run-Shell @('-Command', "Get-Content -Raw '$install' | iex; 'STILL-HERE'")
+  Check ($r.Out -match 'Checksum mismatch' -and $r.Out -match 'STILL-HERE' -and $r.Out -notmatch 'At line') 'a refusal under iex is one plain line and does not close the window'
 
   # `join <code>` is passed on: the program is asked to join and refuses the made-up code.
   $env:LIGHTBULB_BASE = 'http://127.0.0.1:18741/releases'
   $r = Run-Install @('join', 'not-a-real-code')
-  Check ($r.Code -ne 0 -and $r.Out -match 'join') "join is passed on (exit $($r.Code))`n$($r.Out)"
+  Check ($r.Code -ne 0 -and $r.Out -match 'not-a-real-code') "join and its code reach the program (exit $($r.Code))`n$($r.Out)"
 } finally {
   $jobs | Stop-Job -PassThru | Remove-Job
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
+# The last native command above failed on purpose; the runner would exit with its code.
+exit 0

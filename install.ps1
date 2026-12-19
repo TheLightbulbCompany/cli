@@ -6,9 +6,9 @@
 # Everything is inside one function, called on the last line: a download cut short runs nothing.
 function Install-Lightbulb {
   $ErrorActionPreference = 'Stop'
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-  $arch = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
+  # ,mscorlib: PSReadLine (loaded in an interactive 5.1 window) defines a second, incomplete RuntimeInformation.
+  $arch = switch ([Runtime.InteropServices.RuntimeInformation,mscorlib]::OSArchitecture) {
     'X64'   { 'x86_64' }
     'Arm64' { 'arm64' }
     default { throw 'Lightbulb runs on 64-bit Windows (x64 or arm64).' }
@@ -24,6 +24,7 @@ function Install-Lightbulb {
   # LIGHTBULB_BASE replaces the releases address; the test uses it.
   $root = if ($env:LIGHTBULB_BASE) { $env:LIGHTBULB_BASE } else { 'https://github.com/TheLightbulbCompany/cli/releases' }
   if ($env:LIGHTBULB_VERSION) {
+    if ($env:LIGHTBULB_VERSION -notmatch '^v?\d+\.\d+\.\d+$') { throw "LIGHTBULB_VERSION must look like 0.12.0 or v0.12.0, not '$($env:LIGHTBULB_VERSION)'." }
     $tag = if ($env:LIGHTBULB_VERSION.StartsWith('v')) { $env:LIGHTBULB_VERSION } else { "v$($env:LIGHTBULB_VERSION)" }
     $base = "$root/download/$tag"
   } else {
@@ -32,33 +33,37 @@ function Install-Lightbulb {
 
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('lightbulb-' + [guid]::NewGuid())
   New-Item -ItemType Directory $tmp | Out-Null
+  Push-Location $tmp   # bare file names below: no quoting trouble from odd folder names
   try {
     Write-Host 'Downloading Lightbulb...'
     foreach ($f in $asset, "$asset.sha256") {
-      & $curl -fsSL "$base/$f" -o (Join-Path $tmp $f)
+      & $curl -fsSL "$base/$f" -o $f
       if ($LASTEXITCODE) { throw "Could not download $base/$f (curl exit $LASTEXITCODE); not installing." }
     }
-    $want = ((Get-Content -Raw (Join-Path $tmp "$asset.sha256")).Trim() -split '\s+')[0]
+    $want = ((Get-Content -Raw "$asset.sha256").Trim() -split '\s+')[0]
     if ($want -notmatch '^[0-9a-fA-F]{64}$') { throw 'The checksum file is not a checksum; not installing.' }
-    $got = (Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash
-    if ($got -ne $want) { throw 'Checksum mismatch; not installing.' }
+    if ((Get-FileHash $asset -Algorithm SHA256).Hash -ne $want) { throw 'Checksum mismatch; not installing.' }
 
-    & $tar -x -f (Join-Path $tmp $asset) -C $tmp
+    & $tar -x -f $asset
     if ($LASTEXITCODE) { throw 'Could not unpack the download; not installing.' }
     Write-Host 'Windows may warn about Lightbulb because it is not signed yet; the download was checked against its checksum.'
     & (Join-Path $tmp 'lightbulb.exe') setup
     if ($LASTEXITCODE) { throw "lightbulb setup failed (exit $LASTEXITCODE)." }
 
     if ($args.Count -gt 0 -and $args[0] -eq 'join') {
-      # Setup put the install folder on PATH; this window has not seen that yet.
-      $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
-      $lb = Get-Command lightbulb.exe -ErrorAction SilentlyContinue
-      $exe = if ($lb) { $lb.Source } else { Join-Path $tmp 'lightbulb.exe' }
+      # The program setup just installed, as install.sh does; never a lightbulb.exe found on PATH.
+      $exe = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.lightbulb\connect\bin\lightbulb.exe'
+      if (-not (Test-Path $exe)) { throw "Setup finished but $exe is missing; cannot join." }
       & $exe @args
       if ($LASTEXITCODE) { throw "lightbulb join failed (exit $LASTEXITCODE)." }
     }
   } finally {
+    Pop-Location
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
 }
-Install-Lightbulb @args
+# One plain line on failure. `exit` only when run as a file: under `irm | iex` it would close the person's window.
+try { Install-Lightbulb @args } catch {
+  Write-Host "Lightbulb: $($_.Exception.Message)"
+  if ($PSCommandPath) { exit 1 }
+}

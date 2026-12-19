@@ -26,10 +26,13 @@ if (Test-Path $Asset) { Remove-Item $Asset }
 & $tar -a -c -f $Asset -C $out lightbulb.exe lightbulbw.exe
 if ($LASTEXITCODE) { throw 'tar failed' }
 $hash = (Get-FileHash $Asset -Algorithm SHA256).Hash.ToLower()
-[IO.File]::WriteAllText("$Asset.sha256", "$hash  $(Split-Path $Asset -Leaf)`n", [Text.Encoding]::ASCII)
+$full = Join-Path (Get-Location).Path $Asset   # .NET's cwd is not PowerShell's
+[IO.File]::WriteAllText("$full.sha256", "$hash  $(Split-Path $Asset -Leaf)`n", [Text.Encoding]::ASCII)
 
 # Check what we made, not what we meant to make.
-$dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find '**\dumpbin.exe' | Select-Object -First 1
+$host_ = if ([Runtime.InteropServices.RuntimeInformation,mscorlib]::OSArchitecture -eq 'Arm64') { 'Hostarm64' } else { 'Hostx64' }
+$all = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find '**\dumpbin.exe'
+$dumpbin = @($all | Where-Object { $_ -like "*\$host_\*" }) + @($all) | Select-Object -First 1
 if (-not $dumpbin) { throw 'dumpbin.exe not found' }
 foreach ($exe in 'lightbulb.exe', 'lightbulbw.exe') {
   $path = "$out/$exe"

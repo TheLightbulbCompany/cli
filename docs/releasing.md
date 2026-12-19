@@ -30,8 +30,8 @@
    `sign-cli-release.yml` (run after every release on the self-hosted signing Mac) signs each
    Linux and Windows asset's `.sha256` with the release key, checks each signature against the public key,
    and uploads `<asset>.sha256.sig`. Each `.sig` is the raw 64-byte Ed25519 signature over the
-   `.sha256` file's exact bytes (`openssl pkeyutl -sign -rawin`). Until it has run, a Linux
-   update refuses the release.
+   `.sha256` file's exact bytes (`openssl pkeyutl -sign -rawin`). Until it has run, a Linux or Windows
+   update refuses the release (an unsigned release is refused, not installed).
 5. The brew job passes with `HOMEBREW_TAP_TOKEN not set; skipping brew bump` in its log when its
    secret is missing; the npm job fails if the trusted publisher is not configured. Then do it by hand:
    - npm: `cd npm && npm version <x.y.z> --no-git-tag-version --allow-same-version && npm publish --access public`

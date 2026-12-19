@@ -51,7 +51,9 @@ jobs:
             ${{ matrix.asset }}.sha256
       - name: install.ps1 (Windows PowerShell 5.1)
         shell: powershell
+        timeout-minutes: 10
         run: ./scripts/test-install-windows.ps1 -Dir .
       - name: install.ps1 (PowerShell 7)
         shell: pwsh
+        timeout-minutes: 10
         run: ./scripts/test-install-windows.ps1 -Dir .
