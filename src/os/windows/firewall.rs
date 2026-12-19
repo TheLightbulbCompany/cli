@@ -10,11 +10,12 @@ use std::time::Duration;
 /// language it speaks: `v2.31|Action=Block|Active=TRUE|Dir=In|App=C:\a.exe|` (MS-GPFAS).
 /// A rule Windows made itself often holds a lower-case path, and others hold `%variables%`;
 /// `-match` and `-eq` ignore case. Asking the firewall for its rules, by `Get-NetFirewall…` or its
-/// COM object, took over 20 s on Windows on arm.
+/// COM object, took over 20 s on Windows on arm. No cmdlets: started beneath PowerShell 7, Windows
+/// PowerShell looks for them among the newer one's and may not load them.
 const SCRIPT: &str = r"$n = 0
 foreach ($p in 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy',
     'SOFTWARE\Policies\Microsoft\WindowsFirewall') {
-  $k = Get-Item HKLM:\$p\FirewallRules -ErrorAction SilentlyContinue
+  $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($p + '\FirewallRules')
   if (-not $k) { continue }
   foreach ($v in $k.GetValueNames()) {
     $r = [string]$k.GetValue($v)

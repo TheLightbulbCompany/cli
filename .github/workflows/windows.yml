@@ -31,7 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test ${{ matrix.skip }}
+      # Not in the default PowerShell 7: the tests' Windows PowerShell beneath it finds the wrong modules.
+      - shell: bash
+        run: cargo test ${{ matrix.skip }}
       # The real memory model (one download), as in ci.yml.
       - run: cargo test --test embed_model --test memory_store -- --include-ignored
         env:
