@@ -356,7 +356,8 @@ After `subscribe`, the service writes event lines between answers:
   a teammate moved. `id` is the message's own id, not your `request_id`, so do not match on it:
   call `receipt` for each request you are waiting on.
 - `{"event": "member_removed", "member": "<key>"}`
-- `{"event": "superseded", "by_peer": "<short>"}`
+- `{"event": "superseded", "by_peer": "<short>"}`: two connections to one teammate crossed and one
+  was dropped. Nothing is down: ignore it.
 - `{"event": "shutdown"}`: the service is stopping; reconnect later.
 - `{"event": "join_asking"}`, `{"event": "held", ...}` and `{"event": "hold_closed", ...}` are for
   joins and coding-tool workers. A Spark app ignores them.
