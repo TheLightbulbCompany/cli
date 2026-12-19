@@ -17,9 +17,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build
+      # Built here, not downloaded: a debug build keeps its key in a file, a release in the
+      # Keychain, so a release updated by a debug build would look like another computer.
+      - name: Build the older version
+        run: |
+          git worktree add "$RUNNER_TEMP/old" v0.10.5
+          cd "$RUNNER_TEMP/old" && cargo build --target-dir "$RUNNER_TEMP/old-target"
       - name: Install, update over a running release, start an unloaded job
         run: |
           set -euo pipefail
@@ -42,8 +50,9 @@ jobs:
           is "$want"
 
           echo "--- an update over a running older release"
-          "$NEW" uninstall || "$NEW" setup --remove
-          curl -fsSL https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.sh | LIGHTBULB_VERSION=v0.10.5 sh
+          "$NEW" setup --remove
+          rm -rf "$HOME/.lightbulb"
+          "$RUNNER_TEMP/old-target/debug/lightbulb" setup --no-model
           is 0.10.5
           "$NEW" service start
           is "$want"
