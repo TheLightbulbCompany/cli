@@ -187,7 +187,9 @@ fn tokens_are_read_at_session_end_never_at_stop() {
     let o = e.claude_hook("stop", e.payload("Stop", &cwd, path.clone()));
     let took = t.elapsed();
     assert!(o.status.success(), "{}", err(&o));
-    assert!(took < std::time::Duration::from_millis(1000), "{took:?}");
+    // Windows takes longer to start a program; the tokens below say it was not read there too.
+    let limit = if cfg!(windows) { 3000 } else { 1000 };
+    assert!(took < std::time::Duration::from_millis(limit), "{took:?}");
     std::thread::sleep(std::time::Duration::from_millis(200));
     let s = e.captured("the session", |_| true);
     assert_eq!((s.prompt_tokens, s.completion_tokens), (None, None));

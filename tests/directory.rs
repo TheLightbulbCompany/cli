@@ -569,7 +569,10 @@ async fn only_jobs_over_after_the_first_listing_are_published() {
         job("a1b2c3d4-0000-4000-8000-00000000000a", ipc::now() - 3_600),
         job("a1b2c3d4-0000-4000-8000-00000000000b", ipc::now()),
     );
-    std::fs::write(&listing, json!([first, second]).to_string()).unwrap();
+    // Beside it and renamed: a `claude` may be reading the old one.
+    let next = shim.path().join("new");
+    std::fs::write(&next, json!([first, second]).to_string()).unwrap();
+    os::files::rename(&next, &listing).unwrap();
     // A new row: news, so the listing is read soon.
     assert_eq!(register(&a, "codex", "poke", "/tmp/p")["ok"], true);
     until(15, "B sees the new job", || row(&b, &new).is_some());

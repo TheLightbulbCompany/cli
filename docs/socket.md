@@ -396,7 +396,8 @@ A message is taken just before the answer is written. So:
   does not expire a stored Spark request, and one queued for an offline computer still arrives up
   to a day later, long after its asker was told `timed_out` and may have asked again. This check is
   the only guard against doing the work twice.
-- Only a message that carried files has `files`.
+- Only a message that carried files has `files`. Use each file's `path`, never its `name`, to open
+  it ([Files](#files)).
 - A `result` whose files do not come is handed over without them (their `path` is null) at its
   ask's deadline, or 5 minutes after it arrived if that is later, or once a file came as other
   bytes three times.
@@ -461,9 +462,16 @@ still pending.
 - The receiver keeps at most 2 GiB of files, and one member at most 1 GiB of that. A message of 10
   files of 100 MiB fits.
 - In the inbox record, `path` is under `files_to` when you gave it (the name made unique with
-  ` (2)`, ` (3)` if taken), else inside Lightbulb's state folder. Files are mode `0600`, marked as
-  downloaded (quarantined) on macOS when written to `files_to`, and never opened or run. A file
-  whose bytes are not here yet has `path: null`.
+  ` (2)`, ` (3)` if taken), else, or when it could not be written there, inside Lightbulb's state
+  folder. On Windows the name in `files_to` can also differ from the one sent: what Windows does
+  not allow in a name is replaced. Files are mode
+  `0600` (not on Windows, where they take the access of `files_to`), marked as downloaded on macOS
+  (quarantine) and Windows (Mark of the Web) when written to `files_to`, and never opened or run.
+- **Open a file by `path` only.** `name` is the sender's text, for showing. Never join it to a
+  folder: it may be `C:\...`, `a\..\..\x.bat`, `\\host\share\x` or `x.txt:evil.exe`.
+- `path: null` means the file's bytes are not on this computer. Say that the file did not arrive,
+  and do not look for it under `name`. The message is taken, so it does not come again with the
+  file: to get it, ask the sender to send it again.
 
 ## What Spark relies on
 

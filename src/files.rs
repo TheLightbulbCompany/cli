@@ -329,8 +329,7 @@ pub fn drop_copies(
 
 /// Copies `stored` to a new file `name` (as `local_name` has it) in `to` (`<stem> (2).<ext>`,
 /// `(3)` … while taken, the stem cut to stay within the system's 255): created fresh, so an
-/// existing file or symlink there is never written; removed again if the copy fails. Then `mark`s
-/// it; a disk that cannot hold the mark still gets the file.
+/// existing file or symlink there is never written (`fill`).
 fn deliver(
     stored: &Path,
     to: &Path,
@@ -355,20 +354,34 @@ fn deliver(
             }
         };
         let out = os::files::private(OpenOptions::new().write(true).create_new(true)).open(&dest);
-        let mut out = match out {
+        let out = match out {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             o => o?,
         };
-        if let Err(e) = std::io::copy(&mut src, &mut out) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(e.into());
-        }
-        if let Err(e) = mark(&dest) {
-            eprintln!("files: {dest:?} is not marked as downloaded: {e}");
-        }
+        fill(&mut src, out, &dest, mark)?;
         return Ok(dest);
     }
     Err("no free name".into())
+}
+
+/// Copies `src` into the new file `out`, at `dest`. `mark`ed before its first byte: it has its
+/// final name by now, and a copy cut off leaves it there. A disk that cannot hold the mark still
+/// gets the file; a copy that fails leaves none.
+fn fill(
+    src: &mut impl std::io::Read,
+    mut out: File,
+    dest: &Path,
+    mark: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(e) = mark(dest) {
+        eprintln!("files: {dest:?} is not marked as downloaded: {e}");
+    }
+    let copied = std::io::copy(src, &mut out);
+    drop(out);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    copied.map(|_| ())
 }
 
 /// `s`'s length as a file name's is counted here: UTF-16 units on Windows, else bytes.
@@ -1053,6 +1066,48 @@ mod tests {
         sorted.sort();
         assert_eq!(there, sorted);
         got
+    }
+
+    /// Whether `p` has this system's mark of a download (Linux has none).
+    fn is_marked(p: &Path) -> bool {
+        if os::WINDOWS {
+            return Path::new(&format!("{}:Zone.Identifier", p.display())).exists();
+        }
+        let mut xattr = std::process::Command::new("/usr/bin/xattr");
+        xattr.args(["-p", "com.apple.quarantine"]).arg(p);
+        cfg!(target_os = "linux") || xattr.output().unwrap().status.success()
+    }
+
+    /// A copy whose file has no mark when it starts could be opened without a warning.
+    #[test]
+    fn a_file_is_marked_before_its_first_byte_and_a_failed_copy_leaves_none() {
+        struct Cut<'a>(&'a Path, usize);
+        impl std::io::Read for Cut<'_> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                assert!(is_marked(self.0));
+                self.1 += 1;
+                match self.1 {
+                    1 => {
+                        b[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Err(std::io::ErrorKind::ConnectionReset.into()),
+                }
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("run.exe");
+        let out = File::create_new(&dest).unwrap();
+        let mut src = Cut(&dest, 0);
+        let mark = os::files::mark_downloaded;
+        assert!(fill(&mut src, out, &dest, mark).is_err());
+        assert_eq!(src.1, 2, "it failed after a byte was written");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        // What is written after the mark does not take it away.
+        let stored = src_with(d.path(), "stored", b"x");
+        let dest = deliver(&stored, d.path(), "x.txt", mark).unwrap();
+        assert!(is_marked(&dest));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"x");
     }
 
     /// Also on a disk that keeps no extended attributes or streams (FAT).
