@@ -64,8 +64,9 @@ pub type Run = Pin<Box<dyn Future<Output = Outcome> + Send>>;
 pub trait Driver: Send {
     /// The launch argv (program first) for a worker in `folder` with conversation `session_id`.
     fn argv(&self, folder: &Path, session_id: &str) -> Vec<String>;
-    /// Hands the harness `first_prompt` and speaks its protocol until it ends.
-    fn run(self: Box<Self>, child: Child, first_prompt: String, relay: Relay) -> Run;
+    /// Hands the harness `first_prompt` and speaks its protocol until it ends, and all that it
+    /// started (`group`) with it.
+    fn run(self: Box<Self>, child: Child, group: Group, first_prompt: String, relay: Relay) -> Run;
     /// Why the harness may not run in `folder` (a config there it reads would skip its
     /// person's approvals), checked once the folder is made and before the spawn.
     fn refuses(&self, _folder: &Path) -> Option<String> {
@@ -150,7 +151,7 @@ pub fn find(
     }
     let registered = registered(store, provider)
         .into_iter()
-        .filter(|p| p.file_name().is_some_and(|n| names.iter().any(|w| n == *w)));
+        .filter(|p| named(p, names));
     known
         .into_iter()
         .chain(registered)
@@ -158,11 +159,17 @@ pub fn find(
         .find(|p| executable(p))
 }
 
-/// `name` in each directory of `path`.
+/// Whether `p`'s file name is one of `names`, as this system spells a program's.
+pub fn named(p: &Path, names: &[&str]) -> bool {
+    let mut files = names.iter().flat_map(|n| os::program_files(Path::new(n)));
+    files.any(|f| p.file_name() == Some(f.as_os_str()))
+}
+
+/// The files program `name` may have in each directory of `path`.
 pub fn on_path(path: Option<&OsStr>, name: &str) -> Vec<PathBuf> {
     path.into_iter()
         .flat_map(std::env::split_paths)
-        .map(|d| d.join(name))
+        .flat_map(|d| os::program_files(&d.join(name)))
         .collect()
 }
 
@@ -231,8 +238,8 @@ pub async fn response(
 
 /// Runs `talk` over `child`'s stdin and its stdout's lines to an `Outcome`; then stdin is
 /// closed (`talk` owns it), the child has a moment to exit, and is killed (`kill_on_drop`)
-/// with whatever is left of its process group (`end_group`).
-pub async fn converse<F, Fut>(mut child: Child, talk: F) -> Outcome
+/// with whatever is left of its process group: its tools' processes.
+pub async fn converse<F, Fut>(mut child: Child, group: Group, talk: F) -> Outcome
 where
     F: FnOnce(ChildStdin, mpsc::Receiver<Line>) -> Fut,
     Fut: Future<Output = Outcome>,
@@ -240,24 +247,28 @@ where
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return failed("the worker's harness has no stdio");
     };
-    let group = child.id();
     let (tx, lines) = mpsc::channel(64);
-    let reader = tokio::spawn(read_lines(stdout, tx));
+    let asked = group.clone();
+    let reader = tokio::spawn(async move {
+        tokio::select! {
+            _ = read_lines(stdout, tx) => {}
+            // Windows: as if its output ended, so `talk` ends with what it has and stdin closes.
+            _ = asked.asked() => {}
+        }
+    });
     let outcome = talk(stdin, lines).await;
     reader.abort();
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-    end_group(group);
+    end_group(&group);
     outcome
 }
 
-/// Kills what is left of process group `pgid` (the harness's own, `spawn` made it leader: its
-/// tools' processes), when the group still exists. A child that is not a group leader names
-/// no group, and nothing is sent.
+/// Kills what is left of `group`, when any of it is.
 // ponytail: once the leader is reaped its id could in principle be reused before this runs;
 // the window is the few instructions between `wait` and here.
-pub fn end_group(pgid: Option<u32>) {
-    if let Some(g) = pgid.and_then(Group::adopt).filter(Group::alive) {
-        g.kill();
+pub fn end_group(group: &Group) {
+    if group.alive() {
+        group.kill();
     }
 }
 
@@ -298,14 +309,14 @@ pub fn launchable(argv: &[String]) -> bool {
 }
 
 /// Starts `argv` in `folder` with `env` set or removed (`Driver::env`): its own process group (a
-/// daemon restart leaves it running), killed if its handle drops, stdin and stdout piped, stderr
-/// appended to `log`.
+/// daemon restart leaves it running, but on Windows, where dropping the group ends it), killed
+/// if its handle drops, stdin and stdout piped, stderr appended to `log`.
 pub fn spawn(
     argv: &[String],
     env: &[(&'static str, Option<String>)],
     folder: &Path,
     log: &Path,
-) -> Result<Child> {
+) -> Result<(Child, Group)> {
     if !launchable(argv) {
         return Err("refused: the launch argv has no program or names a bypass".into());
     }
@@ -325,20 +336,18 @@ pub fn spawn(
         .stderr(log)
         .env("PATH", child_path(&argv[0]))
         .kill_on_drop(true);
-    // windows: task 19 (the group is a job there, and ends when dropped)
-    let (child, _group) = Group::spawn(&mut command)?;
-    Ok(child)
+    Ok(Group::spawn(&mut command)?)
 }
 
-/// The `PATH` a harness runs with: its own folder, the Homebrew ones and `~/.local/bin` before
-/// the daemon's (a launchd agent's is the bare system one; an npm-installed Claude Code needs
+/// The `PATH` a harness runs with: its own folder, the installers' (`os::tool_dirs`)
+/// and `~/.local/bin` before the daemon's (a launchd agent's is the bare system one; an npm-installed Claude Code needs
 /// `node`).
 fn child_path(program: &str) -> std::ffi::OsString {
     let own = Path::new(program).parent().map(Path::to_path_buf);
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let dirs = own
         .into_iter()
-        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+        .chain(os::tool_dirs())
         .chain(dirs::home_dir().map(|h| h.join(".local/bin")))
         .chain(std::env::split_paths(&inherited))
         .filter(|d| !d.as_os_str().is_empty());
@@ -402,10 +411,20 @@ pub(crate) mod tests {
 
     /// An executable script at `p`.
     pub fn exe(p: &Path) -> PathBuf {
+        let p = crate::os::program_files(p).remove(0);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, "#!/bin/sh\n").unwrap();
-        crate::os::files::make_executable(p).unwrap();
-        p.into()
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        crate::os::files::make_executable(&p).unwrap();
+        p
+    }
+
+    /// The argv of a program that does nothing for `s` seconds.
+    pub fn sleeper(s: u32) -> Vec<String> {
+        let line = match cfg!(windows) {
+            true => format!("ping -n {} 127.0.0.1", s + 1),
+            false => format!("sleep {s}"),
+        };
+        line.split(' ').map(String::from).collect()
     }
 
     /// Registers a `provider` session `key` that ran `exe`, seen at `seen_at`.
@@ -475,20 +494,29 @@ pub(crate) mod tests {
         assert!(!launchable(&program("--yolo")));
     }
 
-    #[cfg(unix)] // windows: task 19
     #[tokio::test]
     async fn a_natural_end_takes_the_whole_process_group() {
         let d = tempfile::tempdir().unwrap();
         let pid = d.path().join("pid");
         // The harness leaves a sleeping grandchild behind and exits when its stdin closes.
-        let script = format!(
+        let sh = format!(
             "sleep 300 >/dev/null 2>&1 & echo $! > {}; cat >/dev/null",
             pid.display()
         );
-        let argv = ["/bin/sh", "-c", &script].map(String::from);
-        let child = super::spawn(&argv, &[], d.path(), &d.path().join("log")).unwrap();
+        let python = format!(
+            "import subprocess,sys\np=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)'],\
+             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n\
+             f=open({:?},'w')\nf.write(str(p.pid)+'\\n')\nf.close()\nsys.stdin.read()",
+            pid.to_string_lossy()
+        );
+        let argv = match cfg!(windows) {
+            true => ["python", "-c", &python],
+            false => ["/bin/sh", "-c", &sh],
+        }
+        .map(String::from);
+        let (child, group) = super::spawn(&argv, &[], d.path(), &d.path().join("log")).unwrap();
         let wait = pid.clone();
-        let outcome = super::converse(child, |stdin, _lines| async move {
+        let outcome = super::converse(child, group, |stdin, _lines| async move {
             while std::fs::read_to_string(&wait).map_or(true, |p| !p.ends_with('\n')) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
@@ -503,7 +531,7 @@ pub(crate) mod tests {
             .parse()
             .unwrap();
         // Gone (once reaped by init).
-        let alive = || unsafe { libc::kill(grandchild, 0) } == 0;
+        let alive = || crate::os::proc::exists(grandchild as u32);
         for _ in 0..100 {
             if !alive() {
                 return;
@@ -521,6 +549,37 @@ pub(crate) mod tests {
         assert_eq!(v["v"], serde_json::json!([1, ",]"]));
     }
 
+    /// Asked to end, a worker whose output and exit are its own ends its driver's talk with
+    /// what it has so far, and nothing of it is left.
+    #[tokio::test]
+    async fn an_asked_worker_ends_with_what_it_said() {
+        let d = tempfile::tempdir().unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let script = "import sys;print('so far',flush=True);sys.stdin.read()";
+        let argv = [python, "-c", script].map(String::from);
+        let (child, group) = super::spawn(&argv, &[], d.path(), &d.path().join("log")).unwrap();
+        let asked = group.clone();
+        let talk = super::converse(child, group.clone(), |stdin, mut lines| async move {
+            let _open = stdin; // closed only once this talk ends
+            let mut said = String::new();
+            while let Some(Ok(line)) = lines.recv().await {
+                said.push_str(&line);
+                asked.ask();
+            }
+            super::failed(said)
+        });
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), talk).await;
+        assert_eq!(outcome.unwrap().body, "so far");
+        for _ in 0..100 {
+            if !group.alive() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the worker outlived its driver");
+    }
+
+    #[cfg(unix)] // unix only: Homebrew's folders
     #[test]
     fn a_harness_finds_node_without_a_login_path() {
         let p = super::child_path("/x/bin/claude");
@@ -544,7 +603,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(unix)] // windows: task 19
+    #[cfg(unix)] // unix only: nothing leaves a job on Windows
     #[test]
     fn descendants_finds_a_tool_that_left_the_process_group() {
         // A child in its own session, as OpenCode's shell tool starts one.
@@ -582,7 +641,7 @@ pub(crate) mod tests {
         parent.wait().unwrap();
     }
 
-    #[cfg(unix)] // windows: task 19
+    #[cfg(unix)] // unix only: nothing outlives a job on Windows
     #[test]
     fn running_in_finds_a_process_by_its_working_directory() {
         let d = tempfile::tempdir().unwrap();

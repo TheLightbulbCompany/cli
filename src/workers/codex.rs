@@ -3,10 +3,11 @@
 //! relayed to the person as holds.
 
 use super::driver::{
-    converse, executable, failed, on_path, registered, response, send, Decision, Driver, Line,
-    Outcome, PermissionRequest, Relay, Run, NO_PERSON,
+    converse, executable, failed, named, on_path, registered, response, send, Decision, Driver,
+    Line, Outcome, PermissionRequest, Relay, Run, NO_PERSON,
 };
 use crate::frame;
+use crate::os::{self, proc::Group};
 use crate::store::Store;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -22,9 +23,6 @@ pub const NOT_INSTALLED: &str = "Codex is not installed where the daemon can fin
 pub const BYPASS_MODE: &str = "this computer's Codex runs without approvals; a worker needs \
      prompts to reach a person (approval_policy = \"never\" with sandbox_mode = \
      \"danger-full-access\" in ~/.codex/config.toml)";
-
-/// Where installers put Codex outside a home.
-const SYSTEM: [&str; 2] = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
 
 /// The approval requests a person answers.
 const COMMAND: &str = "item/commandExecution/requestApproval";
@@ -57,7 +55,13 @@ impl Codex {
 /// part of the start that reads the store.
 pub fn installed(knob: Option<&Path>, home: &Path, store: &Store) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
-    program(knob, home, &SYSTEM.map(Path::new), store, path.as_deref())
+    program(
+        knob,
+        home,
+        &os::tool_paths(home, "codex"),
+        store,
+        path.as_deref(),
+    )
 }
 
 /// `here` once the program is found (`installed`, `None`: not found): the person's config is
@@ -78,7 +82,7 @@ pub fn hosting(program: Option<PathBuf>, home: &Path) -> Result<Codex, &'static 
 pub fn program(
     knob: Option<&Path>,
     home: &Path,
-    system: &[&Path],
+    system: &[impl AsRef<Path>],
     store: &Store,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
@@ -87,11 +91,11 @@ pub fn program(
     }
     let registered = registered(store, "codex")
         .into_iter()
-        .filter(|p| p.file_name() == Some(OsStr::new("codex")));
+        .filter(|p| named(p, &["codex"]));
     system
         .iter()
-        .map(|p| p.to_path_buf())
-        .chain([home.join(".local/bin/codex")])
+        .map(|p| p.as_ref().to_path_buf())
+        .chain(os::program_files(&home.join(".local/bin/codex")))
         .chain(registered)
         .chain(on_path(path, "codex"))
         .find(|p| executable(p))
@@ -121,9 +125,9 @@ impl Driver for Codex {
         ]
     }
 
-    fn run(self: Box<Self>, child: Child, first_prompt: String, relay: Relay) -> Run {
+    fn run(self: Box<Self>, child: Child, group: Group, first_prompt: String, relay: Relay) -> Run {
         let folder = self.folder.get().cloned().unwrap_or_default();
-        Box::pin(converse(child, |stdin, lines| {
+        Box::pin(converse(child, group, |stdin, lines| {
             talk(stdin, lines, folder, first_prompt, relay)
         }))
     }
@@ -507,10 +511,11 @@ mod tests {
     }
 
     fn exe(p: &Path) -> PathBuf {
+        let p = crate::os::program_files(p).remove(0);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, "#!/bin/sh\n").unwrap();
-        crate::os::files::make_executable(p).unwrap();
-        p.into()
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        crate::os::files::make_executable(&p).unwrap();
+        p
     }
 
     fn session(s: &Store, key: &str, exe: &Path, seen_at: i64) {
@@ -546,7 +551,7 @@ mod tests {
         );
         let s = Store::open(&d.path().join("state.db")).unwrap();
         let system_exe = sys.join("codex");
-        let system = [system_exe.as_path()];
+        let system = os::program_files(&system_exe);
         let path = std::env::join_paths([&bin]).unwrap();
         let find = || program(None, &home, &system, &s, Some(&path));
         assert_eq!(find(), None);
