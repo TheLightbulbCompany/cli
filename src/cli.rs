@@ -1351,7 +1351,8 @@ pub fn remove(name: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// `leave` when `identity.key` no longer matches the team record (the daemon will not start):
+/// `leave` when `identity.key` no longer matches the team record, or cannot be opened (the
+/// daemon will not start):
 /// after a yes, the team record goes from `state.db`, as a removal would leave it; the next
 /// start makes this computer its own network with its new key. Nothing can be signed for the
 /// team, so it is not told.
@@ -1380,6 +1381,9 @@ fn leave_unsigned(dir: &std::path::Path) -> Result<i32> {
     if !matches!(answer.trim(), "y" | "Y" | "yes") {
         return Ok(0);
     }
+    if crate::identity::locked(dir) {
+        crate::identity::set_aside(dir)?;
+    }
     crate::outbox::refuse_all(&store, daemon::ipc::now(), "not_member")?;
     store.clear_roster()?;
     println!("Left \"{name}\". This computer is on its own network again.");
@@ -1390,7 +1394,7 @@ fn leave_unsigned(dir: &std::path::Path) -> Result<i32> {
 /// service keeps running.
 pub fn leave() -> Result<i32> {
     let dir = paths::state_dir();
-    if crate::daemon::key_mismatch(&dir)? {
+    if crate::identity::locked(&dir) || crate::daemon::key_mismatch(&dir)? {
         return leave_unsigned(&dir);
     }
     let mut conn = connect()?;
