@@ -104,6 +104,52 @@ fn the_starter_returns_the_daemons_exit_code_and_takes_it_down_with_it() {
     until(5, "the daemon ends", || !os::proc::exists(pid));
 }
 
+#[test]
+fn the_starter_says_why_the_program_did_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let alone = dir.path().join("lightbulbw.exe");
+    std::fs::copy(STARTER, &alone).unwrap();
+    let mut c = Command::new(&alone);
+    c.arg("daemon").env("LIGHTBULB_CONNECT_HOME", dir.path());
+    assert_eq!(c.status().unwrap().code(), Some(1));
+    let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+    assert!(log.contains("lightbulb.exe did not start: "), "{log}");
+}
+
+/// A daemon that does not answer in time is ended: it must not wait on and take over later.
+#[test]
+fn a_daemon_that_never_answers_is_not_left_behind() {
+    let state = tempfile::tempdir().unwrap();
+    // `waitfor daemon` waits for a signal of that name, for ever.
+    let hangs = os::system_program("waitfor");
+    let wait = Duration::from_secs(1);
+    let e = lightbulb::daemon::ensure_running_at(&hangs, state.path(), wait).unwrap_err();
+    assert!(e.to_string().contains("did not start"), "{e}");
+    until(5, "it is gone", || {
+        let o = Command::new(os::system_program("tasklist"))
+            .args(["/NH", "/FI", "IMAGENAME eq waitfor.exe"])
+            .output();
+        !words(&o.unwrap()).contains("waitfor.exe")
+    });
+}
+
+/// An update cut short between the starter's two renames leaves it only aside.
+#[test]
+fn setup_puts_back_a_missing_starter() {
+    let home = tempfile::tempdir().unwrap();
+    let program = canonical(home.path());
+    let starter = program.with_file_name("lightbulbw.exe");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(EXE, &program).unwrap();
+    std::fs::copy(STARTER, program.with_file_name("lightbulbw.exe.old-1")).unwrap();
+    // Run from where it is installed, so there is no other copy to take it from.
+    lightbulb::cli::install_alias(home.path(), &program, false).unwrap();
+    assert_eq!(
+        std::fs::read(starter).unwrap(),
+        std::fs::read(STARTER).unwrap()
+    );
+}
+
 /// One test, in order: there is one task for the account. Only on a GitHub runner: it installs,
 /// kills and removes this account's real Lightbulb.
 #[test]
@@ -146,11 +192,43 @@ fn the_real_task() {
     assert_eq!(std::fs::read(state.join("task.xml")).unwrap(), xml);
     assert_eq!(tasks().len(), 1);
 
+    // As Task Scheduler took it: no time limit on the task or on either trigger.
+    let name = tasks().remove(0);
+    let task = |args: &[&str]| {
+        let mut c = Command::new(os::system_program("schtasks"));
+        let o = c.args(args).args(["/TN", &name]).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", words(&o));
+        words(&o)
+    };
+    let xml = task(&["/Query", "/XML"]);
+    let limits = xml.matches("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
+    assert_eq!(limits.count(), 3, "{xml}");
+    assert!(xml.contains("<Priority>5</Priority>"), "{xml}");
+
+    // Turned off, it is turned on again by setup, and the daemon is left alone.
+    task(&["/Change", "/DISABLE"]);
+    let off = "<Enabled>false</Enabled>";
+    assert!(task(&["/Query", "/XML"]).contains(off));
+    let o = run(Path::new(EXE), None, &["setup", "--no-model"]);
+    assert!(o.status.success(), "{}", words(&o));
+    assert!(!task(&["/Query", "/XML"]).contains(off));
+    assert_eq!(serves(&state), Some(first));
+
     // It comes back by itself.
     kill(first);
     until(90, "a new daemon answers", || {
         serves(&state).is_some_and(|p| p != first)
     });
+
+    // With the starter only aside, as a cut short update leaves it, any command puts it back.
+    let starter = installed.with_file_name("lightbulbw.exe");
+    let aside = installed.with_file_name("lightbulbw.exe.old-1");
+    std::fs::rename(&starter, &aside).unwrap();
+    kill(serves(&state).unwrap());
+    let o = run(&installed, None, &["who"]);
+    assert!(o.status.success(), "{}", words(&o));
+    assert!(starter.is_file() && !aside.exists());
+    assert!(serves(&state).is_some());
 
     // Removed: the daemon and the task go, the state stays.
     let o = run(&installed, None, &["setup", "--remove"]);

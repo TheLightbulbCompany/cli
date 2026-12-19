@@ -8,8 +8,10 @@ use crate::{paths, Result};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::ptr::null_mut;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, E_ACCESSDENIED,
 };
@@ -47,7 +49,8 @@ fn definition(home: &Path) -> PathBuf {
 }
 
 /// The task that keeps `exe daemon` running: from sign-in, and every minute, which does nothing
-/// while it runs (Task Scheduler has no shorter way back after a crash).
+/// while it runs (Task Scheduler has no shorter way back after a crash). A trigger without a time
+/// limit of its own has one of 72 hours, and the usual priority, 7, is below normal.
 fn task(exe: &Path, sid: &str) -> String {
     // The starter beside it: started by a task, `lightbulb.exe` itself would open a window.
     let starter = xml(&exe.with_file_name(super::HELPERS[0]).to_string_lossy());
@@ -55,8 +58,8 @@ fn task(exe: &Path, sid: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger>
-    <TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>
+    <LogonTrigger><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>{sid}</UserId></LogonTrigger>
+    <TimeTrigger><Enabled>true</Enabled><StartBoundary>2020-01-01T00:00:00</StartBoundary><Repetition><Interval>PT1M</Interval></Repetition><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></TimeTrigger>
   </Triggers>
   <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
@@ -64,6 +67,7 @@ fn task(exe: &Path, sid: &str) -> String {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
     <RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>
   </Settings>
   <Actions Context="Author"><Exec><Command>{starter}</Command><Arguments>daemon</Arguments></Exec></Actions>
@@ -79,8 +83,50 @@ fn bytes(exe: &Path) -> Result<Vec<u8>> {
     Ok(units.flat_map(u16::to_le_bytes).collect())
 }
 
+/// How long one call of `schtasks` may take: a hook waits for it.
+const SCHTASKS_LIMIT: Duration = Duration::from_secs(3);
+
 fn schtasks(args: &[&str]) -> io::Result<Output> {
-    quiet(Command::new(system_program("schtasks")).args(args)).output()
+    output_within(
+        quiet(Command::new(system_program("schtasks")).args(args)),
+        SCHTASKS_LIMIT,
+    )
+}
+
+/// `c.output()`, but `c` is ended, and that is an error, when it takes longer than `limit`.
+fn output_within(c: &mut Command, limit: Duration) -> io::Result<Output> {
+    let end = Instant::now() + limit;
+    let c = c.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut child = c.stderr(Stdio::piped()).spawn()?;
+    // Read on threads: a full pipe would keep it from ending.
+    let stdout = read(child.stdout.take());
+    let stderr = read(child.stderr.take());
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            let what = c.get_program().to_string_lossy();
+            let words = format!("{what} did not finish within {} s", limit.as_secs());
+            return Err(io::Error::new(io::ErrorKind::TimedOut, words));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+fn read(from: Option<impl io::Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut all = vec![];
+        let _ = from.map(|mut f| f.read_to_end(&mut all));
+        all
+    })
 }
 
 /// `schtasks verb /TN <our task> more`; what it printed, or why it did not: `NotFound` (there is
@@ -95,6 +141,9 @@ fn ask(verb: &str, more: &[&str]) -> io::Result<String> {
     // Its words are in this computer's language and its exit code is 1 for everything; asked
     // again this way it exits with the number.
     let again = schtasks(&[&args[..], &["/HRESULT"]].concat())?;
+    if again.status.success() {
+        return Ok(String::from_utf8_lossy(&again.stdout).into_owned());
+    }
     let words = String::from_utf8_lossy(&o.stderr).trim().to_string();
     Err(match again.status.code() {
         Some(E_ACCESSDENIED) => io::Error::new(
@@ -144,10 +193,10 @@ pub fn current(home: &Path, exe: &Path) -> bool {
     had.is_some() && had == bytes(exe).ok()
 }
 
-/// Makes the task again when it is gone. The daemon that runs now is left alone: the task's own
-/// waits for it to end.
+/// Makes the task again when it is gone or turned off. The daemon that runs now is left alone: the
+/// task's own waits for it to end.
 pub fn load(home: &Path) {
-    if real(home) && !exists() {
+    if real(home) && !status(home).enabled {
         if let Err(e) = create(&definition(home)) {
             eprintln!("Background service: {e}");
         }
@@ -230,7 +279,7 @@ const ENVIRONMENT: &str = "Environment";
 
 /// Whether the folder `dir` is on this user's PATH, for programs started from now on.
 pub fn on_user_path(dir: &Path) -> bool {
-    matches!(path_in(ENVIRONMENT), Ok(Some((_, p))) if has(&p, dir))
+    matches!(path_in(ENVIRONMENT), Ok(Some((kind, p))) if has(kind, &p, dir))
 }
 
 /// Puts the folder `dir` on this user's PATH and tells the programs that run, so a terminal
@@ -294,12 +343,17 @@ fn path_in(key: &str) -> io::Result<Option<(u32, Vec<u16>)>> {
     }
 }
 
-fn has(path: &[u16], dir: &Path) -> bool {
+/// Whether `dir` is in `path`, as it is or under `%USERPROFILE%` (which only a `Path` of the type
+/// `REG_EXPAND_SZ` stands for anything in).
+fn has(kind: u32, path: &[u16], dir: &Path) -> bool {
     let plain = |s: &str| s.trim_matches('"').trim_end_matches('\\').to_lowercase();
     let dir = plain(&dir.to_string_lossy());
-    String::from_utf16_lossy(path)
-        .split(';')
-        .any(|p| plain(p) == dir)
+    let profile = std::env::var("USERPROFILE").ok();
+    let profile = profile.filter(|_| kind == REG_EXPAND_SZ).map(|p| plain(&p));
+    String::from_utf16_lossy(path).split(';').any(|p| {
+        let p = plain(p);
+        p == dir || (profile.as_ref()).is_some_and(|to| p.replace("%userprofile%", to) == dir)
+    })
 }
 
 /// Adds `dir` at the end of the `Path` in this user's registry key `key`, unless it is there;
@@ -307,7 +361,7 @@ fn has(path: &[u16], dir: &Path) -> bool {
 fn add_in(key: &str, dir: &Path) -> io::Result<bool> {
     // Any error but "there is none" ends here: PATH is never written over unread.
     let (kind, mut text) = path_in(key)?.unwrap_or((REG_EXPAND_SZ, vec![]));
-    if has(&text, dir) {
+    if has(kind, &text, dir) {
         return Ok(false);
     }
     let semicolon = u16::from(b';');
@@ -347,8 +401,8 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-7</UserId></LogonTrigger>
-    <TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>
+    <LogonTrigger><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>S-1-5-21-7</UserId></LogonTrigger>
+    <TimeTrigger><Enabled>true</Enabled><StartBoundary>2020-01-01T00:00:00</StartBoundary><Repetition><Interval>PT1M</Interval></Repetition><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></TimeTrigger>
   </Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-21-7</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
@@ -356,6 +410,7 @@ mod tests {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
     <RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>
   </Settings>
   <Actions Context="Author"><Exec><Command>C:\Users\Ana María O'Neil\R&amp;D &lt;x&gt;\lightbulbw.exe</Command><Arguments>daemon</Arguments></Exec></Actions>
@@ -427,6 +482,34 @@ mod tests {
         key.put(REG_SZ, &long);
         assert!(add_in(&key.0, dir).unwrap());
         assert_eq!(key.get(), (REG_SZ, format!("{long}{}", dir.display())));
+    }
+
+    #[test]
+    fn the_install_folder_under_userprofile_is_there_already() {
+        let key = Key::new("profile");
+        let dir = Path::new(&std::env::var("USERPROFILE").unwrap()).join(r".lightbulb\connect\bin");
+        let had = r"C:\x;%UserProfile%\.lightbulb\connect\bin\";
+        key.put(REG_EXPAND_SZ, had);
+        assert!(!add_in(&key.0, &dir).unwrap());
+        assert_eq!(key.get(), (REG_EXPAND_SZ, had.into()));
+        // Text of the plain type is not expanded.
+        key.put(REG_SZ, had);
+        assert!(add_in(&key.0, &dir).unwrap());
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_ended() {
+        let ping = |n: &str| {
+            let mut c = Command::new(system_program("ping"));
+            c.args(["-n", n, "127.0.0.1"]);
+            c
+        };
+        let began = Instant::now();
+        let e = output_within(&mut ping("30"), Duration::from_millis(500)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let o = output_within(&mut ping("1"), Duration::from_secs(20)).unwrap();
+        assert!(o.status.success() && !o.stdout.is_empty());
     }
 
     #[test]
