@@ -356,6 +356,8 @@ fn deliver(
         let out = os::files::private(OpenOptions::new().write(true).create_new(true)).open(&dest);
         let out = match out {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // Windows says access denied, not that it exists, where the name is a folder's.
+            Err(_) if dest.symlink_metadata().is_ok() => continue,
             o => o?,
         };
         fill(&mut src, out, &dest, mark)?;
@@ -1219,7 +1221,8 @@ mod tests {
         symlink(&gone, out.path().join("l.txt")).unwrap();
         let stored = src_with(d.path(), "stored", b"x");
         for (name, got) in [("j.txt", "j (2).txt"), ("l.txt", "l (2).txt")] {
-            let dest = deliver(&stored, out.path(), name, os::files::mark_downloaded).unwrap();
+            let dest = deliver(&stored, out.path(), name, os::files::mark_downloaded)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(dest, out.path().join(got));
         }
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
