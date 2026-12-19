@@ -68,6 +68,10 @@ fn refusal(r: &Value) -> String {
     let code = r["reason"].as_str().or(r["error"].as_str());
     match code.unwrap_or("failed") {
         "not_member" => "This computer is not in the network.".into(),
+        // Git Bash's window hides what started its shell, so the daemon cannot tell there.
+        "not_a_person" if crate::os::WINDOWS => {
+            "Run this from your own terminal, not from an agent. Git Bash's own window does not work for this: use PowerShell.".into()
+        }
         "not_a_person" => "Run this from your own terminal, not from an agent.".into(),
         c => format!("Lightbulb could not do that ({}).", c.replace('_', " ")),
     }

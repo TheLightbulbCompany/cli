@@ -610,21 +610,18 @@ mod git_bash {
         assert!(passed.is_empty(), "these pass as a person: {passed:#?}");
     }
 
-    /// The same without an agent above: what the rule costs a person.
+    /// What that costs a person: Git Bash's own window, and a shell started by a shell.
     #[test]
     fn a_person_in_git_bash() {
-        for line in forms() {
-            let (person, chain) = under("terminal.exe", &line);
-            println!("terminal.exe: {line}\n person={person}\n{chain}");
-        }
-        // Git Bash's own window.
+        let line = helper("sleeper");
+        let (person, chain) = under("terminal.exe", &line);
+        assert!(person, "{chain}");
+        let (person, chain) = under("terminal.exe", "bash x.sh; echo end");
+        assert!(!person, "{chain}");
         let dir = tempfile::tempdir().unwrap();
-        for line in [helper("sleeper"), helper("sleeper") + "; echo end"] {
-            let mut c = Command::new(format!(r"{GIT}\usr\bin\mintty.exe"));
-            c.args(["-e", "/usr/bin/bash", "-l", "-c", &line]);
-            let (person, chain) = asked(&mut c, dir.path());
-            println!("mintty: {line}\n person={person}\n{chain}");
-        }
-        assert!(under("terminal.exe", &helper("sleeper")).0);
+        let mut c = Command::new(format!(r"{GIT}\usr\bin\mintty.exe"));
+        c.args(["-e", "/usr/bin/bash", "-l", "-c", &(line + "; echo end")]);
+        let (person, chain) = asked(&mut c, dir.path());
+        assert!(!person, "{chain}");
     }
 }

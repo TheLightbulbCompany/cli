@@ -34,7 +34,8 @@ pub const PEER_PID: bool = false;
 pub(super) const EPOCH: u64 = 116_444_736_000_000_000;
 
 /// The parent of `pid`; pid 0 when there is none to name: it exited, its id is a later
-/// process's now, or it is a service. Any other failure is an error.
+/// process's now, or it is a service. Any other failure is an error, and so is a Git Bash program
+/// whose parent is gone (`replaces_itself`).
 pub fn parent(pid: u32) -> Result<Process> {
     Ok(parent_born(pid, None)?.0)
 }
@@ -96,21 +97,44 @@ fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<(Process, Opti
     if ppid == 0 {
         return Ok((end(), None));
     }
+    // What a parent that is gone means.
+    let no_parent = || match replaces_itself(&facts(pid, &child, born)?.executable)? {
+        true => Err(io::Error::other(format!(
+            "{pid} runs in Git Bash, which does not show what started it"
+        ))),
+        false => Ok(end()),
+    };
     let h = match open(ppid) {
         Ok(h) => h,
         Err(e) => {
             return match e.raw_os_error().map(|c| c as u32) {
-                Some(ERROR_INVALID_PARAMETER) => Ok((end(), None)), // no such process
+                Some(ERROR_INVALID_PARAMETER) => Ok((no_parent()?, None)), // no such process
                 Some(ERROR_ACCESS_DENIED) => Ok((refused(session_of(ppid))?, None)),
                 _ => Err(e),
             };
         }
     };
     match birth(&h)? {
-        Some(b) if end_of_chain(born, b) => Ok((end(), Some(facts(ppid, &h, b)?.executable))),
+        Some(b) if end_of_chain(born, b) => {
+            Ok((no_parent()?, Some(facts(ppid, &h, b)?.executable)))
+        }
         Some(b) => Ok((facts(ppid, &h, b)?, None)),
-        None => Ok((end(), None)),
+        None => Ok((no_parent()?, None)),
     }
+}
+
+/// Whether `exe` is one of Git Bash's (MSYS2's, Cygwin's) own programs, by the library beside
+/// it. Their `exec` starts another process and exits, so a parent that is gone says nothing
+/// there: the program that started the first one, an agent maybe, can still be running.
+// ponytail: refuses a person in Git Bash's own window (mintty starts its shell that way), who
+// has PowerShell; asking the library for its own parent ids would let them through.
+fn replaces_itself(exe: &Path) -> io::Result<bool> {
+    for library in ["msys-2.0.dll", "cygwin1.dll"] {
+        if exe.with_file_name(library).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a parent id names no parent: that process started after the child, so the parent
