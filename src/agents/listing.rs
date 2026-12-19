@@ -5,7 +5,6 @@ use crate::os;
 use crate::sessions::{self, Job, Key, Session, Status, Tier};
 use serde_json::Value;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -114,9 +113,8 @@ pub fn read(exes: &[PathBuf]) -> Option<Vec<Listed>> {
 
 /// One `exe`; killed with its process group if it has not finished by `deadline`.
 fn ask(exe: &Path, deadline: Instant) -> Option<Vec<Listed>> {
-    let mut child = Command::new(exe)
+    let mut child = os::proc::own_group(&mut Command::new(exe))
         .args(["agents", "--json", "--all"])
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -130,9 +128,11 @@ fn ask(exe: &Path, deadline: Instant) -> Option<Vec<Listed>> {
         let _ = tx.send(out.read_to_string(&mut text).map(|_| text));
     });
     let kill_group = |pid: u32| {
-        // SAFETY: a plain syscall; `process_group(0)` made the child's pid its group's id. A
-        // reaped child's id is not reused while its group has members; with none this is ESRCH.
-        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        // `own_group` made the child's pid its group's id. A reaped child's id is not reused
+        // while its group has members; with none this is ESRCH.
+        if let Some(g) = os::proc::Group::adopt(pid) {
+            g.kill();
+        }
     };
     let mut status = None;
     let text = loop {

@@ -28,7 +28,7 @@ use crate::sessions::Key;
 use crate::spark;
 use crate::workers::{self, Taken};
 use crate::Result;
-use crate::{files, holds, identity, outbox, relay};
+use crate::{files, holds, identity, os, outbox, relay};
 use frames::Frame;
 use iroh::endpoint::{presets, Connection, VarInt};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, Watcher};
@@ -229,19 +229,15 @@ fn kept_key(roster: &Roster, key: &str) -> bool {
 /// wrote 0644 is narrowed too).
 fn save_known(dir: &std::path::Path, known: &HashMap<String, Vec<SocketAddr>>) {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let Ok(b) = serde_json::to_vec(known) else {
         return;
     };
     let path = dir.join(ADDRS);
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let f = os::files::private(&mut options).open(&path);
     if let Ok(mut f) = f {
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let _ = os::files::make_private_open(&f);
         let _ = f.write_all(&b);
     }
 }
@@ -1650,34 +1646,13 @@ fn lan_probe() -> &'static str {
         return "on";
     };
     let r = s.send_to(&[0; 12], "224.0.0.251:5353");
-    if !r.is_err_and(|e| e.raw_os_error() == Some(libc::EHOSTUNREACH)) {
+    if !r.is_err_and(|e| os::lan_refused(&e)) {
         "on"
-    } else if multicast_up() {
+    } else if os::multicast_up() {
         "blocked"
     } else {
         "no network"
     }
-}
-
-/// Whether an interface other than loopback is up, running, multicast-capable and has an
-/// IPv4 address.
-fn multicast_up() -> bool {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` fills `head` with a list we only read, then `freeifaddrs` it.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return false;
-    }
-    let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
-    let mut found = false;
-    let mut p = head;
-    while let Some(i) = unsafe { p.as_ref() } {
-        let v4 =
-            unsafe { i.ifa_addr.as_ref() }.is_some_and(|a| a.sa_family as i32 == libc::AF_INET);
-        found |= v4 && i.ifa_flags & want == want && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0;
-        p = i.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(head) };
-    found
 }
 
 /// This user's daemons on this computer, found over loopback: each writes
@@ -1686,50 +1661,21 @@ fn multicast_up() -> bool {
 /// mDNS cannot. A wrong or stale address costs one failed path, nothing more: iroh checks the
 /// member key on every connection.
 mod local {
+    use crate::os::{files::private, same_computer_dir as dir};
     use std::net::SocketAddr;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::path::PathBuf;
-
-    /// `/tmp/lightbulb-<uid>`, if it is ours (a directory, not a link, mode 0700),
-    /// kept once it was; one log line the first time it is not.
-    fn dir() -> Option<PathBuf> {
-        static OURS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        if let Some(d) = OURS.get() {
-            return Some(d.clone());
-        }
-        let uid = unsafe { libc::getuid() };
-        let d = PathBuf::from(format!("/tmp/lightbulb-{uid}"));
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
-        let m = std::fs::symlink_metadata(&d).ok();
-        let ok = m.is_some_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
-        if !ok {
-            WARNED.call_once(|| {
-                eprintln!(
-                    "net: {} is not a private folder of this user; daemons on this computer are not found through it",
-                    d.display()
-                )
-            });
-        }
-        ok.then(|| OURS.get_or_init(|| d).clone())
-    }
 
     /// `127.0.0.1:<port> <pid>`, mode 0600, written beside it and renamed into place, so a
     /// reader never sees it empty or half written.
     pub fn publish(key: &str, port: u16) {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let Some(d) = dir() else {
             return;
         };
         let pid = std::process::id();
         let tmp = d.join(format!(".{key}.{pid}.tmp"));
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        let f = private(&mut options).open(&tmp);
         let written = f.and_then(|mut f| write!(f, "127.0.0.1:{port} {pid}"));
         if written.is_err() || std::fs::rename(&tmp, d.join(key)).is_err() {
             let _ = std::fs::remove_file(&tmp);

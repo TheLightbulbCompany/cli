@@ -7,6 +7,7 @@ use super::driver::{
     failed, find, uncommented, Decision, Driver, Outcome, PermissionRequest, Relay, Run, INIT_WAIT,
 };
 use crate::frame;
+use crate::os::proc;
 use crate::store::Store;
 use http::Server;
 use serde_json::{json, Value};
@@ -337,14 +338,14 @@ async fn serve(
     drop(stdin);
     let group = child.id();
     let below = group.map(super::driver::descendants).unwrap_or_default();
-    super::driver::signal_each(&below, libc::SIGTERM);
-    if let Some(pid) = group.filter(|&p| p > 0) {
-        // SAFETY: a plain syscall on the server's own process group (`spawn` made it leader).
-        unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
+    super::driver::signal_each(&below, proc::TERM);
+    // The server's own process group (`spawn` made it leader).
+    if let Some(g) = group.and_then(proc::Group::adopt) {
+        g.ask();
     }
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     super::driver::end_group(group);
-    super::driver::signal_each(&below, libc::SIGKILL);
+    super::driver::signal_each(&below, proc::KILL);
     outcome
 }
 

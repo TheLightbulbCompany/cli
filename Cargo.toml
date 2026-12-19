@@ -5,10 +5,16 @@ edition = "2021"
 rust-version = "1.91" # iroh 1.4
 description = "Peer-to-peer, end-to-end encrypted messaging between coding agents"
 license = "Apache-2.0"
+default-run = "lightbulb"
 
 [[bin]]
 name = "lightbulb"
 path = "src/main.rs"
+
+# Starts the background service on Windows with no window; does nothing elsewhere.
+[[bin]]
+name = "lightbulbw"
+path = "src/bin/lightbulbw.rs"
 
 # `bench`: the BEAM benchmark's daemon ops (dated turns, recall as of a moment). Never in a release.
 [features]
@@ -41,6 +47,9 @@ ulid = "3.0.0"
 # The member key's Keychain item (`identity.rs`). Already in the tree (rustls-native-certs).
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = "0.61"
 
 [dev-dependencies]
 # A test relay server (`tests/relay.rs`).

@@ -7,16 +7,15 @@
 use crate::daemon::Daemon;
 use crate::net::frames::{self, Frame};
 use crate::store::{Message, Store};
-use crate::{mail, net, Result};
+use crate::{mail, net, os, Result};
 use data_encoding::HEXLOWER;
 use iroh::endpoint::Connection;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,7 +88,7 @@ pub fn dir(state: &Path) -> PathBuf {
 fn create_dir(state: &Path) -> PathBuf {
     let d = dir(state);
     if std::fs::create_dir_all(&d).is_ok() {
-        let _ = std::fs::set_permissions(&d, Permissions::from_mode(0o700));
+        let _ = os::files::make_private(&d);
     }
     d
 }
@@ -97,10 +96,7 @@ fn create_dir(state: &Path) -> PathBuf {
 /// Opens `path` for reading without following a symlink there, and without waiting on a FIFO
 /// (the caller checks what it opened).
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    os::files::no_follow(OpenOptions::new().read(true)).open(path)
 }
 
 /// Copies the regular file at `path` (a symlink, directory or anything over `MAX_FILE_BYTES`
@@ -129,11 +125,8 @@ pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
     let d = create_dir(state);
     let tmp = d.join(format!("{}.tmp", ulid::Ulid::generate()));
     let copied = (|| -> Result<FileRef> {
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut out =
+            os::files::private(OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
         let mut hash = Sha256::new();
         let mut buf = vec![0; 64 * 1024];
         let mut size = 0u64;
@@ -350,11 +343,7 @@ fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
                 to.join(format!("{}{tail}", &stem[..cut]))
             }
         };
-        let out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&dest);
+        let out = os::files::private(OpenOptions::new().write(true).create_new(true)).open(&dest);
         let mut out = match out {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             o => o?,
@@ -363,40 +352,11 @@ fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
             let _ = std::fs::remove_file(&dest);
             return Err(e.into());
         }
-        quarantine(&dest);
+        let _ = os::files::mark_downloaded(&dest);
         return Ok(dest);
     }
     Err("no free name".into())
 }
-
-/// Marks a delivered file as downloaded (`com.apple.quarantine`), so Gatekeeper asks before
-/// it runs.
-#[cfg(target_os = "macos")]
-fn quarantine(path: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let now = crate::daemon::ipc::now();
-    let value = format!("0081;{now:x};Lightbulb;");
-    let (Ok(p), Ok(n)) = (
-        std::ffi::CString::new(path.as_os_str().as_bytes()),
-        std::ffi::CString::new("com.apple.quarantine"),
-    ) else {
-        return;
-    };
-    // SAFETY: both strings are NUL-terminated and live across the call.
-    unsafe {
-        libc::setxattr(
-            p.as_ptr(),
-            n.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-            0,
-        )
-    };
-}
-
-#[cfg(not(target_os = "macos"))]
-fn quarantine(_: &Path) {}
 
 /// Whether a message other than `id` still needs `sha`: one in a mailbox, a teammate's not yet
 /// released to its (`UNRELEASED`), or one sent from this computer within `HOLD_S` (a teammate
@@ -560,18 +520,14 @@ pub async fn receive_into(
     if size > MAX_FILE_BYTES {
         return Err("file over the size cap".into());
     }
-    let mut out = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(part)?;
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(true);
+    let mut out = os::files::no_follow(os::files::private(&mut options)).open(part)?;
     let meta = out.metadata()?;
     if !meta.is_file() {
         return Err("not a file".into());
     }
-    out.set_permissions(Permissions::from_mode(0o600))?;
+    os::files::make_private_open(&out)?;
     let mut held = meta.len();
     let mut buf = vec![0; CHUNK];
     while held < size {
@@ -671,6 +627,10 @@ pub fn resume(d: &Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn setup() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();

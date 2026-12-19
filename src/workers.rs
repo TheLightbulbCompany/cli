@@ -19,12 +19,12 @@ use crate::daemon::{ipc, Daemon, TeamState};
 use crate::holds::{self, signed_record};
 use crate::identity::Identity;
 use crate::mail::{self, Meta, State};
+use crate::os::{self, proc::Group};
 use crate::sessions::{self, Key, PROVIDERS};
 use crate::store::{Message, Store, Worker};
 use crate::{frame, label, Result};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -243,21 +243,17 @@ pub fn log_for(base: &Path, assign_id: &str) -> PathBuf {
     base.join(format!("{assign_id}.log"))
 }
 
-/// Kills process group `pgid` (`signal`); never group 0 (the daemon's own).
-fn kill_group(pgid: i32, signal: i32) {
-    if pgid > 0 {
-        // SAFETY: a plain syscall on a process group id.
-        unsafe { libc::killpg(pgid, signal) };
+/// Kills the process group `pid` leads.
+fn kill_group(pid: u32) {
+    if let Some(g) = Group::adopt(pid) {
+        g.kill();
     }
 }
 
 /// Creates `dir` (and its parents) `0700` when it does not exist.
 fn private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        os::files::private_dir(dir)?;
     }
     Ok(())
 }
@@ -307,9 +303,9 @@ pub fn workspace(base: &Path, id: &str, meta: &Meta) -> Result<(PathBuf, bool)> 
         }
     }
     if !dir.exists() {
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        os::files::private_dir(&dir)?;
     }
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    os::files::make_private(&dir)?;
     Ok((dir, meta.repo.is_some() && !made))
 }
 
@@ -495,7 +491,7 @@ impl Launch {
             let store = d.store.lock().unwrap();
             let Some(stop) = register(&store, &d.workers, &w, pid).unwrap_or_else(|e| {
                 eprintln!("worker {}: not registered: {e}", w.id);
-                kill_group(pid as i32, libc::SIGKILL);
+                kill_group(pid);
                 None
             }) else {
                 // Cancelled while it started: killed, and the cancel already closed it.
@@ -560,7 +556,7 @@ pub fn register(
     // Ended meanwhile, or not marked: no entry stays behind (the caller kills on an error).
     reg.running.lock().unwrap().remove(&w.id);
     running?;
-    kill_group(pid as i32, libc::SIGKILL);
+    kill_group(pid);
     Ok(None)
 }
 
@@ -995,19 +991,20 @@ fn stop_in(reg: &Registry, worker_id: i64, reason: &'static str, by: &str) -> Re
         return Ok(());
     };
     let _ = tell.send((reason, by.into()));
-    let below = u32::try_from(pgid)
-        .map(driver::descendants)
-        .unwrap_or_default();
-    driver::signal_each(&below, libc::SIGTERM);
-    kill_group(pgid, libc::SIGTERM);
+    let pgid = u32::try_from(pgid).ok();
+    let below = pgid.map(driver::descendants).unwrap_or_default();
+    let group = pgid.and_then(Group::adopt);
+    driver::signal_each(&below, os::proc::TERM);
+    if let Some(g) = &group {
+        g.ask();
+    }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        driver::signal_each(&below, libc::SIGKILL);
+        driver::signal_each(&below, os::proc::KILL);
         // ponytail: a group id is reused only once all of its processes are gone and a new
         // leader gets that pid; within 5 s that is not a risk worth a pidfd.
-        // SAFETY: signal 0 only asks whether the group exists.
-        if pgid > 0 && unsafe { libc::killpg(pgid, 0) } == 0 {
-            kill_group(pgid, libc::SIGKILL);
+        if let Some(g) = group.filter(Group::alive) {
+            g.kill();
         }
     });
     eprintln!("worker {worker_id}: stopping ({reason})");
@@ -1093,8 +1090,10 @@ fn cancel_worker(store: &Store, reg: &Registry, assign_id: &str, by: &str, now: 
     if w.ended_at.is_none() && !reg.running.lock().unwrap().contains_key(&w.id) && alive(store, &w)
     {
         if let Some(pid) = w.pid {
-            driver::signal_each(&driver::descendants(pid), libc::SIGTERM);
-            kill_group(pid as i32, libc::SIGTERM);
+            driver::signal_each(&driver::descendants(pid), os::proc::TERM);
+            if let Some(g) = Group::adopt(pid) {
+                g.ask();
+            }
         }
         store.end_worker(w.id, "cancelled", Some(by), now)?;
         return Ok(());
@@ -1165,7 +1164,7 @@ pub fn reap(d: &Arc<Daemon>) {
         };
         // The job must not keep running with no one able to stop it: a tool in its own session
         // outlived the harness (`driver::descendants`), and only its folder still names it.
-        driver::signal_each(&driver::running_in(&w.folder), libc::SIGTERM);
+        driver::signal_each(&driver::running_in(&w.folder), os::proc::TERM);
         finish(d, &w, o, None);
     }
     for w in adopted {
@@ -1174,7 +1173,7 @@ pub fn reap(d: &Arc<Daemon>) {
         eprintln!("worker {}: re-adopted pid={pid}", w.id);
         let d = d.clone();
         tokio::spawn(async move {
-            let gone = || unsafe { libc::kill(pid as i32, 0) } != 0;
+            let gone = || !os::proc::exists(pid);
             let stopped = loop {
                 tokio::select! {
                     r = &mut stop => break r.ok(),
@@ -1201,6 +1200,8 @@ pub fn reap(d: &Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn assign(id: &str, rid: &str, from: &str, deadline: i64) -> Message {
         Message {

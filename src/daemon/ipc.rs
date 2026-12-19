@@ -2,19 +2,18 @@
 
 use super::Daemon;
 use crate::agents::listing::{self, Listed};
+use crate::os;
+use crate::os::ipc::{Listener, ReadHalf, Stream};
 use crate::sessions::{self, Key};
 use crate::store;
 use crate::{doing, files, frame, label, mail, outbox, presence, spark};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::Lines;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedReadHalf;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
 use tokio::task::JoinSet;
 
@@ -63,12 +62,12 @@ impl Response {
 
 /// Accepts connections until a `shutdown` op, then tells every connection
 /// (subscribers get `{"event":"shutdown"}`) and waits briefly for them to flush.
-pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
+pub async fn serve(mut listener: Listener, daemon: Arc<Daemon>) {
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+            accepted = os::ipc::accept(&mut listener) => match accepted {
+                Ok(stream) => {
                     // `shutdown` answers once notified, so a caller's next ping can get here with
                     // the notice already sent: answered, it would take a daemon on its way out for
                     // a live one and start none. Unanswered, it starts the next.
@@ -91,14 +90,10 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), conns.join_all()).await;
 }
 
-pub(super) async fn connection(
-    stream: UnixStream,
-    mut events: Receiver<Value>,
-    daemon: Arc<Daemon>,
-) {
+pub(super) async fn connection(stream: Stream, mut events: Receiver<Value>, daemon: Arc<Daemon>) {
     // `None` when the OS will not say: person-only ops then refuse.
-    let peer_pid = crate::os::peer_pid(stream.as_raw_fd()).ok();
-    let (read, mut write) = stream.into_split();
+    let peer_pid = os::ipc::peer_pid(&stream).ok();
+    let (read, mut write) = os::ipc::split(stream);
     let mut lines = BufReader::new(read).lines();
     let mut subscribed = false;
     loop {
@@ -135,7 +130,7 @@ async fn handle(
     line: &str,
     daemon: &Arc<Daemon>,
     subscribed: &mut bool,
-    peer: &mut Lines<BufReader<OwnedReadHalf>>,
+    peer: &mut Lines<BufReader<ReadHalf>>,
     peer_pid: Option<u32>,
 ) -> Response {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -2348,7 +2343,7 @@ fn take_copied(
 
 /// Whether `peer` hung up, without waiting. Bytes it sent meanwhile (its next request) stay
 /// buffered, and end the `watch`.
-async fn hung_up(peer: &mut Lines<BufReader<OwnedReadHalf>>, watch: &mut bool) -> bool {
+async fn hung_up(peer: &mut Lines<BufReader<ReadHalf>>, watch: &mut bool) -> bool {
     if !*watch {
         return false;
     }
@@ -2423,7 +2418,7 @@ async fn inbox(
     id: u64,
     body: &Value,
     daemon: &Arc<Daemon>,
-    peer: &mut Lines<BufReader<OwnedReadHalf>>,
+    peer: &mut Lines<BufReader<ReadHalf>>,
     who: Caller,
 ) -> Response {
     let (Some(key), Ok(claimed)) = (body["key"].as_str(), caller(body)) else {

@@ -3,13 +3,14 @@
 //! and the child plumbing.
 
 use crate::net::Knobs;
+pub use crate::os::proc::{descendants, running_in, signal_each};
+use crate::os::{self, proc::Group};
 use crate::store::Store;
 use crate::Result;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::future::Future;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -114,7 +115,7 @@ pub fn driver_for(
 }
 
 pub fn executable(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    os::files::is_executable(p)
 }
 
 /// The executables registered `provider` sessions ran, newest first.
@@ -255,94 +256,8 @@ where
 // ponytail: once the leader is reaped its id could in principle be reused before this runs;
 // the window is the few instructions between `wait` and here.
 pub fn end_group(pgid: Option<u32>) {
-    let Some(pgid) = pgid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) else {
-        return;
-    };
-    // SAFETY: plain syscalls on a process group id, no memory involved.
-    unsafe {
-        if libc::killpg(pgid, 0) == 0 {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
-}
-
-/// Every process below `root`, whichever process group it is in: a harness's tool can start
-/// its own session (OpenCode's shell tool does), and then the group's signal never reaches it.
-/// Read while `root` lives: once it is gone they hang off pid 1 and nothing names them.
-pub fn descendants(root: u32) -> Vec<i32> {
-    let Ok(out) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid="])
-        .output()
-    else {
-        return vec![];
-    };
-    let rows: Vec<(i32, i32)> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
-        })
-        .collect();
-    let mut found = vec![];
-    let mut next = vec![root as i32];
-    while let Some(parent) = next.pop() {
-        for &(pid, _) in rows.iter().filter(|(_, p)| *p == parent) {
-            found.push(pid);
-            next.push(pid);
-        }
-    }
-    found
-}
-
-/// The processes whose working directory is `folder` (a worker's own): after a daemon restart
-/// the worker's tools hang off pid 1, and only where they run still names them.
-// ponytail: a tool that changed directory is missed; a person's shell sitting in a worker's folder
-// is not, which is why `reap` only sends it SIGTERM.
-pub fn running_in(folder: &Path) -> Vec<i32> {
-    let Ok(folder) = folder.canonicalize() else {
-        return vec![];
-    };
-    #[cfg(target_os = "linux")]
-    let pids = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
-            (std::fs::read_link(e.path().join("cwd")).ok()? == folder).then_some(pid)
-        })
-        .collect();
-    #[cfg(not(target_os = "linux"))]
-    let pids = {
-        let out = std::process::Command::new("lsof")
-            .args(["-a", "-d", "cwd", "-Fpn", "+d"])
-            .arg(&folder)
-            .output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let mut pid = 0;
-        let mut found = vec![];
-        for line in text.unwrap_or_default().lines() {
-            match line.split_at_checked(1) {
-                Some(("p", p)) => pid = p.parse().unwrap_or(0),
-                Some(("n", n)) if Path::new(n) == folder => found.push(pid),
-                _ => {}
-            }
-        }
-        found
-    };
-    let pids: Vec<i32> = pids;
-    pids.into_iter()
-        .filter(|&p| p != std::process::id() as i32)
-        .collect()
-}
-
-/// Sends `signal` to each of `pids` (`descendants`).
-// ponytail: a pid could be reused between the read and a signal; the window is the 5 s stop grace
-// at most, and a pidfd per process is not worth it for that.
-pub fn signal_each(pids: &[i32], signal: i32) {
-    for &pid in pids.iter().filter(|&&p| p > 1) {
-        // SAFETY: a plain syscall on a process id.
-        unsafe { libc::kill(pid, signal) };
+    if let Some(g) = pgid.and_then(Group::adopt).filter(Group::alive) {
+        g.kill();
     }
 }
 
@@ -394,11 +309,7 @@ pub fn spawn(
     if !launchable(argv) {
         return Err("refused: the launch argv has no program or names a bypass".into());
     }
-    let log = File::options()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log)?;
+    let log = os::files::private(File::options().create(true).append(true)).open(log)?;
     let mut command = tokio::process::Command::new(&argv[0]);
     for (k, v) in env {
         match v {
@@ -406,16 +317,17 @@ pub fn spawn(
             None => command.env_remove(k),
         };
     }
-    Ok(command
+    command
         .args(&argv[1..])
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(log)
         .env("PATH", child_path(&argv[0]))
-        .kill_on_drop(true)
-        .process_group(0)
-        .spawn()?)
+        .kill_on_drop(true);
+    // windows: task 19 (the group is a job there, and ends when dropped)
+    let (child, _group) = Group::spawn(&mut command)?;
+    Ok(child)
 }
 
 /// The `PATH` a harness runs with: its own folder, the Homebrew ones and `~/.local/bin` before

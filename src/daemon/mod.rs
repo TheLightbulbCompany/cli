@@ -6,19 +6,15 @@ use crate::agents::{claude, codex};
 use crate::config::Config;
 use crate::identity::Identity;
 use crate::sessions::{self, Key, Tier};
-use crate::{cli, dialog, frame, mail, net, paths, roster, store::Store, Result};
+use crate::{cli, dialog, frame, mail, net, os, paths, roster, store::Store, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::UnixListener;
 use tokio::sync::{broadcast, Notify};
 
 /// The team this computer is in, and its settings: replaced at runtime (join, leave, reload).
@@ -334,7 +330,7 @@ pub(crate) fn lock_path(dir: &Path) -> PathBuf {
 /// per state dir. With `wait` it blocks until the holder is gone;
 /// without, it fails at once.
 pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
-    let mut lock = OpenOptions::new()
+    let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -345,8 +341,7 @@ pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
     } else if lock.try_lock().is_err() {
         return Err("already running: another engine holds this state dir".into());
     }
-    lock.set_len(0)?;
-    writeln!(lock, "{}", std::process::id())?;
+    os::proc::note_holder(dir, &lock)?;
     Ok(lock)
 }
 
@@ -372,9 +367,7 @@ pub async fn run(dir: &Path) -> Result<()> {
     }
     // The secret patterns compile now, not inside the first capture write the hook waits for.
     crate::memory::refuse_secret("");
-    let listener = UnixListener::bind(&sock)?;
-    // Briefly wider than 0600 after bind; the 0700 state dir closes that window.
-    fs::set_permissions(&sock, Permissions::from_mode(0o600))?;
+    let listener = os::ipc::bind(&sock)?;
     tokio::spawn(crate::admission::route(daemon.clone()));
     cli::refresh_setup(dir);
     tokio::spawn(auto_update(daemon.clone(), dir.to_path_buf()));
@@ -383,17 +376,7 @@ pub async fn run(dir: &Path) -> Result<()> {
     // loopback address file (`net::local`) are removed on the way out.
     let d = daemon.clone();
     tokio::spawn(async move {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut term), Ok(mut int)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) else {
-            return;
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-        }
+        os::proc::stop_requested().await;
         d.shutdown.notify_one();
     });
     ipc::serve(listener, daemon).await;
@@ -642,8 +625,7 @@ pub fn ensure_running_at(exe: &Path, dir: &Path, wait: Duration) -> Result<()> {
     }
     // A child that lost the lock to another daemon would wait for it forever: stop it, so
     // bursts of callers do not pile up waiting daemons.
-    let holder = fs::read_to_string(lock_path(dir)).ok();
-    if up && holder.is_some_and(|h| h.trim() != child.id().to_string()) {
+    if up && os::proc::lock_holder(dir).is_some_and(|h| h != child.id()) {
         let _ = child.kill();
     }
     // Reap the last child whenever it exits, so a long-lived caller is not
@@ -667,22 +649,14 @@ fn spawn_daemon(exe: &Path, dir: &Path) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // Its own session, not only its own group: an agent's sandbox that ends a command by
-    // killing that command's session (a VM's shell tool) leaves the daemon running.
-    // SAFETY: setsid is async-signal-safe and touches no memory.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    os::proc::detach(&mut cmd);
     Ok(cmd.spawn()?)
 }
 
 /// A bare connect can land in the backlog of a daemon that is shutting down,
 /// so liveness is a ping answered.
 fn answers_ping(sock: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(sock) else {
+    let Ok(mut stream) = os::ipc::connect_blocking(sock) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
@@ -910,6 +884,7 @@ mod tests {
     }
 
     /// One thread, so the daemon's side stands still whenever this test does not await.
+    #[cfg(unix)] // windows: task 8
     #[tokio::test]
     async fn mail_stays_in_the_mailbox_until_its_files_are_copied() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};

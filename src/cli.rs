@@ -5,12 +5,12 @@
 use crate::daemon::ipc;
 use crate::daemon::net_ops::Invite;
 use crate::hook::{self, Conn};
+use crate::os::{self, passwd_home};
 use crate::{admission, daemon, paths, setup, Result};
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1501,8 +1501,8 @@ pub fn install_alias(home: &Path, exe: &Path, person: bool) -> Result<String> {
             // Written beside and renamed over, so a running daemon's binary is never rewritten.
             let tmp = canon.with_extension("tmp");
             fs::copy(exe, &tmp)?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-            fs::rename(&tmp, &canon)?;
+            os::files::make_executable(&tmp)?;
+            os::proc::replace_exe(&tmp, &canon)?;
         }
     }
     let short = home.join(".local/bin/lightbulb");
@@ -1829,13 +1829,9 @@ pub fn update(version: Option<String>) -> Result<i32> {
         eprintln!("Checksum mismatch; nothing changed.");
         return Ok(1);
     }
-    use std::os::unix::process::CommandExt;
-    Err(format!(
-        "{}: {}",
-        canon.display(),
-        Command::new(&canon).arg("setup").exec()
-    )
-    .into())
+    let mut setup = Command::new(&canon);
+    setup.arg("setup");
+    Err(format!("{}: {}", canon.display(), os::proc::hand_over(setup)).into())
 }
 
 /// `Command: lightbulb`. When `~/.local/bin` is not on this shell's PATH (a fresh Mac: the curl
@@ -1912,7 +1908,7 @@ fn relink(path: &Path, target: &Path) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension("lightbulb-tmp");
     let _ = fs::remove_file(&tmp);
-    symlink(target, &tmp)?;
+    os::files::symlink(target, &tmp)?;
     Ok(fs::rename(&tmp, path)?)
 }
 
@@ -1946,18 +1942,6 @@ fn real_home_given(state_moved: bool, home: Option<PathBuf>) -> bool {
     canon(&home) == canon(&passwd)
 }
 
-/// The account's home directory, from its passwd entry.
-fn passwd_home() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let pw = unsafe { libc::getpwuid(libc::getuid()) };
-    if pw.is_null() || unsafe { (*pw).pw_dir.is_null() } {
-        return None;
-    }
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(
-        unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes(),
-    )))
-}
-
 pub(crate) fn use_launchctl() -> bool {
     #[cfg(debug_assertions)]
     let anywhere = test_env(LAUNCHCTL_ANYWHERE).is_some();
@@ -1973,7 +1957,7 @@ pub(crate) fn kickstart() -> bool {
 
 /// launchd's name for our job in this user's domain.
 fn job_target() -> String {
-    format!("gui/{}/{LABEL}", unsafe { libc::getuid() })
+    format!("gui/{}/{LABEL}", os::uid())
 }
 
 fn xml(s: &str) -> String {
@@ -2101,7 +2085,7 @@ fn ensure_service(home: &Path, exe: &Path, want: Option<String>) -> Result<i32> 
         // The right daemon runs but launchd does not hold the job (a hook started it): load the
         // job only. Its daemon waits on the lock this one holds, so nothing is dropped.
         let file = plist_path(home).to_string_lossy().into_owned();
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let domain = format!("gui/{}", os::uid());
         let _ = launchctl(&["bootstrap", &domain, &file]) || launchctl(&["load", "-w", &file]);
     }
     // launchd's daemon is the first to run a fresh binary, which macOS scans slowly.
@@ -2184,8 +2168,8 @@ pub fn stop_daemon() -> Result<()> {
             return Ok(());
         }
     }
-    let pid = fs::read_to_string(&path).unwrap_or_default();
-    let (pid, cmd) = (pid.trim(), command());
+    let pid = os::proc::lock_holder(&paths::state_path());
+    let (pid, cmd) = (pid.map(|p| p.to_string()).unwrap_or_default(), command());
     Err(format!(
         "The old background service did not stop (pid {pid}). Run: kill {pid}, then {cmd} setup again."
     )
@@ -2210,7 +2194,7 @@ pub fn install_job(home: &Path, exe: &Path) -> Result<i32> {
     require_person()?;
     let path = plist_path(home);
     let (domain, service, file) = (
-        format!("gui/{}", unsafe { libc::getuid() }),
+        format!("gui/{}", os::uid()),
         job_target(),
         path.to_string_lossy().into_owned(),
     );
@@ -2371,7 +2355,7 @@ pub fn doctor() -> Result<i32> {
         // (no KeepAlive until the next login) is visible.
         let installed = plist_path(&home).exists();
         let (enabled, loaded) = if use_launchctl() {
-            let uid = unsafe { libc::getuid() };
+            let uid = os::uid();
             let listing = Command::new("launchctl")
                 .args(["print-disabled", &format!("gui/{uid}")])
                 .output()
@@ -2390,11 +2374,10 @@ pub fn doctor() -> Result<i32> {
         let bad = if installed { "no (disabled)" } else { "no" };
         row("Starts at login", installed && enabled, good, bad, &setup);
     }
-    let mode = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o777).ok();
+    let private = |p: &Path| os::files::is_private(p).unwrap_or(false);
     let socket = dir.join(paths::SOCKET);
     if dir.exists() {
-        let private =
-            mode(&dir) == Some(0o700) && (!socket.exists() || mode(&socket) == Some(0o600));
+        let private = private(&dir) && (!socket.exists() || private(&socket));
         let fix = format!("Run: chmod 700 {}", dir.display());
         row(
             "State folder",
@@ -2661,6 +2644,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // windows: task 14
     #[test]
     fn a_home_is_real_only_if_it_is_the_accounts() {
         let account = super::passwd_home().unwrap();
