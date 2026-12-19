@@ -2174,8 +2174,13 @@ pub fn stop_daemon() -> Result<()> {
     }
     let pid = os::proc::lock_holder(&paths::state_path());
     let (pid, cmd) = (pid.map(|p| p.to_string()).unwrap_or_default(), command());
+    let kill = if os::WINDOWS {
+        "taskkill /F /PID"
+    } else {
+        "kill"
+    };
     Err(format!(
-        "The old background service did not stop (pid {pid}). Run: kill {pid}, then {cmd} setup again."
+        "The old background service did not stop (pid {pid}). Run: {kill} {pid}, then {cmd} setup again."
     )
     .into())
 }

@@ -1,10 +1,9 @@
 //! Who a socket peer may act as: `send` owns `from`, `inbox` and `end` belong to the key's
 //! process, and `shutdown`/`reload` are for a person.
-#![cfg(unix)] // windows: task 9
 
 use lightbulb::os;
 use serde_json::{json, Value};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 mod common;
 
@@ -37,11 +36,7 @@ impl Drop for Other {
 }
 
 fn other(e: &Env) -> (Other, String, os::Process) {
-    let child = Command::new("/bin/sleep")
-        .arg("30")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let child = common::sleeper().stdout(Stdio::null()).spawn().unwrap();
     let p = os::process(child.id()).unwrap();
     let key = e.register("other", &p);
     (Other(child), key, p)

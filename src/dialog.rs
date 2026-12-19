@@ -185,7 +185,9 @@ async fn run(inner: Arc<Inner>) {
             Some(k) => k.clone(),
             None if inner.program.as_os_str().is_empty() => None,
             None => {
-                let child = Command::new(&inner.program)
+                let mut child = Command::new(&inner.program);
+                crate::os::proc::quiet(child.as_std_mut());
+                let child = child
                     .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())

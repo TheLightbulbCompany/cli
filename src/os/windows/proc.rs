@@ -5,11 +5,13 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use tokio::sync::Notify;
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{
+    SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -20,39 +22,78 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+    OpenThread, ResumeThread, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
 };
 
 /// What `signal_each` is told: there are no signals here.
 pub const TERM: i32 = 15;
 pub const KILL: i32 = 9;
 
-/// `c` opens no console window.
-// windows: task 9
+/// `c` opens no console window, and neither does what it starts.
 pub fn quiet(c: &mut Command) -> &mut Command {
-    c
+    c.creation_flags(CREATE_NO_WINDOW)
 }
 
-/// `c` outlives the caller, and what ends the caller.
-// windows: task 9
-pub fn detach(_c: &mut Command) {}
+/// Starts `c` so that it outlives the caller, and what ends the caller: the caller's job, its
+/// console, a Ctrl-C there.
+pub fn spawn_detached(c: &mut Command) -> io::Result<Child> {
+    // std lets a child inherit every handle that may be, and these three may when whoever
+    // started us made pipes of them (an agent, its hook): held by `c`, such a pipe would never
+    // end for its reader. Children that are to have them still do: std gives them copies.
+    let ours = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for h in ours {
+        // SAFETY: no pointers; a handle that is missing is an error, with nothing to keep back.
+        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+    }
+    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    match c.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+        // The job lets nothing leave it: then `c` lives as long as that does.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => c.creation_flags(flags).spawn(),
+        r => r,
+    }
+}
+
+/// Beside `daemon.lock`, because a locked file cannot be read here.
+fn pid_path(dir: &Path) -> PathBuf {
+    dir.join("daemon.pid")
+}
 
 /// The pid of the daemon that holds `dir`'s lock, or the last that did.
-// windows: task 9
-pub fn lock_holder(_dir: &Path) -> Option<u32> {
-    None
+pub fn lock_holder(dir: &Path) -> Option<u32> {
+    let pid = std::fs::read_to_string(pid_path(dir)).ok()?;
+    pid.trim().parse().ok()
 }
 
 /// Writes our pid where `lock_holder` reads it; `lock` is `dir`'s `daemon.lock`, held.
-// windows: task 9
-pub fn note_holder(_dir: &Path, _lock: &File) -> io::Result<()> {
-    unsupported()
+pub fn note_holder(dir: &Path, _lock: &File) -> io::Result<()> {
+    std::fs::write(pid_path(dir), format!("{}\n", std::process::id()))
 }
 
-/// Returns once this process is asked to stop.
-// windows: task 9
+/// Returns once this process is asked to stop: Ctrl-C or Ctrl-Break, its console closing, or the
+/// person signing out or shutting down (Windows ends it soon after those).
 pub async fn stop_requested() {
-    std::future::pending().await
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let (Ok(mut c), Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = (
+        ctrl_c(),
+        ctrl_break(),
+        ctrl_close(),
+        ctrl_logoff(),
+        ctrl_shutdown(),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = logoff.recv() => {}
+        _ = shutdown.recv() => {}
+    }
 }
 
 /// A job: a child and everything it starts. No process leaves it, and it ends when the last

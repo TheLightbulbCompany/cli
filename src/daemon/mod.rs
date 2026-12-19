@@ -541,11 +541,11 @@ async fn housekeeping(daemon: Arc<Daemon>) {
     }
 }
 
-/// This person's name: `$USER`, else `me`.
+/// This person's name: `$USER` (Windows sets `USERNAME` instead), else `me`.
 pub fn user_name() -> String {
-    std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
+    let set = |name| std::env::var(name).ok().filter(|u| !u.is_empty());
+    set("USER")
+        .or_else(|| set("USERNAME").filter(|_| os::WINDOWS))
         .unwrap_or_else(|| "me".into())
 }
 
@@ -649,8 +649,7 @@ fn spawn_daemon(exe: &Path, dir: &Path) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    os::proc::detach(&mut cmd);
-    Ok(cmd.spawn()?)
+    Ok(os::proc::spawn_detached(&mut cmd)?)
 }
 
 /// A bare connect can land in the backlog of a daemon that is shutting down,

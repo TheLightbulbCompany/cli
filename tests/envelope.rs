@@ -1,7 +1,6 @@
 //! Mail between computers: the sender's outbox, the wire envelope, the recipient's checks,
 //! acks and later receipts, and `leave` told to a peer. Each test runs real daemons; a test
 //! that needs to hand-build frames plays one member itself over its own endpoint (`Peer`).
-#![cfg(unix)] // windows: task 9
 
 use lightbulb::identity::Identity;
 use lightbulb::mail::MAX_HOPS;
@@ -117,9 +116,7 @@ async fn a_and_peer_b() -> (Env, Env, iroh::Endpoint, Peer) {
 /// Stops `e`'s daemon and waits until its socket is gone.
 fn stop(e: &Env) {
     e.ask(json!({"id": 1, "op": "shutdown"}));
-    until(10, "the daemon stops", || {
-        std::os::unix::net::UnixStream::connect(e.state.path().join("sock")).is_err()
-    });
+    until(10, "the daemon stops", || common::connect(e).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -224,15 +221,8 @@ async fn a_kill_9_loses_no_outbox_row_or_receipt() {
     let (in_flight, ..) = p.envelope().await; // never acked
     assert_eq!(a.send(&sc, &sa, "waiting", "r2", None)["state"], "stored");
 
-    let pid = std::fs::read_to_string(a.state.path().join("daemon.lock")).unwrap();
-    let killed = std::process::Command::new("kill")
-        .args(["-9", pid.trim()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    until(10, "A is gone", || {
-        std::os::unix::net::UnixStream::connect(a.state.path().join("sock")).is_err()
-    });
+    common::kill_9(lightbulb::os::proc::lock_holder(a.state.path()).unwrap());
+    until(10, "A is gone", || common::connect(&a).is_err());
     drop(p);
     a.daemon(false, "", &[common::dialog("")]);
     assert_eq!(a.state(&sa, "r1"), "queued");

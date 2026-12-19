@@ -340,7 +340,7 @@ pub mod proc {
     use std::io::{self, Write};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Child, Command};
 
     /// What `signal_each` sends: asked to end, and killed.
     pub const TERM: i32 = libc::SIGTERM;
@@ -351,8 +351,8 @@ pub mod proc {
         c
     }
 
-    /// `c` outlives the caller, and what ends the caller.
-    pub fn detach(c: &mut Command) {
+    /// Starts `c` so that it outlives the caller, and what ends the caller.
+    pub fn spawn_detached(c: &mut Command) -> io::Result<Child> {
         // Its own session, not only its own group: an agent's sandbox that ends a command by
         // killing that command's session (a VM's shell tool) leaves the daemon running.
         // SAFETY: setsid is async-signal-safe and touches no memory.
@@ -362,6 +362,7 @@ pub mod proc {
                 Ok(())
             });
         }
+        c.spawn()
     }
 
     /// The pid in `dir`'s `daemon.lock`: of the daemon that holds it, or the last that did.
