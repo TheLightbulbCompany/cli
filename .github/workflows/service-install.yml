@@ -26,7 +26,7 @@ jobs:
           NEW="$PWD/target/debug/lightbulb"
           want=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           job="gui/$(id -u)/company.thelightbulb.connect"
-          running() { printf '{"op":"status"}\n' | nc -U -w 5 "$HOME/.lightbulb/connect/sock" | head -1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])'; }
+          running() { printf '{"id":1,"op":"status"}\n' | nc -U -w 5 "$HOME/.lightbulb/connect/sock" | head -1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])'; }
           is() { for _ in $(seq 1 30); do [ "$(running 2>/dev/null)" = "$1" ] && return 0; sleep 1; done; echo "want $1, got $(running 2>&1)"; launchctl print "$job" | head -30; return 1; }
 
           echo "--- a first install by an app"
