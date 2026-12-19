@@ -2,7 +2,8 @@ name: fresh-install
 
 # A first run on a machine with nothing installed: the public install line, then two people on
 # one runner (two home folders, two background services) going invite → join by code →
-# message → receipt (an invite is the approval: nothing waits for an Allow). It uses the released CLI only and needs no secret. Run it after each release.
+# message → receipt (an invite is the approval: nothing waits for an Allow). It uses the released
+# CLI only and needs no secret. Run it after each release, once it is signed.
 
 on:
   workflow_dispatch:
@@ -55,7 +56,6 @@ jobs:
             mkdir -p "$B/Library/Keychains" "$B/Library/Preferences"
             HOME="$B" security create-keychain -p ci "$B/Library/Keychains/login.keychain-db"
             HOME="$B" security default-keychain -d user -s "$B/Library/Keychains/login.keychain-db"
-            HOME="$B" security unlock-keychain -p ci "$B/Library/Keychains/login.keychain-db"
           fi
           HOME="$B" person "$LB" join "$code" --name ci-b > "$RUNNER_TEMP/join.txt" 2>&1 || { cat "$RUNNER_TEMP/join.txt"; tail -5 "$B/.lightbulb/connect/daemon.log"; exit 1; }
           cat "$RUNNER_TEMP/join.txt"
