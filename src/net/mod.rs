@@ -26,6 +26,7 @@ use crate::memory;
 use crate::roster::{self, Entry, Roster};
 use crate::sessions::Key;
 use crate::spark;
+use crate::store::Store;
 use crate::workers::{self, Taken};
 use crate::Result;
 use crate::{files, holds, identity, os, outbox, relay};
@@ -1267,7 +1268,10 @@ impl Net {
         if due {
             match apply(d, &mut sync.pending, &short) {
                 Ok(heads) => sync.tried = heads,
-                Err(e) => eprintln!("net: applying roster from {short}: {e}"),
+                Err(e) => {
+                    sync.tried.clear(); // what still waits is tried again at the next frame
+                    eprintln!("net: applying roster from {short}: {e}");
+                }
             }
         }
         true
@@ -1416,38 +1420,62 @@ fn flush(d: &Daemon, all: bool, expire: bool) -> Result<Vec<(Key, String)>> {
     Ok(wake)
 }
 
-/// Accepts the waiting entries whose parents are known, in order, until none is left that
-/// can be; one replay and install after. Under `team`, then `store`. Returns the roster's
-/// heads after.
+/// Accepts the waiting entries whose parents are known (`accept_ready`); one replay and install
+/// after. Under `team`, then `store`. Returns the roster's heads after.
 fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>> {
     let mut team = d.team.lock().unwrap();
     let store = d.store.lock().unwrap();
-    let now = ipc::now() as i64;
-    let mut stored: HashSet<String> = HashSet::new();
-    let tx = store.begin()?;
-    loop {
-        let before = pending.len();
-        pending.retain(|e| {
-            let ready = e
-                .parents
-                .iter()
-                .all(|p| team.roster.knows(p) || stored.contains(p));
-            if ready {
-                match roster::accept(&store, e, now) {
-                    Ok(true) => {
-                        stored.insert(e.hash());
-                    }
-                    Ok(false) => {}
-                    Err(err) => eprintln!("net: refused a roster entry from {from}: {err}"),
-                }
-            }
-            !ready
-        });
-        if pending.len() == before {
-            break;
-        }
+    if accept_ready(&store, &team.roster, pending, from)? {
+        let new = roster::replay(&roster::entries(&store)?);
+        net_ops::install(d, &mut team, &store, new)?;
     }
-    tx.commit()?;
+    Ok(team.roster.heads.clone())
+}
+
+/// Stores the `pending` entries whose parents `roster` or the store now holds, in order, until
+/// none is left that can be, in one commit: whether any was. On an error nothing was stored and
+/// all of them wait again.
+fn accept_ready(
+    store: &Store,
+    roster: &Roster,
+    pending: &mut Vec<Entry>,
+    from: &str,
+) -> Result<bool> {
+    let now = ipc::now() as i64;
+    let waiting = pending.clone();
+    let mut stored: HashSet<String> = HashSet::new();
+    // A disk error can end the transaction at any write; one after that would be its own commit.
+    let ended = || store.conn().is_autocommit();
+    let took = (|| {
+        let tx = store.begin()?;
+        loop {
+            let before = pending.len();
+            pending.retain(|e| {
+                let known = |p: &String| roster.knows(p) || stored.contains(p);
+                let ready = !ended() && e.parents.iter().all(known);
+                if ready {
+                    match roster::accept(store, e, now) {
+                        Ok(true) => {
+                            stored.insert(e.hash());
+                        }
+                        Ok(false) => {}
+                        Err(err) => eprintln!("net: refused a roster entry from {from}: {err}"),
+                    }
+                }
+                !ready
+            });
+            if ended() {
+                return Err("the roster entries could not be written".into());
+            }
+            if pending.len() == before {
+                break;
+            }
+        }
+        Ok(tx.commit()?)
+    })();
+    if took.is_err() {
+        *pending = waiting;
+    }
     if pending.len() > MAX_PENDING {
         eprintln!(
             "net: dropped {} waiting entries from {from}",
@@ -1455,11 +1483,7 @@ fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>
         );
         pending.truncate(MAX_PENDING);
     }
-    if !stored.is_empty() {
-        let new = roster::replay(&roster::entries(&store)?);
-        net_ops::install(d, &mut team, &store, new)?;
-    }
-    Ok(team.roster.heads.clone())
+    took.map(|()| !stored.is_empty())
 }
 
 fn hello(r: &Roster, protocol: u32, addrs: Vec<String>, memory_sync: bool) -> Frame {
@@ -1709,6 +1733,36 @@ pub(crate) fn proxied() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk error can end the transaction at one entry (here a trigger does): none of the page
+    /// is stored, and all of it waits for the next try.
+    #[test]
+    fn roster_entries_the_disk_refused_wait_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let id = crate::identity::Identity::load_or_create(dir.path()).unwrap();
+        let g = net_ops::genesis(&id, "ann", "mac", "acme", 1);
+        roster::accept(&store, &g, 1).unwrap();
+        let roster = roster::replay(&roster::entries(&store).unwrap());
+        let entry = |name: &str| {
+            let body = serde_json::json!({ "name": name });
+            Entry::signed(&id, vec![g.hash()], roster::Kind::Meta, body, 2)
+        };
+        let page = vec![entry("one"), entry("two"), entry("three")];
+        let sql = |sql: &str| store.conn().execute_batch(sql).unwrap();
+        sql(
+            "CREATE TEMP TRIGGER t BEFORE INSERT ON main.roster WHEN NEW.entry LIKE '%two%' \
+             BEGIN SELECT RAISE(ROLLBACK, 'disk I/O error'); END",
+        );
+        let mut pending = page.clone();
+        assert!(accept_ready(&store, &roster, &mut pending, "ann").is_err());
+        assert_eq!(pending, page);
+        assert_eq!(roster::entries(&store).unwrap().len(), 1, "stored in part");
+        sql("DROP TRIGGER t");
+        assert!(accept_ready(&store, &roster, &mut pending, "ann").unwrap());
+        assert!(pending.is_empty());
+        assert_eq!(roster::entries(&store).unwrap().len(), 4);
+    }
 
     #[tokio::test]
     async fn a_peer_that_reads_nothing_is_cut_off_at_a_full_queue() {
