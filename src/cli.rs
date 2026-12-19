@@ -2160,6 +2160,15 @@ fn firewall_blocks_us(exe: &Path) -> bool {
         .is_ok_and(|o| os::words::firewall_blocks(&String::from_utf8_lossy(&o.stdout)))
 }
 
+/// What `doctor` tells a person to do about an agent that is not connected. `setup` cannot fix
+/// a program path no shell can take: there the reason is the fix.
+fn agent_fix<'a>(state: &'a setup::State, setup: &'a str) -> &'a str {
+    match state {
+        setup::State::NoHookLine(why) => why,
+        _ => setup,
+    }
+}
+
 /// `doctor`: one line per check, then `All good.` or the command that fixes the first that
 /// failed. (Whether macOS let it read a folder is not something it can ask.)
 pub fn doctor() -> Result<i32> {
@@ -2280,7 +2289,13 @@ pub fn doctor() -> Result<i32> {
         };
         let ok = matches!(r.state, setup::State::NotInstalled) || r.connected();
         let short = r.short();
-        row(&r.product(), ok, &short, &short, &setup);
+        row(
+            &r.product(),
+            ok,
+            &short,
+            &short,
+            agent_fix(&r.state, &setup),
+        );
     }
     if crate::agents::listing::candidates(&home).is_empty() {
         row(
@@ -2463,6 +2478,15 @@ pub fn setup(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_path_no_shell_can_take_is_not_fixed_by_setup() {
+        let fix = "Run: lightbulb setup";
+        let state = crate::setup::State::NoHookLine("move it to C:\\x".into());
+        assert_eq!(super::agent_fix(&state, fix), "move it to C:\\x");
+        let failed = crate::setup::State::NotInstalled;
+        assert_eq!(super::agent_fix(&failed, fix), fix);
+    }
 
     #[test]
     fn who_says_how_long_ago() {
