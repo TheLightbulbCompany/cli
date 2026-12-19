@@ -568,7 +568,8 @@ fn a_worker_killed_with_its_daemon_sends_a_failed_result_on_restart() {
     let w = running(&p, 1).remove(0);
     let pid = w.pid.unwrap();
     common::kill_9(lock_holder(p.b.state.path()).unwrap());
-    // On Windows the worker's job takes it with the daemon. Here the worker may already have exited on its closed pipes; either way its group goes.
+    // On Windows the worker's job takes it with the daemon. Elsewhere it may already have exited
+    // on its closed pipes; either way its group goes.
     // SAFETY: a plain syscall on the worker's own process group (`spawn` made it leader). Not
     // `kill -9 -<pid>`: procps on Linux does not take that as a group.
     #[cfg(unix)]
