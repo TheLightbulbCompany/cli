@@ -348,6 +348,11 @@ pub mod ipc {
         Ok(l.accept().await?.0)
     }
 
+    /// Nothing to say: a socket in our own folder is ours.
+    pub async fn greet(_s: &mut Stream) -> io::Result<()> {
+        Ok(())
+    }
+
     pub async fn connect(sock: &Path) -> io::Result<Stream> {
         Stream::connect(sock).await
     }
