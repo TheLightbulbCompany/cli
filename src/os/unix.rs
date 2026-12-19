@@ -12,9 +12,10 @@ pub fn parent(pid: u32) -> Result<Process> {
     process(imp::info(pid)?.ppid)
 }
 
-/// The parent of `p`.
-pub fn parent_of(p: &Process) -> Result<Process> {
-    parent(p.pid)
+/// The parent of `p`, and the program that has that parent's id now when it is another one: none
+/// here, where a process whose parent exits gets a new parent.
+pub fn parent_of(p: &Process) -> Result<(Process, Option<PathBuf>)> {
+    Ok((parent(p.pid)?, None))
 }
 
 /// `pid`'s facts; readable for any uid's process (root-owned `login`, `sshd` included).
@@ -69,6 +70,11 @@ pub fn passwd_home() -> Option<PathBuf> {
         // SAFETY: neither pointer is null (above), and `pw_dir` is NUL-terminated.
         unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes(),
     )))
+}
+
+/// No firewall here blocks the program: nothing to say (`doctor`).
+pub fn firewall_blocks(_exe: &Path) -> bool {
+    false
 }
 
 /// The variable that names the home folder.
@@ -587,6 +593,9 @@ pub mod proc {
 
     /// Removes what `replace_exe` left beside `dest`: nothing, here.
     pub fn sweep_replaced(_dest: &Path) {}
+
+    /// Puts back a `dest` that a cut short `replace_exe` left only aside: never so, here.
+    pub fn restore_missing(_dest: &Path) {}
 
     /// Becomes `c`; returns only when that failed.
     pub fn hand_over(mut c: Command) -> io::Error {

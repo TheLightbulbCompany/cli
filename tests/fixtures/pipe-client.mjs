@@ -25,6 +25,7 @@ const s = connect(name);
 // Connecting and the greeting, together.
 const timer = setTimeout(() => fail('the service did not answer'), 2000);
 let proved = false;
+let answered = false;
 const ready = () => {
   proved = true;
   clearTimeout(timer);
@@ -33,6 +34,7 @@ const ready = () => {
 const line = (l) => {
   if (!proved) return l === hello ? ready() : fail('not the service');
   console.log(l);
+  answered = true;
   s.end(); // only now: on Windows it closes both ways
 };
 
@@ -40,7 +42,7 @@ let got = '';
 s.setEncoding('utf8');
 if (!hello) s.on('connect', ready);
 s.on('error', (e) => fail(e.message));
-s.on('close', () => proved || fail('the service did not answer'));
+s.on('close', () => answered || fail('the service did not answer'));
 s.on('data', (d) => {
   got += d;
   for (let i; (i = got.indexOf('\n')) >= 0; ) {
