@@ -558,8 +558,8 @@ pub mod proc {
     /// Nothing to do: a child holds only the stdin, stdout and stderr it is given.
     pub fn keep_stdio() {}
 
-    /// Puts each `new` at its `dest`, which may be running: renamed over it, so the running one keeps its
-    /// own file.
+    /// Puts each `new` at its `dest`, which may be running: renamed over it, so the running one
+    /// keeps its own file.
     pub fn replace_exe(new: &[(PathBuf, PathBuf)]) -> io::Result<()> {
         new.iter()
             .try_for_each(|(new, dest)| std::fs::rename(new, dest))

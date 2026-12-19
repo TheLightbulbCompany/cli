@@ -3,7 +3,7 @@
 use super::files::rename;
 use super::unsupported;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -321,12 +321,26 @@ pub fn replace_exe(new: &[(PathBuf, PathBuf)]) -> io::Result<()> {
     swapped
 }
 
-/// Removes what `replace_exe` left beside `dest`, but for a copy that still runs. With no `dest`
-/// at all, as when the power went between its two renames, the newest copy goes back first.
+/// Whether there is no program at `p`: no file, or one that a power cut left empty or blank. One
+/// that cannot be opened now (an antivirus holds it) counts as a program.
+fn no_program(p: &Path) -> bool {
+    let mut start = [0; 2];
+    match File::open(p).and_then(|mut f| f.read(&mut start)) {
+        Ok(_) => start != *b"MZ",
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Removes what `replace_exe` left beside `dest`, but for a copy that still runs. With no program
+/// at `dest`, as when the power went between its two renames, the newest good copy goes back
+/// first; while that fails, every copy stays.
 pub fn sweep_replaced(dest: &Path) {
     let old = aside(dest);
-    if let (false, Some((_, newest))) = (dest.exists(), old.last()) {
-        let _ = rename(newest, dest);
+    if no_program(dest) {
+        let good = old.iter().rev().find(|(_, p)| !no_program(p));
+        if !good.is_some_and(|(_, p)| rename(p, dest).is_ok()) {
+            return;
+        }
     }
     for (_, old) in old {
         let _ = std::fs::remove_file(old);
@@ -348,14 +362,14 @@ mod tests {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    /// A folder with the programs `names`, each holding `old <name>`, and the swaps that put a
-    /// `new <name>` in their place.
+    /// A folder with the programs `names`, each holding `MZ old <name>`, and the swaps that put a
+    /// `MZ new <name>` in their place.
     fn programs(names: &[&str]) -> (tempfile::TempDir, Vec<(PathBuf, PathBuf)>) {
         let dir = tempfile::tempdir().unwrap();
         let swaps = names.iter().map(|n| {
             let (new, dest) = (dir.path().join(format!("{n}.tmp")), dir.path().join(n));
-            std::fs::write(&new, format!("new {n}")).unwrap();
-            std::fs::write(&dest, format!("old {n}")).unwrap();
+            std::fs::write(&new, format!("MZ new {n}")).unwrap();
+            std::fs::write(&dest, format!("MZ old {n}")).unwrap();
             (new, dest)
         });
         let swaps = swaps.collect();
@@ -371,8 +385,8 @@ mod tests {
         let (dir, swaps) = programs(&["w.exe", "l.exe"]);
         std::fs::remove_file(&swaps[1].0).unwrap(); // the second has nothing to put in place
         assert!(replace_exe(&swaps).is_err());
-        assert_eq!(text(&swaps[0].1), "old w.exe");
-        assert_eq!(text(&swaps[1].1), "old l.exe");
+        assert_eq!(text(&swaps[0].1), "MZ old w.exe");
+        assert_eq!(text(&swaps[1].1), "MZ old l.exe");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         // One that was not there before is not there after.
         let (_dir, swaps) = programs(&["w.exe", "l.exe"]);
@@ -380,7 +394,7 @@ mod tests {
         std::fs::remove_file(&swaps[1].0).unwrap();
         assert!(replace_exe(&swaps).is_err());
         assert!(!swaps[0].1.exists());
-        assert_eq!(text(&swaps[1].1), "old l.exe");
+        assert_eq!(text(&swaps[1].1), "MZ old l.exe");
     }
 
     #[test]
@@ -388,11 +402,11 @@ mod tests {
         let (dir, swaps) = programs(&["l.exe"]);
         replace_exe(&swaps).unwrap();
         let dest = &swaps[0].1;
-        assert_eq!(text(dest), "new l.exe");
-        assert_eq!(text(&dir.path().join("l.exe.old-1")), "old l.exe");
+        assert_eq!(text(dest), "MZ new l.exe");
+        assert_eq!(text(&dir.path().join("l.exe.old-1")), "MZ old l.exe");
         std::fs::write(dir.path().join("l.exe.old-x"), "not ours").unwrap();
         sweep_replaced(dest);
-        assert_eq!(text(dest), "new l.exe");
+        assert_eq!(text(dest), "MZ new l.exe");
         assert!(!dir.path().join("l.exe.old-1").exists());
         assert!(dir.path().join("l.exe.old-x").exists());
     }
@@ -401,11 +415,32 @@ mod tests {
     fn a_swap_cut_short_is_undone_at_the_next_start() {
         let (dir, swaps) = programs(&["l.exe"]);
         let dest = &swaps[0].1;
-        std::fs::write(dir.path().join("l.exe.old-9"), "older").unwrap();
+        std::fs::write(dir.path().join("l.exe.old-9"), "MZ older").unwrap();
         std::fs::rename(dest, dir.path().join("l.exe.old-10")).unwrap();
         sweep_replaced(dest);
-        assert_eq!(text(dest), "old l.exe");
+        assert_eq!(text(dest), "MZ old l.exe");
         assert!(aside(dest).is_empty());
+    }
+
+    #[test]
+    fn an_empty_program_counts_as_missing() {
+        for lost in ["", "\0\0\0\0"] {
+            let (dir, swaps) = programs(&["l.exe"]);
+            let dest = &swaps[0].1;
+            replace_exe(&swaps).unwrap();
+            // The newest copy is no better: the one before it goes back.
+            std::fs::write(dir.path().join("l.exe.old-2"), lost).unwrap();
+            std::fs::write(dest, lost).unwrap();
+            sweep_replaced(dest);
+            assert_eq!(text(dest), "MZ old l.exe");
+            assert!(aside(dest).is_empty());
+        }
+        // With no good copy there is nothing to do, and nothing is thrown away.
+        let (dir, swaps) = programs(&["l.exe"]);
+        std::fs::write(&swaps[0].1, "").unwrap();
+        std::fs::write(dir.path().join("l.exe.old-1"), "").unwrap();
+        sweep_replaced(&swaps[0].1);
+        assert_eq!(aside(&swaps[0].1).len(), 1);
     }
 
     const HOLDER: &str = "os::windows::proc::tests::starts_one_that_stays";
