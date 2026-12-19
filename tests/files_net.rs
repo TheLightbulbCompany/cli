@@ -10,11 +10,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{pair, person, register, take_spark, take_spark_with_files, until, Env, Peer};
-
-fn spark(e: &Env) -> String {
-    format!("{}/spark", e.short())
-}
+use common::{pair, person, register, spark, take_spark, take_spark_with_files, until, Env, Peer};
 
 fn sha(body: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(body))

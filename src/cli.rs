@@ -1960,10 +1960,7 @@ pub(crate) fn use_launchctl() -> bool {
 
 /// Asks launchd to start the installed job if it is not running; whether launchctl agreed.
 pub(crate) fn kickstart() -> bool {
-    launchctl(&[
-        "kickstart",
-        &format!("gui/{}/{LABEL}", unsafe { libc::getuid() }),
-    ])
+    launchctl(&["kickstart", &job_target()])
 }
 
 /// launchd's name for our job in this user's domain.
@@ -2203,11 +2200,10 @@ fn require_person() -> Result<()> {
 /// runs now (`stop_daemon`), so the one that answers after is `exe`'s.
 pub fn install_job(home: &Path, exe: &Path) -> Result<i32> {
     require_person()?;
-    let uid = unsafe { libc::getuid() };
     let path = plist_path(home);
     let (domain, service, file) = (
-        format!("gui/{uid}"),
-        format!("gui/{uid}/{LABEL}"),
+        format!("gui/{}", unsafe { libc::getuid() }),
+        job_target(),
         path.to_string_lossy().into_owned(),
     );
     // The plist first: a folder that cannot be written fails before anything is stopped.
@@ -2275,8 +2271,7 @@ pub fn daemon_uninstall() -> Result<i32> {
     require_person()?;
     let path = plist_path(&home()?);
     if use_launchctl() {
-        let target = format!("gui/{}/{LABEL}", unsafe { libc::getuid() });
-        launchctl(&["bootout", &target]);
+        launchctl(&["bootout", &job_target()]);
     }
     match fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

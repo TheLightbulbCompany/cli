@@ -86,10 +86,15 @@ async fn tier(c: &mut Conn) -> Value {
     call(c, json!({"id": 2, "op": "sessions"})).await["sessions"][0]["tier"].clone()
 }
 
+/// Another session on the computer `to` is on.
+fn sender(to: &str) -> String {
+    format!("{}/claude:a", to.split('/').next().unwrap())
+}
+
 async fn send(c: &mut Conn, to: &str, text: &str, rid: &str) {
     let sent = call(
         c,
-        json!({"id": 3, "op": "send", "from": format!("{}/claude:a", to.split('/').next().unwrap()),
+        json!({"id": 3, "op": "send", "from": sender(to),
         "to": to, "text": text, "request_id": rid}),
     )
     .await;
@@ -99,7 +104,7 @@ async fn send(c: &mut Conn, to: &str, text: &str, rid: &str) {
 async fn state(c: &mut Conn, to: &str, rid: &str) -> Value {
     call(
         c,
-        json!({"id": 4, "op": "receipt", "from": format!("{}/claude:a", to.split('/').next().unwrap()), "request_id": rid}),
+        json!({"id": 4, "op": "receipt", "from": sender(to), "request_id": rid}),
     )
     .await["receipt"]["state"]
         .clone()
@@ -174,7 +179,7 @@ async fn codex_push_frames_an_assignment_as_one() {
     let before = now();
     let sent = call(
         &mut c,
-        json!({"id": 3, "op": "send", "from": format!("{}/claude:a", to.split('/').next().unwrap()), "to": to, "kind": "assign",
+        json!({"id": 3, "op": "send", "from": sender(&to), "to": to, "kind": "assign",
         "text": "run the tests", "done_when": "tests pass", "deadline_s": 600,
         "request_id": "as1"}),
     )

@@ -87,6 +87,11 @@ async fn start(
     (dir, l, w, key)
 }
 
+/// Another session on the computer `to` is on.
+fn sender(to: &str) -> String {
+    format!("{}/codex:a", to.split('/').next().unwrap())
+}
+
 async fn receipt(
     l: &mut Lines<BufReader<OwnedReadHalf>>,
     w: &mut OwnedWriteHalf,
@@ -96,7 +101,7 @@ async fn receipt(
     call(
         l,
         w,
-        json!({"id": 9, "op": "receipt", "from": format!("{}/codex:a", to.split('/').next().unwrap()), "request_id": rid}),
+        json!({"id": 9, "op": "receipt", "from": sender(to), "request_id": rid}),
     )
     .await["receipt"]["state"]
         .clone()
@@ -110,7 +115,7 @@ async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered(
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 3, "op": "send", "from": format!("{}/codex:a", to.split('/').next().unwrap()),
+        json!({"id": 3, "op": "send", "from": sender(&to),
         "to": to, "text": "hello claude", "request_id": "r1"}),
     )
     .await;
@@ -159,7 +164,7 @@ async fn claude_push_frames_an_assignment_as_one() {
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 3, "op": "send", "from": format!("{}/codex:a", to.split('/').next().unwrap()), "to": to, "kind": "assign",
+        json!({"id": 3, "op": "send", "from": sender(&to), "to": to, "kind": "assign",
         "text": "run the tests", "done_when": "tests pass", "deadline_s": 600,
         "request_id": "as1"}),
     )
@@ -197,7 +202,7 @@ async fn a_failed_push_leaves_the_mail_for_the_next_hook() {
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 2, "op": "send", "from": format!("{}/codex:a", to.split('/').next().unwrap()),
+        json!({"id": 2, "op": "send", "from": sender(&to),
         "to": to, "text": "kept", "request_id": "r2"}),
     )
     .await;

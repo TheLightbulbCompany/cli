@@ -748,11 +748,7 @@ fn the_frame_names_the_terminal_and_name_senders() {
 fn send_from_an_agent_shell_sends_as_its_session_or_refuses() {
     let e = Env::new();
     let key = e.session(); // this test process, as a codex session
-    let o = e
-        .cmd(&["send", "bob", "from my shell", "--request-id", "s1"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
-        .output()
-        .unwrap();
+    let o = as_agent(&e, &["send", "bob", "from my shell", "--request-id", "s1"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         out(&o).starts_with("Sent as this Codex session.\n"),
@@ -1396,30 +1392,20 @@ fn install_boots_the_job_out_before_it_stops_the_daemon() {
 #[test]
 fn install_from_an_agent_changes_nothing() {
     let e = Env::new();
-    let pin = common::this_pin();
     // A daemon that takes this test process for an agent above its callers.
-    let o = e
-        .cmd(&["who"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
+    let o = as_agent(&e, &["who"]);
     assert!(o.status.success(), "{}", err(&o));
     let (shim, log) = launchctl_shim(&e.state.path().join("sock"));
     let path = format!("{}:/usr/bin:/bin", shim.path().display());
     let o = e
         .cmd(&["daemon", "--install"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
         .env_remove("LIGHTBULB_CONNECT_NO_LAUNCHCTL")
         .env("LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE", "1")
         .env("PATH", path)
         .output()
         .unwrap();
-    assert!(!o.status.success(), "{}", out(&o));
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    refused_for_agent(&o);
     assert!(
         !log.exists(),
         "launchctl was called: {:?}",
@@ -1452,28 +1438,14 @@ fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf,
 /// `setup --remove` run by an agent is refused before it strips the agent configs.
 #[test]
 fn remove_from_an_agent_changes_nothing() {
-    let e = Env::new();
+    let mut e = Env::new();
+    // Pinned before `setup` starts the daemon: it is the daemon that refuses an agent.
+    e.pin = Some(common::this_pin());
     let o = e.person(&["setup"]);
     assert!(o.status.success(), "{}", err(&o));
     let before = tree(e.home.path());
-    let pin = common::this_pin();
-    let o = e
-        .cmd(&["who"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", err(&o));
-    let o = e
-        .cmd(&["setup", "--remove"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(!o.status.success(), "{}", out(&o));
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    let o = as_agent(&e, &["setup", "--remove"]);
+    refused_for_agent(&o);
     // The daemon's own files (db, log, socket) may change; the agents' configs may not.
     let after = tree(e.home.path());
     assert!(before == after, "an agent config changed");
@@ -1959,17 +1931,8 @@ fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
     }
     assert!(!config().contains("network_workers"), "{}", config());
     // An agent's shell is refused before anything is written.
-    let pin = e.pin.clone().unwrap();
-    let o = e
-        .cmd(&["config", "set", "network_workers", "true"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    let o = as_agent(&e, &["config", "set", "network_workers", "true"]);
+    refused_for_agent(&o);
     assert!(!config().contains("network_workers"), "{}", config());
     e.pin = None;
     let o = e.person(&["config", "set", "network_workers", "true"]);
@@ -1997,34 +1960,16 @@ fn workers_commands_are_person_only_and_print_the_table() {
     // Pinned before the daemon starts: it is the daemon that refuses an agent (`common::Env`).
     e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
-    let pin = e.pin.clone().unwrap();
     for args in [&["workers"][..], &["workers", "off"], &["workers", "on"]] {
-        let o = e
-            .cmd(args)
-            .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-            .output()
-            .unwrap();
-        assert!(!o.status.success(), "{args:?}");
-        assert!(
-            err(&o).contains("Run this from your own terminal"),
-            "{}",
-            err(&o)
-        );
+        let o = as_agent(&e, args);
+        refused_for_agent(&o);
     }
     // Nothing was written by the refused `on`.
     assert!(!std::fs::read_to_string(e.state.path().join("config.toml"))
         .unwrap_or_default()
         .contains("workers_offer"));
-    let o = e
-        .cmd(&["workers", "show", "claude-1"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    let o = as_agent(&e, &["workers", "show", "claude-1"]);
+    refused_for_agent(&o);
     e.pin = None;
     for (args, want) in [
         (&["workers", "on", "--offer", "foo"][..], "\"foo\""),
@@ -2071,10 +2016,7 @@ fn setup_runs_with_no_terminal_and_closed_stdin() {
 #[test]
 fn no_downgrade_keeps_a_newer_installed_binary() {
     let e = Env::new();
-    let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
-    std::fs::create_dir_all(canon.parent().unwrap()).unwrap();
-    std::fs::write(&canon, "#!/bin/sh\necho 'lightbulb 99.0.0'\n").unwrap();
-    std::fs::set_permissions(&canon, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let canon = fake_installed(&e, "#!/bin/sh\necho 'lightbulb 99.0.0'\n");
     let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
     assert!(
         out(&o).contains("Kept the installed lightbulb 99.0.0"),
@@ -2093,26 +2035,10 @@ fn no_downgrade_keeps_a_newer_installed_binary() {
 #[test]
 fn service_start_from_an_agent_changes_nothing() {
     let e = Env::new();
-    let pin = common::this_pin();
     std::fs::create_dir(e.home.path().join(".claude")).unwrap();
-    assert!(e
-        .cmd(&["who"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap()
-        .status
-        .success());
-    let o = e
-        .cmd(&["service", "start"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(!o.status.success(), "{}", out(&o));
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    assert!(as_agent(&e, &["who"]).status.success());
+    let o = as_agent(&e, &["service", "start"]);
+    refused_for_agent(&o);
     assert!(!e.home.path().join(".lightbulb").exists());
     assert!(!e.home.path().join("Library/LaunchAgents").exists());
     assert!(!e.home.path().join(".claude/settings.json").exists());
@@ -2150,17 +2076,8 @@ fn setup_remove_deletes_the_setup_marker() {
 #[test]
 fn service_start_from_an_agent_with_no_daemon_changes_nothing() {
     let e = Env::new();
-    let o = e
-        .cmd(&["service", "start"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
-        .output()
-        .unwrap();
-    assert!(!o.status.success(), "{}", out(&o));
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    let o = as_agent(&e, &["service", "start"]);
+    refused_for_agent(&o);
     assert!(!e.home.path().join(".lightbulb").exists());
     assert!(!e.home.path().join("Library/LaunchAgents").exists());
 }
@@ -2253,30 +2170,9 @@ fn setup_leaves_a_daemon_of_the_installed_version_running() {
 #[cfg(target_os = "macos")]
 #[test]
 fn service_start_starts_a_daemon_when_launchd_refuses_the_job() {
-    use std::os::unix::fs::PermissionsExt;
     let e = Env::new();
-    let shim = tempfile::tempdir().unwrap();
-    let bin = shim.path().join("launchctl");
-    std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("PATH={}:/usr/bin:/bin", shim.path().display());
-    let run = "exit(system(@ARGV) >> 8)";
-    let o = e.detached(
-        &[
-            "/usr/bin/perl",
-            "-e",
-            run,
-            "/usr/bin/env",
-            "-u",
-            "LIGHTBULB_CONNECT_NO_LAUNCHCTL",
-            "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE=1",
-            &path,
-            common::EXE,
-            "service",
-            "start",
-        ],
-        "",
-    );
+    let (_shim, _, path) = shim_env(true);
+    let o = person_with_shim(&e, &path, &["service", "start"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(e.run(&["who"]).status.success());
     assert!(e.state.path().join("sock").exists());

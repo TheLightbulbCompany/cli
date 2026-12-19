@@ -6,21 +6,17 @@ use std::time::Duration;
 
 mod common;
 
-use common::{pair, person, register, take_spark, until, Env};
+use common::{pair, person, register, spark, take_spark, until, Env};
 
 /// `b`'s Spark asks `a`'s Spark (with `wait`); the receipt.
 fn ask(a: &Env, b: &Env, rid: &str) -> Value {
     person(
         b,
-        json!({"id":1,"op":"send","from":"spark","to":format!("{}/spark", a.short()),
+        json!({"id":1,"op":"send","from":"spark","to":spark(a),
         "kind":"assign","text":"when are you free Thursday?","done_when":"Reply with the times",
         "request_id":rid,"wait":true}),
     )["receipt"]
         .clone()
-}
-
-fn spark(e: &Env) -> String {
-    format!("{}/spark", e.short())
 }
 
 fn pinned() -> Env {

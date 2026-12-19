@@ -579,10 +579,15 @@ pub fn count(db: &std::path::Path, sql: &str) -> i64 {
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+/// `e`'s Spark address.
+pub fn spark(e: &Env) -> String {
+    format!("{}/spark", e.short())
+}
+
 /// `e`'s Spark, registered by a person (`register {app: "spark"}`).
 pub fn register(e: &Env) {
     let r = person(e, json!({"id": 1, "op": "register", "app": "spark"}));
-    assert_eq!(r["key"], format!("{}/spark", e.short()), "{r}");
+    assert_eq!(r["key"], spark(e), "{r}");
 }
 
 /// Waits up to 10 s for a message to `e`'s Spark and takes it (as a person: the address is
@@ -597,7 +602,7 @@ pub fn take_spark_with_files(e: &Env, out: &std::path::Path) -> Value {
 }
 
 fn take_spark_into(e: &Env, files_to: Value) -> Value {
-    let key = format!("{}/spark", e.short());
+    let key = spark(e);
     let mut got = vec![];
     until(10, "a message for Spark", || {
         let req = json!({"id": 1, "op": "inbox", "key": key, "files_to": files_to});
