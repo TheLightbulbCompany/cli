@@ -3,6 +3,7 @@
 
 mod dialog;
 pub mod files;
+mod firewall;
 pub mod ipc;
 pub mod proc;
 mod process;
@@ -11,6 +12,7 @@ pub mod service;
 mod tools;
 
 pub use dialog::{ask_person, dialog_args, dialog_program};
+pub use firewall::firewall_blocks;
 pub use process::*;
 pub use secret::*;
 pub use service::{add_to_user_path, on_user_path};

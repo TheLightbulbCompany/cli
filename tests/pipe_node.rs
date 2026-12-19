@@ -47,6 +47,26 @@ fn node_talks_to_the_daemon() {
     assert_eq!(r["api"], 1, "{r}");
 }
 
+/// A service that greets with another proof than `sock` holds is asked nothing.
+#[cfg(windows)]
+#[test]
+fn node_leaves_a_pipe_with_another_proof() {
+    assert!(!no_node());
+    let e = Env::new();
+    e.daemon(false, "", &[]);
+    let sock = e.state.path().join("sock");
+    let kept = std::fs::read_to_string(&sock).unwrap();
+    let (name, _) = kept.split_once('\n').unwrap();
+    std::fs::write(&sock, format!("{name}\n{}", "0".repeat(32))).unwrap();
+    let o = Command::new("node")
+        .args([CLIENT.as_ref(), e.state.path(), "status".as_ref()])
+        .output()
+        .unwrap();
+    std::fs::write(&sock, kept).unwrap(); // `Env` stops the daemon through it
+    assert!(!o.status.success() && o.stdout.is_empty(), "{o:?}");
+    assert!(common::err(&o).contains("not the service"), "{o:?}");
+}
+
 #[test]
 #[ignore = "a helper the test below runs as Spark's agent: Node, under it"]
 fn runs_node() {

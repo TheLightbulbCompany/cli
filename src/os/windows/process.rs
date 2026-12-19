@@ -1,17 +1,24 @@
 //! Process facts on Windows.
 
+use super::{files::wide, service::text_in, without_verbatim};
 use crate::os::{short_name, Process};
 use crate::Result;
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    APPMODEL_ERROR_NO_PACKAGE, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
+use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW,
@@ -32,13 +39,15 @@ pub const PEER_PID: bool = false;
 pub(super) const EPOCH: u64 = 116_444_736_000_000_000;
 
 /// The parent of `pid`; pid 0 when there is none to name: it exited, its id is a later
-/// process's now, or it is a service. Any other failure is an error.
+/// process's now, or it is a service. Any other failure is an error, and so is a Git Bash program
+/// whose parent is gone (`replaces_itself`).
 pub fn parent(pid: u32) -> Result<Process> {
-    Ok(parent_born(pid, None)?)
+    Ok(parent_born(pid, None)?.0)
 }
 
-/// The parent of `p` itself: an error when `p.pid` is another process by now.
-pub fn parent_of(p: &Process) -> Result<Process> {
+/// The parent of `p` itself: an error when `p.pid` is another process by now. With it, when the
+/// chain ends because the parent's id is a later process's now, that process's program.
+pub fn parent_of(p: &Process) -> Result<(Process, Option<PathBuf>)> {
     Ok(parent_born(p.pid, Some(p.birth_micros))?)
 }
 
@@ -82,7 +91,7 @@ fn gone() -> io::Error {
     io::ErrorKind::NotFound.into()
 }
 
-fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<Process> {
+fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<(Process, Option<PathBuf>)> {
     // Held to the end: while a handle is open, Windows gives its pid to no other process.
     let child = open(pid)?;
     let born = birth(&child)?.ok_or_else(gone)?;
@@ -91,35 +100,64 @@ fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<Process> {
     }
     let ppid = parent_id(pid)?;
     if ppid == 0 {
-        return Ok(end());
+        return Ok((end(), None));
     }
+    // What a parent that is gone means.
+    let no_parent = || match replaces_itself(&facts(pid, &child, born)?.executable)? {
+        true => Err(io::Error::other(format!(
+            "{pid} runs in Git Bash, which does not show what started it"
+        ))),
+        false => Ok(end()),
+    };
     let h = match open(ppid) {
         Ok(h) => h,
         Err(e) => {
             return match e.raw_os_error().map(|c| c as u32) {
-                Some(ERROR_INVALID_PARAMETER) => Ok(end()), // no such process
-                Some(ERROR_ACCESS_DENIED) => refused(session_of(ppid)),
+                Some(ERROR_INVALID_PARAMETER) => Ok((no_parent()?, None)), // no such process
+                // A service there can also be what has the id of a parent that is gone.
+                Some(ERROR_ACCESS_DENIED) => {
+                    refused(session_of(ppid))?;
+                    Ok((no_parent()?, None))
+                }
                 _ => Err(e),
             };
         }
     };
     match birth(&h)? {
-        Some(b) if !end_of_chain(born, b) => facts(ppid, &h, b),
-        _ => Ok(end()),
+        Some(b) if end_of_chain(born, b) => {
+            Ok((no_parent()?, Some(facts(ppid, &h, b)?.executable)))
+        }
+        Some(b) => Ok((facts(ppid, &h, b)?, None)),
+        None => Ok((no_parent()?, None)),
     }
+}
+
+/// Whether `exe` is one of Git Bash's (MSYS2's, Cygwin's) own programs, by the library beside
+/// it. Their `exec` starts another process and exits, so a parent that is gone says nothing
+/// there: the program that started the first one, an agent maybe, can still be running.
+// ponytail: refuses a person in Git Bash's own window (mintty starts its shell that way), who
+// has PowerShell; asking the library for its own parent ids would let them through.
+fn replaces_itself(exe: &Path) -> io::Result<bool> {
+    for library in ["msys-2.0.dll", "cygwin1.dll"] {
+        if exe.with_file_name(library).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a parent id names no parent: that process started after the child, so the parent
 /// exited and its id was used again.
-// ponytail: start times are wall clock, so a clock set back between an agent's start and its
-// child's, by more than the time between them, ends the chain early. Windows documents no other
-// start time.
+// Start times are wall clock: a clock set back between a parent's start and its child's makes
+// the real parent look later, too. So `caller` is told which program that is (`parent_of`).
+// ponytail: only that one program is looked at. When it is a shell whose own parent is an agent,
+// the chain still ends there; it takes a clock set back between the two starts.
 fn end_of_chain(child_birth: u64, parent_birth: u64) -> bool {
     parent_birth > child_birth
 }
 
 /// What a parent that may not be opened is, by its session: a service (session 0, where no
-/// person's programs run) ends the chain; anything else might be an agent, so it is an error.
+/// person's programs run) is no agent; anything else might be one, so it is an error.
 fn refused(session: Option<u32>) -> io::Result<Process> {
     match session {
         Some(0) => Ok(end()),
@@ -228,11 +266,105 @@ fn facts(pid: u32, h: &OwnedHandle, birth_micros: u64) -> io::Result<Process> {
     {
         return Err(io::Error::last_os_error());
     }
+    if starts_linux(h, LINUX)? {
+        return Err(io::Error::other("started from Linux (WSL)"));
+    }
     Ok(Process {
         pid,
         birth_micros,
-        executable: OsString::from_wide(&buf[..len as usize]).into(),
+        executable: long_names(OsString::from_wide(&buf[..len as usize]).into())?,
     })
+}
+
+/// Where WSL keeps this user's distributions, a key for each.
+const LINUX: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+
+/// Whether the process is a distribution's own launcher (`ubuntu.exe`): its package is the one
+/// WSL wrote down in `key` when that launcher registered the distribution. It asks WSL's service
+/// itself, without `wsl.exe`, and the service has the program that asked start what Linux starts.
+// ponytail: a launcher that is no Store package (a zip with an .exe) has no such mark and passes;
+// WSL's public source gives nothing else to know one by.
+fn starts_linux(h: &OwnedHandle, key: &str) -> io::Result<bool> {
+    // Longer than any family name (64) with its end.
+    let mut name = [0u16; 256];
+    let mut len = name.len() as u32;
+    // SAFETY: a live process handle; the buffer's length is passed alongside the pointer.
+    match unsafe { GetPackageFamilyName(h.as_raw_handle(), &mut len, name.as_mut_ptr()) } {
+        ERROR_SUCCESS => {}
+        APPMODEL_ERROR_NO_PACKAGE => return Ok(false),
+        e => return Err(io::Error::from_raw_os_error(e as i32)),
+    }
+    let name = String::from_utf16_lossy(&name[..(len as usize).saturating_sub(1)]);
+    Ok(packages(key)?.iter().any(|p| p.eq_ignore_ascii_case(&name)))
+}
+
+/// The packages the distributions in `key` came with.
+fn packages(key: &str) -> io::Result<Vec<String>> {
+    let mut found = vec![];
+    for one in keys_in(key)? {
+        if let Some((_, p)) = text_in(&format!(r"{key}\{one}"), "PackageFamilyName")? {
+            found.push(String::from_utf16_lossy(&p));
+        }
+    }
+    Ok(found)
+}
+
+/// The names of the keys in this user's registry key `key`; none when it is not there.
+fn keys_in(key: &str) -> io::Result<Vec<String>> {
+    let path: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let mut h = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated name and one out pointer.
+    match unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut h) } {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(vec![]),
+        e => return Err(io::Error::from_raw_os_error(e as i32)),
+    }
+    let mut names = vec![];
+    let end = loop {
+        // Longer than any key's name (255) with its end.
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        // SAFETY: a key open until below; the buffer's length is passed alongside the pointer.
+        let e = unsafe {
+            RegEnumKeyExW(
+                h,
+                names.len() as u32,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if e != ERROR_SUCCESS {
+            break e;
+        }
+        names.push(String::from_utf16_lossy(&name[..len as usize]));
+    };
+    // SAFETY: opened above, closed once, not used again.
+    unsafe { RegCloseKey(h) };
+    match end {
+        ERROR_NO_MORE_ITEMS => Ok(names),
+        e => Err(io::Error::from_raw_os_error(e as i32)),
+    }
+}
+
+/// `p` with its short names (`CURSOR~1`) spelled out, so that what a program is can be read from
+/// its path. An error when Windows will not say: such a path could hide an agent.
+fn long_names(p: PathBuf) -> io::Result<PathBuf> {
+    if !p.to_string_lossy().contains('~') {
+        return Ok(p);
+    }
+    let from = wide(&p)?;
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: a NUL-terminated path; the buffer's length is passed alongside the pointer.
+    let len = unsafe { GetLongPathNameW(from.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    match len as usize {
+        0 => Err(io::Error::last_os_error()),
+        n if n > buf.len() => Err(io::ErrorKind::InvalidFilename.into()),
+        n => Ok(without_verbatim(Path::new(&OsString::from_wide(&buf[..n])))),
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +406,7 @@ mod tests {
         let above = parent(me.pid).unwrap();
         assert!(above.birth_micros <= me.birth_micros);
         assert!(above.pid != 0 && above.executable.exists(), "{above:?}");
-        assert_eq!(parent_of(&me).unwrap(), above);
+        assert_eq!(parent_of(&me).unwrap(), (above, None));
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
         assert!(now.abs_diff(started_ms(me.pid).unwrap()) < 3_600_000);
         assert!(!hostname().is_empty());
@@ -337,6 +469,59 @@ mod tests {
         let services = out.split('"').nth(3).unwrap().parse().unwrap();
         assert_eq!(session_of(services), Some(0));
         assert_eq!(session_of(0xFFFF_FFF0), None);
+    }
+
+    #[test]
+    fn a_distributions_package_is_read_from_the_registry() {
+        let key = format!(r"Software\LightbulbTest-wsl-{}", std::process::id());
+        assert!(packages(&key).unwrap().is_empty());
+        let reg = |args: &[&str]| {
+            let out = Command::new("reg").args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let (one, two) = (
+            format!(r"HKCU\{key}\{{one}}"),
+            format!(r"HKCU\{key}\{{two}}"),
+        );
+        reg(&["add", &one, "/v", "PackageFamilyName", "/d", "Distro_abc"]);
+        // An imported one has no package.
+        reg(&["add", &two, "/v", "DistributionName", "/d", "mine"]);
+        let found = packages(&key);
+        reg(&["delete", &format!(r"HKCU\{key}"), "/f"]);
+        assert_eq!(found.unwrap(), ["Distro_abc"]);
+        // This program is in no package.
+        assert!(!starts_linux(&open(std::process::id()).unwrap(), LINUX).unwrap());
+    }
+
+    #[test]
+    fn a_short_name_is_spelled_out() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cursor-agent folder").join("node.exe");
+        std::fs::create_dir(exe.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let (from, mut buf) = (wide(&exe).unwrap(), [0u16; 1024]);
+        // SAFETY: a NUL-terminated path; the buffer's length is passed alongside the pointer.
+        let n = unsafe { GetShortPathNameW(from.as_ptr(), buf.as_mut_ptr(), 1024) } as usize;
+        assert!(n > 0 && n < buf.len());
+        let short = without_verbatim(Path::new(&OsString::from_wide(&buf[..n])));
+        assert_eq!(
+            long_names(short.clone()).unwrap().canonicalize().unwrap(),
+            exe.canonicalize().unwrap()
+        );
+        let args = ["--exact", SLEEPER, "--ignored", "--nocapture"];
+        let (mut child, pid) = sleeper(Command::new(&short).args(args));
+        let seen = process(pid).unwrap().executable;
+        println!("{} runs as {}", short.display(), seen.display());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen.ends_with(r"cursor-agent folder\node.exe"), "{seen:?}");
+        // A disk can be set to make no short names: then there is nothing to spell out.
+        assert!(long_names(r"C:\GONE~1\x.exe".into()).is_err());
+        assert_eq!(
+            long_names(r"C:\gone\x.exe".into()).unwrap(),
+            Path::new(r"C:\gone\x.exe")
+        );
     }
 
     #[test]

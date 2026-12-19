@@ -29,24 +29,48 @@ Every field, limit and error below is read from the code.
 
 ### The pipe on Windows
 
-`%USERPROFILE%\.lightbulb\connect\sock`, or `%LIGHTBULB_CONNECT_HOME%\sock`, is a text file. It holds
-the name of the pipe and nothing else, not even a line end: `\\.\pipe\lightbulb-` and 32 digits of
-`0` to `9` and `a` to `f`. Open that name as a file or with Node's `net.connect(name)`; lines, requests
-and answers are the same as on a Unix socket.
+`%USERPROFILE%\.lightbulb\connect\sock`, or `%LIGHTBULB_CONNECT_HOME%\sock`, is a text file that only
+this Windows account can read. It holds two lines, with one `\n` between them and nothing after the
+second:
 
-- Read the file again at every connect. The name is new at each start of the service.
-- Open the name only when it has exactly that form. Any other text could name a file or another
-  computer.
-- No file, or no pipe of that name (Windows error 2, `ENOENT` in Node): the service is not running. It
-  removes the file when it stops, and leaves it behind when it crashes.
-- Error 231 (all pipe instances are busy): someone else connected at the same moment. Try again; the
-  `lightbulb` command does, every 50 ms for 2 seconds.
-- Only the Windows account that runs the service can open the pipe. Another account, an administrator's
-  included, gets error 5 (access denied), and so does every connection over the network, from the same
-  computer too (`\\localhost\pipe\...`).
-- The `lightbulb` command also checks that its own account owns the pipe before it sends anything.
-  Node cannot. What is left for an app that does not check: after a crash, another account on this
-  computer that learned the old name could make a pipe of that name and be sent what the app writes.
+1. the name of the pipe: `\\.\pipe\lightbulb-` and 32 digits of `0` to `9` and `a` to `f`;
+2. the proof: 32 such digits.
+
+Both are new at each start of the service. The service speaks first: on every connection its first
+line is exactly
+
+```
+{"event":"hello","proof":"<the proof>"}
+```
+
+It answers no request of yours and has no `id`. After it, lines, requests and answers are the same as
+on a Unix socket, but for closing (step 6). There is no such line on macOS and Linux.
+
+To connect from Node, every time:
+
+1. Read `sock`. No file: the service is not running.
+2. Check that the text has exactly the form above. Any other name could open a file or another
+   computer. If it has not, stop.
+3. `net.connect(name)`, and start a timer of 2 s for this step and the next together. Node's own wait
+   for a busy pipe is up to 30 s. `ENOENT`: the service is not running; it removes `sock` when it
+   stops, and leaves it behind when it crashes.
+4. Write nothing yet. Read up to the first `\n`, and compare that line with the one above, holding the
+   proof from `sock`. Another line, the end of the connection, or 2 s without a whole line: destroy the
+   connection, and take the service as not running.
+5. Write your requests. Keep what came after the first `\n`: it belongs to the next line.
+6. Do not call `end()` before you have read every answer you want. A Windows pipe cannot be closed
+   one way only: Node closes it whole about 50 ms after `end()`, and a later answer is lost.
+
+`tests/fixtures/pipe-client.mjs` does just this.
+
+Why the proof: only the account that runs the service can open its pipe. Another account, an
+administrator's included, gets error 5 (access denied), and so does every connection over the network,
+from the same computer too (`\\localhost\pipe\...`). But after a crash, another account could make a
+pipe of the old name. It cannot read `sock`, so it cannot greet with the proof, and a client that
+writes nothing before step 5 gives it nothing. Do not skip step 4: Node lets the other end of a pipe
+act as your account once it has read a byte from you, if that end may act for others at all, as
+Windows' services may. The `lightbulb` command checks the proof too, and that its own account owns the
+pipe.
 
 ### Errors
 

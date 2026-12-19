@@ -349,7 +349,8 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
 /// which hands it our input, can turn the accents of `María` into `?` or misread them (`MarÃ­a`):
 /// then it is the folder on disk that differs in nothing but those. `None` when there is none, or
 /// more than one, or when the system's `code_page` holds characters of two bytes: misread, one can
-/// take the plain letter after it along, and `客户单A` would pass for its neighbour `客户`.
+/// take the plain letter after it along, and `客户单A` would pass for its neighbour `客户`. A real
+/// folder whose name is exactly the garbled text is taken as given.
 fn on_disk(cwd: &str, code_page: u32) -> Option<String> {
     let cwd = match cwd.as_bytes() {
         [b'/', d, b':', ..] if d.is_ascii_alphabetic() => &cwd[1..],
@@ -397,6 +398,8 @@ fn loose(name: &str) -> String {
 }
 
 /// How long the hook waits for each capture write's answer: capture never slows the agent.
+/// Opening the connection is not in it: on Windows a service that stalls right then can hold that
+/// for up to 4 s (a free pipe, then its greeting).
 /// The daemon finishes a write it was not waited for.
 const CAPTURE_WAIT: Duration = Duration::from_millis(10);
 /// The one longer wait: a Stop's `capture.stop` that carries the session's `key` asks whether

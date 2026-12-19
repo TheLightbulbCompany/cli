@@ -2,7 +2,7 @@
 //! real program; that program must be the agent the hook was configured for.
 
 use crate::os::{self, Process};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
 pub enum CallerError {
@@ -155,8 +155,11 @@ pub(crate) fn ancestors_pinned(
             Ok(p) => p,
             Err(e) => return Some(Err(CallerError::Lookup(e.to_string()))),
         };
+        if is_wsl(&p.executable, os::WINDOWS) {
+            return Some(Err(CallerError::Lookup("started from Linux (WSL)".into())));
+        }
         if p.pid > 1 {
-            next = Some(os::parent_of(&p));
+            next = Some(os::parent_of(&p).and_then(above));
         }
         let agent = classify(&p.executable).is_some()
             || pinned
@@ -164,6 +167,25 @@ pub(crate) fn ancestors_pinned(
                 .is_some_and(|a| a.pid == p.pid && a.birth_micros == p.birth_micros);
         Some(Ok((p, agent)))
     })
+}
+
+/// The parent `os::parent_of` gave, unless the chain ends at an id that a later process has and
+/// that process is an agent: after a clock set back an agent looks later than what it started.
+fn above((parent, instead): (Process, Option<PathBuf>)) -> crate::Result<Process> {
+    match instead.as_deref().and_then(classify) {
+        Some(agent) => Err(format!("a later {agent} has its parent's id").into()),
+        None => Ok(parent),
+    }
+}
+
+/// Whether a Windows program carries over what Linux (WSL) starts: who asked is on that side,
+/// where nothing here can see whether it was an agent. (`os::process` refuses a distribution's own
+/// launcher, `ubuntu.exe`, which no name list can cover.)
+fn is_wsl(path: &Path, windows: bool) -> bool {
+    let (name, full) = names(path);
+    windows
+        && (matches!(&*name, "wsl" | "wslg" | "wslhost" | "wslrelay")
+            || full.ends_with("/system32/bash.exe"))
 }
 
 /// Whether `path` is Cursor: its CLI (`classify`) or the editor app and its helpers.
@@ -205,7 +227,6 @@ pub fn identify_in(agent: &str, ancestors: &[Process]) -> Result<Process, Caller
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn p(pid: u32, exe: &str) -> Process {
         Process {
@@ -358,6 +379,32 @@ mod tests {
     }
 
     #[test]
+    fn a_later_agent_with_the_parents_id_is_no_end() {
+        let end = || p(0, "");
+        assert!(above((end(), Some("/x/claude".into()))).is_err());
+        assert_eq!(above((end(), Some("/x/cargo".into()))).unwrap(), end());
+        assert_eq!(above((end(), None)).unwrap(), end());
+        assert_eq!(above((p(9, "/x/claude"), None)).unwrap().pid, 9);
+    }
+
+    #[test]
+    fn what_wsl_carries_over_is_no_persons() {
+        for path in [
+            r"C:\Program Files\WSL\wsl.exe",
+            r"C:\Program Files\WSL\wslg.exe",
+            r"C:\Windows\System32\wslhost.exe",
+            r"C:\WINDOWS\system32\bash.exe",
+        ] {
+            assert!(is_wsl(Path::new(path), true), "{path}");
+        }
+        assert!(!is_wsl(
+            Path::new(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            true
+        ));
+        assert!(!is_wsl(Path::new("/x/wsl"), false));
+    }
+
+    #[test]
     fn only_a_program_above_the_shells_is_a_person() {
         let step = |pid, exe| Ok((p(pid, exe), false));
         let failed = || Err(CallerError::Lookup("refused".into()));
@@ -444,5 +491,139 @@ mod tests {
     fn the_npm_claude_binary_is_claude() {
         let npm = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
         assert_eq!(classify(Path::new(npm)), Some("claude"));
+    }
+}
+
+/// Git Bash, which Claude Code uses on Windows: its programs replace each other without `exec`,
+/// so a Windows parent can be gone while the agent above it still runs.
+#[cfg(all(test, windows))]
+mod git_bash {
+    use super::*;
+    use crate::daemon::net_ops::person_only;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const GIT: &str = r"C:\Program Files\Git";
+
+    #[test]
+    #[ignore = "a helper the tests below run as an agent: runs LB_BASH in Git Bash"]
+    fn runs_bash() {
+        let _ = Command::new(format!(r"{GIT}\bin\bash.exe"))
+            .args(["-c", &std::env::var("LB_BASH").unwrap()])
+            .status();
+    }
+
+    #[test]
+    #[ignore = "a helper the tests below run: writes its pid to LB_PID, sleeps"]
+    fn sleeper() {
+        let to = PathBuf::from(std::env::var("LB_PID").unwrap());
+        std::fs::write(to.with_extension("new"), std::process::id().to_string()).unwrap();
+        std::fs::rename(to.with_extension("new"), &to).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// The command line of the ignored test `name` of this binary, for bash.
+    fn helper(name: &str) -> String {
+        let me = std::env::current_exe().unwrap();
+        let me = me.display().to_string().replace('\\', "/");
+        format!("'{me}' --exact agents::caller::git_bash::{name} --ignored --nocapture")
+    }
+
+    /// Starts `c`, which somewhere starts `sleeper`; whether that passes as a person, and its
+    /// whole chain with Git's own table of its processes.
+    fn asked(c: &mut Command, dir: &Path) -> (bool, String) {
+        let file = dir.join("pid");
+        let _ = std::fs::remove_file(&file);
+        let mut top = c.env("LB_PID", &file).spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let pid: u32 = loop {
+            if let Ok(t) = std::fs::read_to_string(&file) {
+                break t.parse().unwrap();
+            }
+            assert!(Instant::now() < until, "{c:?} started no sleeper");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let person = person_only(pid);
+        let mut said = String::new();
+        for step in ancestors_from(pid) {
+            said += &match step {
+                Ok((p, agent)) => format!(
+                    "  {} {} {} agent={agent}\n",
+                    p.pid,
+                    p.executable.display(),
+                    p.birth_micros
+                ),
+                Err(e) => format!("  {e:?}\n"),
+            };
+        }
+        let ps = Command::new(format!(r"{GIT}\usr\bin\ps.exe"))
+            .arg("-a")
+            .output();
+        said += &String::from_utf8_lossy(&ps.unwrap().stdout);
+        for pid in [pid, top.id()] {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
+        top.wait().unwrap();
+        (person, said)
+    }
+
+    /// `asked` of the bash command `line`, run by a program called `name`.
+    fn under(name: &str, line: &str) -> (bool, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(name);
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        std::fs::write(dir.path().join("x.sh"), helper("sleeper") + "\necho end\n").unwrap();
+        let mut c = Command::new(&exe);
+        c.args(["--exact", "agents::caller::git_bash::runs_bash"])
+            .args(["--ignored", "--nocapture"])
+            .env("LB_BASH", line)
+            .current_dir(dir.path());
+        asked(&mut c, dir.path())
+    }
+
+    fn forms() -> Vec<String> {
+        let s = helper("sleeper");
+        vec![
+            s.clone(),
+            format!("eval \"{s}\" < /dev/null && pwd -P"),
+            "bash x.sh".into(),
+            "bash x.sh; echo end".into(),
+            format!("env A=1 {s}"),
+            format!("timeout 10 {s}"),
+            format!("env A=1 timeout 10 bash -c \"{s}; echo end\""),
+            format!("({s}) | cat"),
+            format!("nohup {s}"),
+            format!("exec {s}"),
+        ]
+    }
+
+    #[test]
+    fn an_agent_in_git_bash_is_no_person() {
+        let mut passed = vec![];
+        for line in forms() {
+            let (person, chain) = under("claude.exe", &line);
+            println!("claude.exe: {line}\n person={person}\n{chain}");
+            if person {
+                passed.push(line);
+            }
+        }
+        assert!(passed.is_empty(), "these pass as a person: {passed:#?}");
+    }
+
+    /// What that costs a person: Git Bash's own window, and a shell started by a shell.
+    #[test]
+    fn a_person_in_git_bash() {
+        let line = helper("sleeper");
+        let (person, chain) = under("terminal.exe", &line);
+        assert!(person, "{chain}");
+        let (person, chain) = under("terminal.exe", "bash x.sh; echo end");
+        assert!(!person, "{chain}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Command::new(format!(r"{GIT}\usr\bin\mintty.exe"));
+        c.args(["-e", "/usr/bin/bash", "-l", "-c", &(line + "; echo end")]);
+        let (person, chain) = asked(&mut c, dir.path());
+        assert!(!person, "{chain}");
     }
 }
