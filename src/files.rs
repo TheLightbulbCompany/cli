@@ -2,7 +2,7 @@
 //! `result`. A person stages them (`stage`, by sha256, 0600 in `<state>/files/`); the envelope
 //! carries refs (`FileRef::wire`); the receiving computer fetches them once the message is
 //! stored (`spark::release`, `fetch`), each on its own stream of the member connection; the
-//! reader's `inbox` hands them over (`hand_over`). Never opened or run here.
+//! reader's `inbox` hands them over (`deliver_all`). Never opened or run here.
 
 use crate::daemon::Daemon;
 use crate::net::frames::{self, Frame};
@@ -80,9 +80,14 @@ fn name_ok(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control() || format(c))
 }
 
-/// `<state>/files`, created 0700.
+/// `<state>/files` (there once `create_dir` made it).
 pub fn dir(state: &Path) -> PathBuf {
-    let d = state.join("files");
+    state.join("files")
+}
+
+/// `dir`, created 0700: before anything is written to it.
+fn create_dir(state: &Path) -> PathBuf {
+    let d = dir(state);
     if std::fs::create_dir_all(&d).is_ok() {
         let _ = std::fs::set_permissions(&d, Permissions::from_mode(0o700));
     }
@@ -121,7 +126,7 @@ pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
     if !ok(&src.metadata()?) {
         return Err("not a regular file within the size cap".into());
     }
-    let d = dir(state);
+    let d = create_dir(state);
     let tmp = d.join(format!("{}.tmp", ulid::Ulid::generate()));
     let copied = (|| -> Result<FileRef> {
         let mut out = OpenOptions::new()
@@ -248,8 +253,9 @@ pub fn have(state: &Path, f: &FileRef) -> bool {
 }
 
 /// Message `m`'s files for its reader, `[{sha256, name, size, path}]`: `deliver_all`, then,
-/// when every file was delivered into `files_to`, `drop_copies`.
-pub fn hand_over(
+/// when every file was delivered into `files_to`, `drop_copies` (as `ipc::inbox` does).
+#[cfg(test)]
+fn hand_over(
     store: &Store,
     state: &Path,
     m: &Message,
@@ -262,7 +268,7 @@ pub fn hand_over(
     Ok(out)
 }
 
-/// The copying half of `hand_over`, with no store (run it off the async threads): `m`'s files,
+/// Message `m`'s files for its reader, with no store (run it off the async threads):
 /// `[{sha256, name, size, path}]`, and whether every one was delivered into `files_to`. With
 /// `files_to` (an existing directory), each is written to `<files_to>/<name>` (`<stem>
 /// (n).<ext>` while that is taken; never through a symlink) and quarantined on macOS; one that
@@ -415,7 +421,12 @@ fn shared(store: &Store, id: &str, sha: &str) -> Result<bool> {
 pub fn gc(store: &Store, state: &Path, now: i64) -> Result<usize> {
     let since = now - mail::HOLD_S as i64;
     let mut gone = 0;
-    for e in std::fs::read_dir(dir(state))? {
+    let entries = match std::fs::read_dir(dir(state)) {
+        // No file was ever staged or fetched here.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        r => r?,
+    };
+    for e in entries {
         let e = e?;
         let name = e.file_name();
         let Some(stem) = name.to_str().map(|n| n.split('.').next().unwrap_or(n)) else {
@@ -598,7 +609,7 @@ pub async fn fetch(d: &Arc<Daemon>, member_key: &str, f: &FileRef) -> Result<()>
         return Ok(());
     }
     let conn = d.peers.conn_of(member_key).ok_or("not connected")?;
-    let part = dir(&d.dir).join(part_name(&f.sha256, net::short(member_key)));
+    let part = create_dir(&d.dir).join(part_name(&f.sha256, net::short(member_key)));
     let mut offset = std::fs::symlink_metadata(&part).map_or(0, |m| m.len());
     if offset > f.size {
         std::fs::remove_file(&part)?;
@@ -636,19 +647,21 @@ pub fn unreleased(store: &Store, id: &str) -> Result<bool> {
     )?)
 }
 
-/// The teammates' messages still waiting for their files, by id.
-pub fn pending(store: &Store) -> Result<Vec<String>> {
+/// The messages to this computer's Spark (`to`) stored and not yet released, by id: those still
+/// waiting for their files, and any a stop caught between the two.
+fn pending(store: &Store, to: &str) -> Result<Vec<String>> {
     let mut stmt = store.conn().prepare(&format!(
-        "SELECT m.id FROM messages m WHERE m.files IS NOT NULL AND m.origin LIKE 'net:%' \
-         AND {UNRELEASED} ORDER BY m.rowid"
+        "SELECT m.id FROM messages m WHERE m.to_key = ?1 AND {UNRELEASED} ORDER BY m.rowid"
     ))?;
-    let ids = stmt.query_map([], |r| r.get(0))?;
+    let ids = stmt.query_map([to], |r| r.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
-/// At the daemon's start: goes on fetching for every message still waiting (`pending`).
+/// At the daemon's start: releases, or goes on fetching for, every message still waiting
+/// (`pending`).
 pub fn resume(d: &Arc<Daemon>) {
-    let ids = pending(&d.store.lock().unwrap());
+    let to = format!("{}/{}", d.identity.short, crate::spark::ADDRESS);
+    let ids = pending(&d.store.lock().unwrap(), &to);
     match ids {
         Ok(ids) => ids.iter().for_each(|id| crate::spark::release(d, id)),
         Err(e) => eprintln!("files: resume: {e}"),
@@ -662,6 +675,7 @@ mod tests {
     fn setup() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("state.db")).unwrap();
+        create_dir(d.path());
         (d, s)
     }
 
@@ -1187,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_lists_released_messages_waiting_for_files() {
+    fn pending_lists_what_is_stored_and_not_released() {
         let (_d, s) = setup();
         let f = ok_ref();
         let to = "aaaaaaaaaaaa/spark";
@@ -1200,7 +1214,7 @@ mod tests {
         s.put_mailbox(to, &placed.id, 1, i64::MAX).unwrap();
         from_net(&s, &put(&s, "taken", to, &[&f], 1), mail::State::Delivered);
         put(&s, "mine", "bbbbbbbbbbbb/spark", &[&f], 1);
-        assert_eq!(pending(&s).unwrap(), ["waiting"]);
+        assert_eq!(pending(&s, to).unwrap(), ["waiting", "no-files"]);
     }
 
     #[test]

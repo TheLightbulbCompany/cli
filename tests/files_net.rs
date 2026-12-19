@@ -248,6 +248,42 @@ async fn three_wrong_copies_of_a_file_end_its_message() {
     until(10, "the third copy", || stored(&a, b"one").exists());
 }
 
+/// A result whose file never comes right still brings its text, and the files that did come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_wrong_copies_of_a_results_file_leave_its_text() {
+    let (a, who) = alone();
+    let (mut p, _ep) = common::played(&who, &a).await;
+    let to = format!("{}/spark", who.short);
+    let r = person(
+        &a,
+        json!({"id":1,"op":"send","from":"spark","to":to,"kind":"assign","text":"x",
+        "done_when":"y","request_id":"r1"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let asked = p.recv_where(|f| matches!(f, Frame::Envelope { .. })).await;
+    let Frame::Envelope { id: ask, .. } = asked else {
+        unreachable!()
+    };
+    let (one, two) = (file(b"one", 3), file(b"two", 3));
+    let id = common::ulid();
+    let env = json!({"t":"envelope","id":id,"request_id":id,"kind":"result","from":to,
+        "to":spark(&a),"reply_to":ask,"thread":ask,"hops":1,"body":"Thursday",
+        "files":[one.wire(), two.wire()],"sent_at":common::now_s(),"meta":{"status":"done"}});
+    p.send_raw(&env).await;
+    assert_eq!(p.ack(&id).await.0, "stored");
+    for _ in 0..3 {
+        answer(&p, head(3), b"bad").await;
+    }
+    answer(&p, head(3), b"two").await;
+    let m = take_spark(&a);
+    assert_eq!(
+        (&m["kind"], &m["text"]),
+        (&json!("result"), &json!("Thursday"))
+    );
+    assert!(m["files"][0]["path"].is_null(), "{m}");
+    assert!(m["files"][1]["path"].is_string(), "{m}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_during_a_fetch_stops_the_rest() {
     let (a, who) = alone();

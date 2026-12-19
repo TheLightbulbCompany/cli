@@ -584,7 +584,8 @@ pub fn receipt(request_id: &str, from: Option<String>, as_json: bool) -> Result<
 }
 
 /// `folder <path> on|off`: whether the sessions under `path` are shown to teammates
-/// (`folders_off` in `config.toml`, canonical as presence compares them), then `reload`.
+/// (`folders_off` in `config.toml`, canonical as presence compares them), then `reload`. A
+/// person's only, as `reload` is: an agent is refused before anything is written.
 /// A folder that does not exist cannot be turned off; one turned off before it went away can
 /// still be turned on (`presence::canonical` resolves it through its existing parent). `on` for
 /// a folder that was not off says so and exits 1.
@@ -606,13 +607,15 @@ pub fn folder(path: &str, on: bool) -> Result<i32> {
     if !on {
         off.push(p);
     }
+    let mut conn = connect()?;
+    require_person()?;
     let list: toml_edit::Array = off
         .iter()
         .map(|o| o.to_string_lossy().into_owned())
         .collect();
     // Not locked: the write is atomic, and one person's concurrent `folder` calls are not a case.
     crate::config::Config::set(&dir, "folders_off", &list.to_string())?;
-    let r = connect()?.call("reload", json!({}))?;
+    let r = conn.call("reload", json!({}))?;
     if r["ok"] != true {
         let code = r["error"].as_str().unwrap_or("failed");
         eprintln!("Saved to config.toml, but the background service did not reload: {code}");

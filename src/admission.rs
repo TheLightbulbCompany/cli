@@ -439,7 +439,7 @@ async fn person_confirms(d: &Daemon, t: Option<&Ticket>) -> Result<(), &'static 
     });
     let text = format!(
         "An agent on this computer asked to join a team{by}. Teammates there will see your \
-         sessions' names, folders and status."
+         sessions' names, folders and status, and their Spark can ask yours to do things."
     );
     let (waiter, answer) = tokio::sync::oneshot::channel();
     *d.join_confirm.lock().unwrap() = Some(waiter);

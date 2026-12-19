@@ -100,7 +100,7 @@ the relay: a command run from an agent's shell or tools is refused. It does not 
 that you run yourself as your own user.
 
 On macOS an agent's join first asks the person in a native dialog on this computer, before anything is dialed: `An agent on this computer asked to join a team, invited by computer <key>. Teammates
-there will see your sessions' names, folders and status.`, with Join and Don't join. Don't join is
+there will see your sessions' names, folders and status, and their Spark can ask yours to do things.`, with Join and Don't join. Don't join is
 the default, and it gives up after 10 minutes as a no. With no dialog
 (over SSH, say) the join is refused, and the person runs `lightbulb join` in their own terminal. A
 person's terminal and an agent's join off macOS are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
@@ -111,7 +111,8 @@ on this computer (`lightbulb held`, `approve H<n>`). That request is answered by
 once per member: Always allow or refuse, and revocable with `lightbulb workers policy`. An
 envelope that carries an A2A body is refused `unsupported`.
 
-Joining the team is the only grant for Spark. Any member may ask any teammate's Spark to do
+Teammates see your sessions' names, folders and status, and their Spark can ask your Spark to do
+things. Joining the team is the only grant for that. Any member may ask any teammate's Spark to do
 something (an `assign` to `<member>/spark`), and nothing in Lightbulb holds, declines or asks
 about it. The receiving Spark treats the request as the asker's words and applies its own
 person's settings and approvals before it acts. Files that arrive with a request are stored
@@ -174,7 +175,8 @@ wrote it.
 Two limits stop agents from messaging each other forever:
 
 - **Rate:** at most 12 messages in 10 minutes from one sender to one session. Your computer
-  counts what it sends, and the receiving computer counts what it gets from each person.
+  counts what it sends, and the receiving computer counts what it gets from each person. The first
+  result of an assignment, and its asker's first cancel, always pass.
 - **Hops:** each agent reply in a chain counts one hop. A message a person types is hop 0. A
   message at hop 20 is refused, so 19 agent replies get through. A person must speak to start a
   new chain.

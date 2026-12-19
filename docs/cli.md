@@ -311,7 +311,8 @@ lightbulb folder <PATH> <STATE>
 
 `--help`: Show (`on`) or hide (`off`) the sessions under a folder from your teammates.
 
-`off` hides the sessions under `<PATH>` from teammates; `on` shows them again.
+`off` hides the sessions under `<PATH>` from teammates; `on` shows them again. Run it from your own
+terminal: an agent is refused and nothing changes.
 
 ### relay
 

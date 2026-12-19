@@ -91,7 +91,11 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), conns.join_all()).await;
 }
 
-async fn connection(stream: UnixStream, mut events: Receiver<Value>, daemon: Arc<Daemon>) {
+pub(super) async fn connection(
+    stream: UnixStream,
+    mut events: Receiver<Value>,
+    daemon: Arc<Daemon>,
+) {
     // `None` when the OS will not say: person-only ops then refuse.
     let peer_pid = crate::os::peer_pid(stream.as_raw_fd()).ok();
     let (read, mut write) = stream.into_split();
@@ -353,9 +357,12 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             crate::admission::join(id, body, daemon, agent).await
         }
         // `mark_read {key}` -> `{}`: `key`'s session took a step (an MCP tool call), so the mail
-        // delivered to it before now has been seen.
+        // delivered to it before now has been seen. Only a peer that `owns` the key may say so.
         "mark_read" => match body["key"].as_str() {
             Some(key) => {
+                if let Some(r) = deny_unless_owns(id, daemon, caller, None, key) {
+                    return r;
+                }
                 match mail::mark_read_for(&daemon.store.lock().unwrap(), &Key(key.into()), now()) {
                     Ok(()) => {
                         daemon.peers.outbox.notify_one();
@@ -1073,7 +1080,7 @@ pub(crate) fn owns(daemon: &Daemon, caller: Caller, key: &str) -> crate::Result<
     if member != daemon.identity.short {
         return Ok(false);
     }
-    if rest == "terminal" || rest == "spark" {
+    if rest == "terminal" || rest == spark::ADDRESS {
         return Ok(caller.is_person());
     }
     if sessions::valid_name(rest) {
@@ -2280,59 +2287,68 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
         .collect()
 }
 
-/// Adds `files` (`files::hand_over`) to the record of each of `taken` that has any: copied
-/// off the async threads and outside the store lock (`files::deliver_all`), then, for a message
-/// whose every file was delivered, the store copies no one else needs go under a short lock.
-/// A file that fails keeps its store path, so taken mail is never lost.
-async fn hand_over(
+/// The files of each of `messages` that has any, for its reader (`files::deliver_all`), by message
+/// id: copied off the async threads and outside the store lock. `None` when the copying was
+/// stopped.
+async fn copy_files(
     daemon: &Daemon,
-    taken: &[store::Message],
-    records: &mut [Value],
+    messages: &[store::Message],
     files_to: Option<&std::path::Path>,
-) {
-    let with: Vec<store::Message> = taken
-        .iter()
-        .filter(|m| !m.files.is_empty())
-        .cloned()
-        .collect();
+) -> Option<HashMap<String, (Vec<Value>, bool)>> {
+    let mut with = messages.to_vec();
+    with.retain(|m| !m.files.is_empty());
     if with.is_empty() {
-        return;
+        return Some(HashMap::new());
     }
-    let (state, to) = (
-        daemon.dir.clone(),
-        files_to.map(std::path::Path::to_path_buf),
-    );
-    let copied = tokio::task::spawn_blocking(move || {
-        let done: Vec<_> = with
-            .iter()
-            .map(|m| files::deliver_all(&state, m, to.as_deref()))
-            .collect();
-        (with, done)
+    let state = daemon.dir.clone();
+    let to = files_to.map(std::path::Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        with.into_iter()
+            .map(|m| {
+                let copied = files::deliver_all(&state, &m, to.as_deref());
+                (m.id, copied)
+            })
+            .collect()
     })
-    .await;
-    let Ok((with, done)) = copied else {
-        return eprintln!("ipc: hand over: the copy task failed");
-    };
-    {
-        let (delivered, not): (Vec<_>, Vec<_>) =
-            with.iter().zip(&done).partition(|(_, (_, all))| *all);
-        let not: Vec<_> = not.into_iter().map(|(m, _)| m).collect();
-        let store = daemon.store.lock().unwrap();
-        for (m, _) in delivered {
-            if let Err(e) = files::drop_copies(&store, &daemon.dir, m, &not) {
-                eprintln!("ipc: hand over {}: {e}", m.id);
-            }
+    .await
+    .ok()
+}
+
+/// Takes `messages` from `key`'s mailbox, then drops the store copies of those whose every file
+/// was `copied` into the reader's folder (`files::drop_copies`); those taken.
+fn take_copied(
+    daemon: &Daemon,
+    key: &Key,
+    messages: &[store::Message],
+    copied: &HashMap<String, (Vec<Value>, bool)>,
+) -> crate::Result<Vec<store::Message>> {
+    let store = daemon.store.lock().unwrap();
+    let taken = mail::take_these(&store, key, messages, now())?;
+    let (delivered, not): (Vec<_>, Vec<_>) = (taken.iter().filter(|m| !m.files.is_empty()))
+        .partition(|m| copied.get(&m.id).is_some_and(|(_, all)| *all));
+    for m in delivered {
+        if let Err(e) = files::drop_copies(&store, &daemon.dir, m, &not) {
+            eprintln!("ipc: hand over {}: {e}", m.id);
         }
     }
-    let mut by_id: HashMap<&str, Vec<Value>> = with
-        .iter()
-        .zip(done)
-        .map(|(m, (v, _))| (m.id.as_str(), v))
-        .collect();
-    for (m, r) in taken.iter().zip(records) {
-        if let Some(v) = by_id.remove(m.id.as_str()) {
-            r["files"] = v.into();
+    Ok(taken)
+}
+
+/// Whether `peer` hung up, without waiting. Bytes it sent meanwhile (its next request) stay
+/// buffered, and end the `watch`.
+async fn hung_up(peer: &mut Lines<BufReader<OwnedReadHalf>>, watch: &mut bool) -> bool {
+    if !*watch {
+        return false;
+    }
+    // A turn for the runtime, so it has seen a hang-up from before now.
+    tokio::task::yield_now().await;
+    tokio::select! {
+        biased;
+        buf = peer.get_mut().fill_buf() => {
+            *watch = false;
+            !matches!(buf, Ok(b) if !b.is_empty())
         }
+        () = std::future::ready(()) => false,
     }
 }
 
@@ -2386,8 +2402,9 @@ async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Cal
 
 /// `inbox {key, wait_secs?, files_to?}` -> `{messages}` (`records`): takes (and so delivers) what
 /// waits for `key`; with `wait_secs` (at most 600) it first waits for something to arrive. A
-/// message with files gains `files` (`files::hand_over`, into `files_to`, an absolute path to an
-/// existing directory, else left in the store). Only
+/// message with files gains `files` (`files::deliver_all`, into `files_to`, an absolute path to an
+/// existing directory, else left in the store): copied before anything is taken, so a stop or a
+/// peer that hangs up meanwhile leaves the mail for the next call, under the same ids. Only
 /// the peer that `owns` the key (a `caller`, if sent, in the peer's chain) may take it
 /// (`bad_request`, reason `not_owner`, otherwise).
 async fn inbox(
@@ -2422,8 +2439,8 @@ async fn inbox(
             _ => return Response::err(id, BAD_REQUEST),
         },
     };
-    // A name (`listen --as`) holds a row (no process, no folder) while it is in use here, so
-    // it is kept a day after.
+    // A name (`listen --as`, `spark`) holds a row (no process, no folder) from its first read,
+    // until `end`: with no process to watch, nothing else ends it.
     let short = &daemon.identity.short;
     if let frame::Sender::Name(_) = frame::Sender::of(short, &key.0) {
         if sessions::member_of(&key.0) == Some(short.as_str())
@@ -2450,15 +2467,8 @@ async fn inbox(
         };
         // Look at the peer once more, without waiting: one that hung up as the mail arrived
         // (both ready in the same wakeup) must not have mail taken for it.
-        if watch_peer {
-            tokio::select! {
-                biased;
-                buf = peer.get_mut().fill_buf() => match buf {
-                    Ok(b) if !b.is_empty() => watch_peer = false,
-                    _ => return Response::ok(id, json!({ "messages": [] })),
-                },
-                () = std::future::ready(()) => {}
-            }
+        if hung_up(peer, &mut watch_peer).await {
+            return Response::ok(id, json!({ "messages": [] }));
         }
         // The asker's own lapsed assignments close here, so a waiting asker needs no tick.
         let lapsed = mail::expire_assignments(&daemon.store.lock().unwrap(), short, now());
@@ -2466,17 +2476,36 @@ async fn inbox(
             Err(e) => eprintln!("ipc: expire assignments: {e}"),
             Ok(woken) => woken.iter().for_each(|(k, _)| stored(daemon, k)),
         }
-        let taken = mail::take(&daemon.store.lock().unwrap(), &key, now());
-        match taken {
-            Err(_) => return Response::err(id, INTERNAL),
-            Ok(m) if !m.is_empty() => {
-                // Their `delivered` goes to the senders now (`Net::flush_loop`).
-                daemon.peers.outbox.notify_one();
-                let mut messages = records(daemon, &m);
-                hand_over(daemon, &m, &mut messages, files_to).await;
-                return Response::ok(id, json!({ "messages": messages }));
+        let waiting = mail::waiting(&daemon.store.lock().unwrap(), &key, now());
+        let Ok(waiting) = waiting else {
+            return Response::err(id, INTERNAL);
+        };
+        if !waiting.is_empty() {
+            let records = records(daemon, &waiting);
+            // Still under the key's lock: no other reader copies or takes them meanwhile.
+            let Some(mut copied) = copy_files(daemon, &waiting, files_to).await else {
+                return Response::err(id, INTERNAL);
+            };
+            if hung_up(peer, &mut watch_peer).await {
+                return Response::ok(id, json!({ "messages": [] }));
             }
-            Ok(_) => {}
+            let Ok(taken) = take_copied(daemon, &key, &waiting, &copied) else {
+                return Response::err(id, INTERNAL);
+            };
+            // Their `delivered` goes to the senders now (`Net::flush_loop`).
+            daemon.peers.outbox.notify_one();
+            let messages: Vec<Value> = waiting
+                .iter()
+                .zip(records)
+                .filter(|(m, _)| taken.iter().any(|t| t.id == m.id))
+                .map(|(m, mut r)| {
+                    if let Some((files, _)) = copied.remove(&m.id) {
+                        r["files"] = files.into();
+                    }
+                    r
+                })
+                .collect();
+            return Response::ok(id, json!({ "messages": messages }));
         }
         drop(held);
         // Wake on mail, the deadline, shutdown (so this connection can say goodbye), or the

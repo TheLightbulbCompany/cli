@@ -613,20 +613,31 @@ fn answers_assign(m: &Message, to: &str) -> bool {
     m.kind == "assign" && (m.to_key == to || Some(&m.to_key) == new_key_of(to).as_ref())
 }
 
-/// Whether `kind` from `from` to `to` is the first terminal answer to an assign: exempt from the
-/// rate limit, or progress lines could crowd the result out (a plain message answering an assign
-/// becomes its result before this is asked; a peer's plain message never does). Once a result exists, further answers count like any message.
-fn is_final_answer(
+/// Whether `kind` from `from` to `to`, answering `parent`, is exempt from the rate limit: the
+/// first result of an assign (progress lines could crowd it out; a plain message answering one is
+/// its result before this is asked, a peer's never is), and its asker's first cancel (a stop must
+/// get through, however much was said). One of each, so neither can loop; later ones count.
+fn rate_exempt(
     store: &Store,
     kind: &str,
     parent: Option<&Message>,
     from: &str,
     to: &str,
 ) -> Result<bool> {
-    let Some(p) = parent.filter(|_| kind == "result") else {
+    let Some(p) = parent else {
         return Ok(false);
     };
-    Ok(answers_assign(p, from) && p.from_key == to && store.result_of(&p.id)?.is_none())
+    let first = match kind {
+        "result" => answers_assign(p, from) && p.from_key == to,
+        "cancel" => p.kind == "assign" && p.from_key == from && p.to_key == to,
+        _ => false,
+    };
+    Ok(first
+        && !store.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE kind = ?1 AND reply_to = ?2)",
+            [kind, &p.id],
+            |r| r.get::<_, bool>(0),
+        )?)
 }
 
 /// `<m>/<p>:<conv>` as the address a worker for it was asked at: `<m>/<p>:new`.
@@ -837,29 +848,6 @@ pub fn prepare(
         return refused("too_long");
     }
     let since = now.saturating_sub(LOOP_WINDOW_S) as i64;
-    // What `kind` becomes below: a plain message answering an assign is its result.
-    let answer_kind = match parent.as_ref() {
-        Some(p) if kind == "message" && answers_assign(p, &from.0) && p.from_key == to.0 => {
-            "result"
-        }
-        _ => kind,
-    };
-    let recent: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE from_key = ?1 AND to_key = ?2 AND sent_at > ?3",
-        params![from.0, to.0, since],
-        |r| r.get(0),
-    )?;
-    if loop_refused(recent as usize)
-        && !is_final_answer(store, answer_kind, parent.as_ref(), &from.0, &to.0)?
-    {
-        return looped(RATE);
-    }
-
-    // Only an assignment (taken or refused where the worker would run) and its cancel go to
-    // a fresh worker's address.
-    if is_new_worker(&to.0) && !matches!(kind, "assign" | "cancel") {
-        return refused("no_worker");
-    }
     // A plain message answering an assignment addressed to `from`, sent back to its asker, is
     // its result.
     let mut kind = kind;
@@ -870,6 +858,21 @@ pub fn prepare(
     {
         kind = "result";
         meta.status.get_or_insert_with(|| "done".into());
+    }
+    let recent: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE from_key = ?1 AND to_key = ?2 AND sent_at > ?3",
+        params![from.0, to.0, since],
+        |r| r.get(0),
+    )?;
+    if loop_refused(recent as usize) && !rate_exempt(store, kind, parent.as_ref(), &from.0, &to.0)?
+    {
+        return looped(RATE);
+    }
+
+    // Only an assignment (taken or refused where the worker would run) and its cancel go to
+    // a fresh worker's address.
+    if is_new_worker(&to.0) && !matches!(kind, "assign" | "cancel") {
+        return refused("no_worker");
     }
     if let Err(reason) = check_kind(kind, &meta, parent.as_ref(), &from.0, &to.0) {
         return refused(reason);
@@ -1176,7 +1179,7 @@ pub fn receive(
         |(_, origin): &(String, String)| origin.strip_prefix("net:") == Some(peer.short.as_str());
     let recent = store.net_mail_to(to, since)?;
     if loop_refused(recent.iter().filter(|r| same_member(r)).count())
-        && !is_final_answer(store, kind, parent.as_ref(), from, to)?
+        && !rate_exempt(store, kind, parent.as_ref(), from, to)?
     {
         return looped(RATE);
     }
@@ -1281,13 +1284,16 @@ pub fn untold(store: &Store) -> Result<Vec<(String, Frame)>> {
 }
 
 /// The messages waiting for `to`, oldest first; each becomes `delivered` and leaves the mailbox.
-pub fn take(store: &Store, to: &Key, now: u64) -> Result<Vec<Message>> {
-    take_where(store, to, None, now)
+#[cfg(test)]
+pub(crate) fn take(store: &Store, to: &Key, now: u64) -> Result<Vec<Message>> {
+    take_these(store, to, &waiting(store, to, now)?, now)
 }
 
-/// `take` for the one message `message_id`; `None` when it no longer waits.
+/// Takes the one message `message_id` waiting for `to` (`take_these`); `None` when it no longer
+/// waits.
 pub fn take_one(store: &Store, to: &Key, message_id: &str, now: u64) -> Result<Option<Message>> {
-    Ok(take_where(store, to, Some(message_id), now)?.pop())
+    let m = store.message(message_id)?;
+    Ok(take_these(store, to, m.as_slice(), now)?.pop())
 }
 
 /// The messages waiting for `to`, oldest first, left where they are.
@@ -1382,34 +1388,21 @@ pub fn waiting_keys(store: &Store, now: u64) -> Result<Vec<String>> {
     Ok(keys.collect::<rusqlite::Result<_>>()?)
 }
 
-fn take_where(store: &Store, to: &Key, only: Option<&str>, now: u64) -> Result<Vec<Message>> {
-    let conn = store.conn();
-    let tx = conn.unchecked_transaction()?;
-    let rows: Vec<(i64, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, message_id FROM mailbox WHERE to_key = ?1 AND expires_at >= ?2 \
-             AND (?3 IS NULL OR message_id = ?3) ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![to.0, now as i64, only], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+/// Those of `messages` still waiting for `to`, in one transaction: each becomes `delivered` and
+/// leaves the mailbox.
+pub fn take_these(store: &Store, to: &Key, messages: &[Message], now: u64) -> Result<Vec<Message>> {
+    let tx = store.conn().unchecked_transaction()?;
     let mut out = vec![];
-    for (row_id, message_id) in rows {
-        if let Some(m) = store.message(&message_id)? {
-            advance(
-                &tx,
-                &m.from_key,
-                &m.request_id,
-                State::Delivered,
-                None,
-                None,
-                now,
-            )?;
-            out.push(m);
+    for m in messages {
+        let waited = tx.execute(
+            "DELETE FROM mailbox WHERE to_key = ?1 AND message_id = ?2 AND expires_at >= ?3",
+            params![to.0, m.id, now as i64],
+        )?;
+        if waited > 0 {
+            let (from, delivered) = (&m.from_key, State::Delivered);
+            advance(&tx, from, &m.request_id, delivered, None, None, now)?;
+            out.push(m.clone());
         }
-        tx.execute("DELETE FROM mailbox WHERE id = ?1", [row_id])?;
     }
     tx.commit()?;
     Ok(out)
@@ -3061,7 +3054,6 @@ mod tests {
         assert_eq!(got.state, State::Stored);
     }
 
-    /// A cancel must target the session its assignment targeted.
     /// An answer's state and `limit`.
     type Seen = (State, Option<String>);
 
@@ -3114,6 +3106,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_peer_gets_the_first_cancel_of_its_assign_past_the_rate_limit() {
+        let (_d, s) = setup();
+        let (peer, roster, _) = peer_mail("m/claude:2", "x");
+        let send = |rid: &str, kind: &str, parent: Option<&String>| {
+            let meta = match kind {
+                "assign" => terms("y", 1060),
+                _ => Meta::default(),
+            };
+            let mut env = peer_env("p/codex:a", "m/claude:2", rid, kind, meta);
+            let Frame::Envelope { id, reply_to, .. } = &mut env else {
+                unreachable!()
+            };
+            *reply_to = parent.cloned();
+            let id = id.clone();
+            let got = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (id, got.state, got.limit)
+        };
+        let ids: Vec<String> = (0..12)
+            .map(|i| send(&format!("r{i}"), "assign", None).0)
+            .collect();
+        assert_eq!(send("r12", "assign", None).1, State::Refused);
+        assert_eq!(send("c1", "cancel", Some(&ids[0])).1, State::Stored);
+        let (_, state, limit) = send("c2", "cancel", Some(&ids[0]));
+        assert_eq!((state, limit.as_deref()), (State::Refused, Some(RATE)));
+        // Another ask has its own.
+        assert_eq!(send("c3", "cancel", Some(&ids[1])).1, State::Stored);
+    }
+
+    /// A cancel must target the session its assignment targeted.
     #[test]
     fn receive_refuses_a_cancel_to_another_session_than_its_assigns() {
         let (_d, s) = setup();

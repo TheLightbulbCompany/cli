@@ -136,3 +136,17 @@ fn register_naming_a_live_process_that_is_not_the_peers_is_refused() {
         "conversation":"mine","pid":me.pid,"birth_micros":me.birth_micros,"cwd":"/tmp","title":"t"}}));
     assert_eq!(r["key"], mine.as_str(), "{r}");
 }
+
+#[test]
+fn mark_read_for_anothers_session_is_not_owner() {
+    let e = Env::pinned();
+    e.daemon(false, "", &[]);
+    let (_sleep, other_key, _) = other(&e);
+    let spark = format!("{}/spark", e.short());
+    for key in [&other_key, &spark] {
+        let r = e.ask(json!({"id":1,"op":"mark_read","key":key}));
+        assert_eq!(r["reason"], "not_owner", "{r}");
+    }
+    let r = person(&e, json!({"id":1,"op":"mark_read","key":spark}));
+    assert_eq!(r["ok"], true, "{r}");
+}

@@ -325,6 +325,31 @@ fn only_the_first_result_to_an_assign_passes_the_rate_limit() {
     assert_eq!(send(1), "refused");
 }
 
+/// Both computers count: the asker's own, and the one it asked.
+#[test]
+fn the_first_cancel_of_an_ask_passes_the_rate_limit() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    for i in 0..12 {
+        assert_eq!(ask(&a, &b, &format!("r{i}"))["state"], "stored", "{i}");
+    }
+    let cancel = |i: usize| {
+        person(
+            &b,
+            json!({"id":1,"op":"send","from":"spark","reply_to":"r0","kind":"cancel","text":"",
+            "request_id":format!("c{i}"),"wait":true}),
+        )["receipt"]
+            .clone()
+    };
+    let r = cancel(0);
+    assert_eq!(r["state"], "stored", "{r}");
+    let r = cancel(1);
+    assert_eq!(
+        (&r["state"], &r["limit"]),
+        (&json!("refused"), &json!("rate"))
+    );
+}
+
 /// A file `name` holding `body` in `e`'s home (a person's file, outside the state dir).
 fn file_in(e: &Env, name: &str, body: &[u8]) -> String {
     let p = e.home.path().join(name);

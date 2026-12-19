@@ -1177,6 +1177,34 @@ fn folder_off_hides_sessions_after_reload() {
     assert!(!config.to_lowercase().contains("/gone"), "{config}");
 }
 
+/// `args` run by an agent: this test process, pinned as one.
+fn as_agent(e: &Env, args: &[&str]) -> Output {
+    e.cmd(args)
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
+        .output()
+        .unwrap()
+}
+
+/// `o` is a person-only command's refusal of an agent.
+fn refused_for_agent(o: &Output) {
+    assert!(!o.status.success(), "{}", out(o));
+    let said = err(o);
+    assert!(said.contains("Run this from your own terminal"), "{said}");
+}
+
+/// An agent is refused before `folder` writes anything: no setting that is saved but not in effect.
+#[test]
+fn folder_from_an_agent_changes_nothing() {
+    let mut e = Env::new();
+    e.pin = Some(common::this_pin());
+    e.daemon(false, "", &[]);
+    let config = || std::fs::read_to_string(e.state.path().join("config.toml")).unwrap();
+    let before = config();
+    let dir = e.home.path().to_str().unwrap();
+    refused_for_agent(&as_agent(&e, &["folder", dir, "off"]));
+    assert_eq!(config(), before);
+}
+
 /// With the real install's layout (the default state dir under HOME), a command that starts
 /// the daemon starts it from the canonical binary, not from the binary it runs as: during an
 /// upgrade an old build's hook must not start an old daemon.

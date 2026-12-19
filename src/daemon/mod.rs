@@ -816,6 +816,158 @@ mod tests {
         assert_eq!(at(&d, "here"), (State::Delivered, false));
     }
 
+    /// `m`, stored here and in no mailbox: as `take_assign` or `mail::record` leaves it before
+    /// `spark::release`.
+    fn unreleased(d: &Daemon, m: &Message) {
+        let s = d.store.lock().unwrap();
+        s.put_message(m).unwrap();
+        mail::advance(s.conn(), &m.from_key, &m.id, State::Stored, None, None, 1).unwrap();
+    }
+
+    /// Message `id` of `kind` from `from` to `to`, answering `reply_to`.
+    fn message(id: &str, kind: &str, from: &str, to: &str, reply_to: Option<&str>) -> Message {
+        let net = from.starts_with("bbbbbbbbbbbb/");
+        Message {
+            id: id.into(),
+            request_id: id.into(),
+            from_key: from.into(),
+            to_key: to.into(),
+            kind: kind.into(),
+            origin: Some(if net { "net:bbbbbbbbbbbb" } else { "local" }.into()),
+            sent_at: ipc::now() as i64,
+            reply_to: reply_to.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_releases_once_what_a_stop_left_stored() {
+        let (_dir, d, _net) = booted().await;
+        let spark = format!("{}/spark", d.identity.short);
+        let (desk, bob) = (format!("{}/desk", d.identity.short), "bbbbbbbbbbbb/spark");
+        unreleased(&d, &message("net", "assign", bob, &spark, None));
+        unreleased(&d, &message("local", "assign", &desk, &spark, None));
+        unreleased(&d, &message("cancelled", "assign", bob, &spark, None));
+        let cancel = message("c", "cancel", bob, &spark, Some("cancelled"));
+        d.store.lock().unwrap().put_message(&cancel).unwrap();
+        // Sent from here and stored on another computer: not this one's to release.
+        unreleased(&d, &message("away", "assign", &desk, bob, None));
+        files::resume(&d);
+        files::resume(&d);
+        let taken = |to: &str| -> Vec<String> {
+            let to = Key(to.into());
+            let got = mail::take(&d.store.lock().unwrap(), &to, ipc::now()).unwrap();
+            got.into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(taken(&spark), ["net", "local"]);
+        assert_eq!(at(&d, "cancelled"), (State::Expired, false));
+        assert!(taken(bob).is_empty());
+        // Taken: no later start hands it out again.
+        files::resume(&d);
+        assert!(taken(&spark).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_result_whose_files_never_come_is_handed_over_at_the_deadline() {
+        let (_dir, d, _net) = booted().await;
+        let (here, missing) = here_and_missing(&d);
+        let now = ipc::now() as i64;
+        let (me, bob) = (format!("{}/spark", d.identity.short), "bbbbbbbbbbbb/spark");
+        let put = |id: &str, deadline: i64, arrived: i64| {
+            let ask = format!("ask-{id}");
+            let mut a = message(&ask, "assign", &me, bob, None);
+            a.meta.deadline_at = Some(deadline);
+            unreleased(&d, &a);
+            unreleased(
+                &d,
+                &Message {
+                    body: "Thursday".into(),
+                    sent_at: arrived,
+                    files: vec![here.wire(), missing.wire()],
+                    ..message(id, "result", bob, &me, Some(&ask))
+                },
+            );
+        };
+        put("res", now + 2, now - 3_600);
+        // Past its deadline but just arrived: its files get their chance.
+        put("late", now - 60, now);
+        files::resume(&d);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(at(&d, "res"), (State::Stored, false), "before the deadline");
+        for _ in 0..100 {
+            if at(&d, "res").1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(at(&d, "res"), (State::Stored, true));
+        assert_eq!(at(&d, "late"), (State::Stored, false));
+        let got = mail::take(&d.store.lock().unwrap(), &Key(me.clone()), ipc::now()).unwrap();
+        assert_eq!((got.len(), got[0].body.as_str()), (1, "Thursday"));
+        let (files, all) = files::deliver_all(&d.dir, &got[0], None);
+        assert!(files[0]["path"].is_string() && files[1]["path"].is_null() && !all);
+    }
+
+    /// One thread, so the daemon's side stands still whenever this test does not await.
+    #[tokio::test]
+    async fn mail_stays_in_the_mailbox_until_its_files_are_copied() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (_dir, d, _net) = booted().await;
+        let (here, _) = here_and_missing(&d);
+        let desk = Key(format!("{}/desk", d.identity.short));
+        {
+            let mut m = message("m", "result", "bbbbbbbbbbbb/spark", &desk.0, None);
+            m.files = vec![here.wire()];
+            let s = d.store.lock().unwrap();
+            s.put_message(&m).unwrap();
+            s.put_mailbox(&desk.0, "m", 1, i64::MAX).unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let unread = || mail::unread(&d.store.lock().unwrap(), &desk, 1).unwrap();
+        // An `inbox` call, its connection open.
+        let call = async || {
+            let (mut mine, theirs) = tokio::net::UnixStream::pair().unwrap();
+            tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
+            let req = json!({"id": 1, "op": "inbox", "key": desk.0, "wait_secs": 1,
+                "files_to": out.path()});
+            let line = format!("{req}\n");
+            mine.write_all(line.as_bytes()).await.unwrap();
+            mine
+        };
+        // Until the file is copied; the daemon's side has not gone on from there.
+        let copied = async |name: &str| {
+            for _ in 0..500 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(20));
+                if out.path().join(name).exists() {
+                    return;
+                }
+            }
+            panic!("never copied");
+        };
+        let answer = async |c: tokio::net::UnixStream| {
+            let mut line = String::new();
+            let mut c = tokio::io::BufReader::new(c);
+            c.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["messages"].clone()
+        };
+        let first = call().await;
+        copied("src").await;
+        assert_eq!(unread(), 1, "taken before its files were handed over");
+        // Its reader is gone: nothing is taken.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(unread(), 1);
+        // Two readers at once: one gets it, the other nothing.
+        let one = call().await;
+        copied("src (2)").await;
+        let two = call().await;
+        let (one, two) = tokio::join!(answer(one), answer(two));
+        assert_eq!((&one[0]["id"], &two), (&json!("m"), &json!([])));
+        assert!(one[0]["files"][0]["path"].is_string(), "{one}");
+        assert_eq!(unread(), 0);
+    }
+
     #[test]
     fn a_read_is_due_sooner_while_a_session_waits() {
         let secs = |s| Some(Duration::from_secs(s));

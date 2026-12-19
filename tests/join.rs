@@ -436,7 +436,8 @@ fn the_dialog_says_what_happens_and_giving_up_is_no() {
     assert!(
         shown.contains(&format!(
             "An agent on this computer asked to join a team, invited by computer {}. Teammates \
-             there will see your sessions' names, folders and status.\nDon't join\nJoin\n",
+             there will see your sessions' names, folders and status, and their Spark can ask \
+             yours to do things.\nDon't join\nJoin\n",
             &inviter[..12]
         )),
         "{shown}"

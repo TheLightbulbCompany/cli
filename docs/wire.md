@@ -51,7 +51,9 @@ After a `file_head` without `refused`, the sender writes exactly `size - offset`
 the stream. The receiver checks the bytes against the `sha256`; a mismatch deletes them. After 3
 mismatches from one member the message is given up and its receipt becomes `expired`. A stream
 that goes 30 seconds without a byte is dropped, and the fetch is tried again every 30 seconds
-until the message is a day old (then `expired`), or until the asker cancels it.
+until the message is a day old (then `expired`), or until the asker cancels it. A `result` is never
+given up: it is handed over without the files that did not come, at the latest at its ask's deadline
+or 5 minutes after it arrived, whichever is later.
 
 A computer serves a file (`may_serve`) only to a member, only when it sent that member a message
 listing the file, and only within a day of sending it. Any other request gets `not_found`. The

@@ -46,7 +46,7 @@ path that could not be staged), `owned_by_live_process` (a coding-session regist
 Some ops are for a person only. The service finds the process on the other end of the socket and
 walks up its parents to pid 1. The caller is a person when no process on the way is an agent.
 It fails closed: a lookup that fails, or a caller whose pid the system will not give, is not a
-person.
+person. The limit: a program an agent detached from itself (its parent is pid 1) counts as a person.
 
 The Spark app process is a person: it has no agent above it. These executables are agents
 (`caller::classify`), found by file name or install path:
@@ -66,8 +66,12 @@ names. Check the real process names of both against `caller::classify` when they
 
 Person-only ops: `register`, reading `<me>/spark`'s inbox (`inbox`, `end`), `send` as
 `<me>/spark` or `<me>/terminal`, `send` with `files`, `team.remove`, `team.invite_cancel`,
-`shutdown`, `reload`. An agent that tries one gets `bad_request` with `reason: "not_a_person"`
-(or `not_owner` when `from` is a bare name such as `spark`).
+`mark_read` for `<me>/spark`, `shutdown`, `reload`. An agent that tries one gets `bad_request` with
+`reason: "not_a_person"`, except:
+
+- `inbox` and `mark_read` on `spark`, and a `send` as `spark` (short or full) or as a bare
+  `terminal`: `not_owner`.
+- `end` on `<me>/spark`: `{ended: false}`, no error.
 
 ## Setup and updates
 
@@ -90,8 +94,6 @@ Spark does this by itself on every Mac that has a coding tool.
 A copy of `lightbulb` inside Spark.app never updates itself: `auto_update` acts only when the
 running binary is the canonical one. A person's own install keeps its daily update.
 
-If `~/.lightbulb/connect/bin/lightbulb` already exists, Spark may just use it.
-
 ## Ops
 
 All fields are in the request body next to `op` and `id`.
@@ -113,7 +115,7 @@ All fields are in the request body next to `op` and `id`.
 | `send` | see below | `{receipt}` | see below |
 | `receipt` | `{from, request_id}` | `{receipt, kind}`; `not_found` if unknown | no |
 | `inbox` | `{key: "spark", wait_secs?, files_to?}` | `{messages: [record]}` | yes for `spark` |
-| `mark_read` | `{key: "<me>/spark"}` | `{}` | no |
+| `mark_read` | `{key: "<me>/spark"}` | `{}` | yes for `spark` |
 | `unread` | `{key: "<me>/spark"}` | `{unread: n}`; takes nothing | no |
 
 `status.team` is the solo network's own id and name when this computer has no teammates.
@@ -125,10 +127,12 @@ All fields are in the request body next to `op` and `id`.
 `register {app: "spark"}` makes this computer's Spark address, `<me>/spark`. Any other `app` is
 `bad_request`. A teammate's request is refused `no_worker` until you register. Call it every time
 Spark starts; it is safe to repeat. `end {key: "<me>/spark"}` takes the address down again, so
-requests are refused `no_worker` until the next `register`.
+requests are refused `no_worker` until the next `register` or the next `inbox {key: "spark"}`: reading
+the inbox registers the address too, so stop the inbox loop before you call `end`.
 
-Reading the inbox (`inbox {key: "spark"}`) also keeps the row alive; no code ends the row by
-itself, so Spark should `end` it on quit if it wants teammates told `no_worker`.
+Nothing else ends the address. While Spark is closed without an `end`, requests are still `stored`
+and wait for it; the asker hears `timed_out` at the deadline. Call `end` on quit only if teammates
+should be told `no_worker` instead.
 
 ### Teams
 
@@ -208,7 +212,8 @@ session's worker may also read `held`; a Spark request never does). States only 
 - `refused` with a `reason`; `expired`: it could not be delivered (or its files could not be fetched).
 - `where` is `recipient` or `mailbox` for this computer, and the teammate's computer name for a
   teammate. `person` is who it went to (`you` for your own computers). `result` names the
-  answer that closed an assign: `{request_id, status}`.
+  answer that closed an assign: `{request_id, status}`. It is the oldest one: after a timeout it
+  stays `failed`, even when the real result arrives later.
 
 A Spark request is never `held` and never refused `declined`. Any approval happens inside the
 receiving Spark.
@@ -217,7 +222,7 @@ Refusal reasons Spark must put into words:
 
 | Reason | Meaning |
 |---|---|
-| `no_worker` | that teammate has no Spark running and registered |
+| `no_worker` | that teammate's Spark never registered, or ended its address (a closed Spark does not give this: the request waits) |
 | `policy` | a plain message went to a Spark address; or a `progress`, `result` or `cancel` that does not answer a request between those two Sparks |
 | `unsupported` | files to a recipient that is not a Spark, files on anything but an assign or result, more than 10 files, a bad file ref, or a kind or message the receiver does not take |
 | `busy` | their file store is full (2 GiB), or this member already holds 1 GiB of it |
@@ -236,9 +241,11 @@ use a new `request_id`.
 
 ### Limits
 
-- Rate: at most 12 messages in 10 minutes from one sender address to one recipient address. The
-  13th is refused `loop` with `limit: "rate"`. Progress lines count. Only the first `result` to an
-  assign is exempt, so the answer cannot be crowded out by progress lines.
+- Rate: at most 12 messages in 10 minutes to one recipient address. The 13th is refused `loop` with
+  `limit: "rate"`. The sending computer counts per sender address; the receiving one counts per
+  member, so a person's Spark and their coding sessions share the 12 there. Progress lines count.
+  Exempt on both sides: the first `result` to an assign, and the asker's first `cancel` of it, so
+  neither an answer nor a stop can be crowded out.
 - Hops: each agent reply in a chain is one hop. A message at hop 20 is refused `loop` with
   `limit: "hops"`, so 19 agent replies get through. Progress lines do not add a hop. A person's
   message (`terminal`) restarts at 0. A Spark message from the app is not a person's, so a chain
@@ -250,7 +257,15 @@ use a new `request_id`.
 `inbox {key: "spark", wait_secs?: 0..600, files_to?: "<absolute directory>"}` returns every
 waiting message and marks each `delivered`. Hold one call open with `wait_secs: 600`, and call it
 again when it returns. New mail for `spark` raises no event. If your connection hangs up while the
-call waits, nothing is taken.
+call waits, or while files are copied, nothing is taken: the same messages (the same `id`s) come with
+the next call, and a file may then be in `files_to` twice.
+
+A message is taken just before the answer is written. So:
+
+- Save what you got before you act on it.
+- Ignore a message whose `id` you already have.
+- If your connection broke during a call, or after a restart, call `receipt` for every request you are
+  still waiting on: an answer that was on its way to you then is not sent again.
 
 `files_to` must be an absolute path to an existing directory. A bare `spark` is this computer's
 `<me>/spark`.
@@ -273,15 +288,21 @@ call waits, nothing is taken.
   sender's member; `person_verified` says whether the name was proven.
 - `status` and `reason` are a result's. `done_when` and `deadline_at` (unix seconds) are an
   assign's. The deadline may be shorter than asked: this computer cuts it to its own limit
-  (`workers_max_deadline_s`, 4 hours by default). Past it, Spark asks the person again before
-  running.
-- Lightbulb does not expire a stored Spark request. `deadline_at` is for Spark to judge a stale one.
+  (`workers_max_deadline_s`, 4 hours by default).
+- Spark must check `deadline_at` before it runs an ask, and past it ask its person first. Lightbulb
+  does not expire a stored Spark request, and one queued for an offline computer still arrives up
+  to a day later, long after its asker was told `timed_out` and may have asked again. This check is
+  the only guard against doing the work twice.
 - Only a message that carried files has `files`.
+- A `result` whose files do not come is handed over without them (their `path` is null) at its
+  ask's deadline, or 5 minutes after it arrived if that is later, or once a file came as other
+  bytes three times.
 
 When an assign you sent passes its deadline with no result, your own inbox gets a `result` for
 it from the recipient's address: `status: "failed"`, `reason: "timed_out"`, `request_id`
 `timeout-<message id>`, `reply_to_request` your assign's id. A real result that arrives later is
-ordinary mail.
+ordinary mail. The timeout also comes for an assign that was refused, expired or cancelled with no
+result: ignore it for a request you already closed.
 
 ### Progress
 
@@ -296,7 +317,7 @@ ordinary mail.
 ### mark_read
 
 `mark_read {key: "<me>/spark"}` says Spark has seen what it took: the senders' receipts become
-`read`. Send the full key; a bare `spark` matches nothing. It is not checked against the caller.
+`read`. Send the full key; a bare `spark` is `not_owner`.
 
 ## Events
 
@@ -328,8 +349,8 @@ still pending.
   `reason: "file_gone"`. Send it again with the same `request_id`; nothing was stored.
 - The receiver fetches the files only once the request is stored on its computer. A request that
   is refused costs no transfer. Details: [wire](wire.md#files).
-- A file that arrives as other bytes three times from the same member is given up, and the
-  request's receipt becomes `expired`.
+- A file that arrives as other bytes three times from the same member is given up: the request's
+  receipt becomes `expired`; a result is handed over without that file.
 - The receiver keeps at most 2 GiB of files, and one member at most 1 GiB of that. A message of 10
   files of 100 MiB fits.
 - In the inbox record, `path` is under `files_to` when you gave it (the name made unique with
