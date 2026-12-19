@@ -2,7 +2,7 @@
 //! real program; that program must be the agent the hook was configured for.
 
 use crate::os::{self, Process};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
 pub enum CallerError {
@@ -155,8 +155,11 @@ pub(crate) fn ancestors_pinned(
             Ok(p) => p,
             Err(e) => return Some(Err(CallerError::Lookup(e.to_string()))),
         };
+        if is_wsl(&p.executable, os::WINDOWS) {
+            return Some(Err(CallerError::Lookup("started from Linux (WSL)".into())));
+        }
         if p.pid > 1 {
-            next = Some(os::parent_of(&p));
+            next = Some(os::parent_of(&p).and_then(above));
         }
         let agent = classify(&p.executable).is_some()
             || pinned
@@ -164,6 +167,24 @@ pub(crate) fn ancestors_pinned(
                 .is_some_and(|a| a.pid == p.pid && a.birth_micros == p.birth_micros);
         Some(Ok((p, agent)))
     })
+}
+
+/// The parent `os::parent_of` gave, unless the chain ends at an id that a later process has and
+/// that process is an agent: after a clock set back an agent looks later than what it started.
+fn above((parent, instead): (Process, Option<PathBuf>)) -> crate::Result<Process> {
+    match instead.as_deref().and_then(classify) {
+        Some(agent) => Err(format!("a later {agent} has its parent's id").into()),
+        None => Ok(parent),
+    }
+}
+
+/// Whether a Windows program carries over what Linux (WSL) starts: who asked is on that side,
+/// where nothing here can see whether it was an agent.
+fn is_wsl(path: &Path, windows: bool) -> bool {
+    let (name, full) = names(path);
+    windows
+        && (matches!(&*name, "wsl" | "wslhost" | "wslrelay")
+            || full.ends_with("/system32/bash.exe"))
 }
 
 /// Whether `path` is Cursor: its CLI (`classify`) or the editor app and its helpers.
@@ -205,7 +226,6 @@ pub fn identify_in(agent: &str, ancestors: &[Process]) -> Result<Process, Caller
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn p(pid: u32, exe: &str) -> Process {
         Process {
@@ -358,6 +378,31 @@ mod tests {
     }
 
     #[test]
+    fn a_later_agent_with_the_parents_id_is_no_end() {
+        let end = || p(0, "");
+        assert!(above((end(), Some("/x/claude".into()))).is_err());
+        assert_eq!(above((end(), Some("/x/cargo".into()))).unwrap(), end());
+        assert_eq!(above((end(), None)).unwrap(), end());
+        assert_eq!(above((p(9, "/x/claude"), None)).unwrap().pid, 9);
+    }
+
+    #[test]
+    fn what_wsl_carries_over_is_no_persons() {
+        for path in [
+            r"C:\Program Files\WSL\wsl.exe",
+            r"C:\Windows\System32\wslhost.exe",
+            r"C:\WINDOWS\system32\bash.exe",
+        ] {
+            assert!(is_wsl(Path::new(path), true), "{path}");
+        }
+        assert!(!is_wsl(
+            Path::new(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            true
+        ));
+        assert!(!is_wsl(Path::new("/x/wsl"), false));
+    }
+
+    #[test]
     fn only_a_program_above_the_shells_is_a_person() {
         let step = |pid, exe| Ok((p(pid, exe), false));
         let failed = || Err(CallerError::Lookup("refused".into()));
@@ -453,7 +498,6 @@ mod tests {
 mod git_bash {
     use super::*;
     use crate::daemon::net_ops::person_only;
-    use std::path::PathBuf;
     use std::process::Command;
     use std::time::{Duration, Instant};
 

@@ -11,9 +11,10 @@ pub fn parent(pid: u32) -> Result<Process> {
     process(imp::info(pid)?.ppid)
 }
 
-/// The parent of `p`.
-pub fn parent_of(p: &Process) -> Result<Process> {
-    parent(p.pid)
+/// The parent of `p`, and the program that has that parent's id now when it is another one: none
+/// here, where a process whose parent exits gets a new parent.
+pub fn parent_of(p: &Process) -> Result<(Process, Option<PathBuf>)> {
+    Ok((parent(p.pid)?, None))
 }
 
 /// `pid`'s facts; readable for any uid's process (root-owned `login`, `sshd` included).

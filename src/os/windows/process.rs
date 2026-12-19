@@ -1,15 +1,17 @@
 //! Process facts on Windows.
 
+use super::{files::wide, without_verbatim};
 use crate::os::{short_name, Process};
 use crate::Result;
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
+use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -34,11 +36,12 @@ pub(super) const EPOCH: u64 = 116_444_736_000_000_000;
 /// The parent of `pid`; pid 0 when there is none to name: it exited, its id is a later
 /// process's now, or it is a service. Any other failure is an error.
 pub fn parent(pid: u32) -> Result<Process> {
-    Ok(parent_born(pid, None)?)
+    Ok(parent_born(pid, None)?.0)
 }
 
-/// The parent of `p` itself: an error when `p.pid` is another process by now.
-pub fn parent_of(p: &Process) -> Result<Process> {
+/// The parent of `p` itself: an error when `p.pid` is another process by now. With it, when the
+/// chain ends because the parent's id is a later process's now, that process's program.
+pub fn parent_of(p: &Process) -> Result<(Process, Option<PathBuf>)> {
     Ok(parent_born(p.pid, Some(p.birth_micros))?)
 }
 
@@ -82,7 +85,7 @@ fn gone() -> io::Error {
     io::ErrorKind::NotFound.into()
 }
 
-fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<Process> {
+fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<(Process, Option<PathBuf>)> {
     // Held to the end: while a handle is open, Windows gives its pid to no other process.
     let child = open(pid)?;
     let born = birth(&child)?.ok_or_else(gone)?;
@@ -91,29 +94,29 @@ fn parent_born(pid: u32, birth_micros: Option<u64>) -> io::Result<Process> {
     }
     let ppid = parent_id(pid)?;
     if ppid == 0 {
-        return Ok(end());
+        return Ok((end(), None));
     }
     let h = match open(ppid) {
         Ok(h) => h,
         Err(e) => {
             return match e.raw_os_error().map(|c| c as u32) {
-                Some(ERROR_INVALID_PARAMETER) => Ok(end()), // no such process
-                Some(ERROR_ACCESS_DENIED) => refused(session_of(ppid)),
+                Some(ERROR_INVALID_PARAMETER) => Ok((end(), None)), // no such process
+                Some(ERROR_ACCESS_DENIED) => Ok((refused(session_of(ppid))?, None)),
                 _ => Err(e),
             };
         }
     };
     match birth(&h)? {
-        Some(b) if !end_of_chain(born, b) => facts(ppid, &h, b),
-        _ => Ok(end()),
+        Some(b) if end_of_chain(born, b) => Ok((end(), Some(facts(ppid, &h, b)?.executable))),
+        Some(b) => Ok((facts(ppid, &h, b)?, None)),
+        None => Ok((end(), None)),
     }
 }
 
 /// Whether a parent id names no parent: that process started after the child, so the parent
 /// exited and its id was used again.
-// ponytail: start times are wall clock, so a clock set back between an agent's start and its
-// child's, by more than the time between them, ends the chain early. Windows documents no other
-// start time.
+// Start times are wall clock: a clock set back between a parent's start and its child's makes
+// the real parent look later, too. So `caller` is told which program that is (`parent_of`).
 fn end_of_chain(child_birth: u64, parent_birth: u64) -> bool {
     parent_birth > child_birth
 }
@@ -230,8 +233,25 @@ fn facts(pid: u32, h: &OwnedHandle, birth_micros: u64) -> io::Result<Process> {
     Ok(Process {
         pid,
         birth_micros,
-        executable: OsString::from_wide(&buf[..len as usize]).into(),
+        executable: long_names(OsString::from_wide(&buf[..len as usize]).into())?,
     })
+}
+
+/// `p` with its short names (`CURSOR~1`) spelled out, so that what a program is can be read from
+/// its path. An error when Windows will not say: such a path could hide an agent.
+fn long_names(p: PathBuf) -> io::Result<PathBuf> {
+    if !p.to_string_lossy().contains('~') {
+        return Ok(p);
+    }
+    let from = wide(&p)?;
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: a NUL-terminated path; the buffer's length is passed alongside the pointer.
+    let len = unsafe { GetLongPathNameW(from.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    match len as usize {
+        0 => Err(io::Error::last_os_error()),
+        n if n > buf.len() => Err(io::ErrorKind::InvalidFilename.into()),
+        n => Ok(without_verbatim(Path::new(&OsString::from_wide(&buf[..n])))),
+    }
 }
 
 #[cfg(test)]
@@ -273,7 +293,7 @@ mod tests {
         let above = parent(me.pid).unwrap();
         assert!(above.birth_micros <= me.birth_micros);
         assert!(above.pid != 0 && above.executable.exists(), "{above:?}");
-        assert_eq!(parent_of(&me).unwrap(), above);
+        assert_eq!(parent_of(&me).unwrap(), (above, None));
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
         assert!(now.abs_diff(started_ms(me.pid).unwrap()) < 3_600_000);
         assert!(!hostname().is_empty());
@@ -336,6 +356,37 @@ mod tests {
         let services = out.split('"').nth(3).unwrap().parse().unwrap();
         assert_eq!(session_of(services), Some(0));
         assert_eq!(session_of(0xFFFF_FFF0), None);
+    }
+
+    #[test]
+    fn a_short_name_is_spelled_out() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cursor-agent folder").join("node.exe");
+        std::fs::create_dir(exe.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let (from, mut buf) = (wide(&exe).unwrap(), [0u16; 1024]);
+        // SAFETY: a NUL-terminated path; the buffer's length is passed alongside the pointer.
+        let n = unsafe { GetShortPathNameW(from.as_ptr(), buf.as_mut_ptr(), 1024) } as usize;
+        assert!(n > 0 && n < buf.len());
+        let short = without_verbatim(Path::new(&OsString::from_wide(&buf[..n])));
+        assert_eq!(
+            long_names(short.clone()).unwrap().canonicalize().unwrap(),
+            exe.canonicalize().unwrap()
+        );
+        let args = ["--exact", SLEEPER, "--ignored", "--nocapture"];
+        let (mut child, pid) = sleeper(Command::new(&short).args(args));
+        let seen = process(pid).unwrap().executable;
+        println!("{} runs as {}", short.display(), seen.display());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen.ends_with(r"cursor-agent folder\node.exe"), "{seen:?}");
+        // A disk can be set to make no short names: then there is nothing to spell out.
+        assert!(long_names(r"C:\GONE~1\x.exe".into()).is_err());
+        assert_eq!(
+            long_names(r"C:\gone\x.exe".into()).unwrap(),
+            Path::new(r"C:\gone\x.exe")
+        );
     }
 
     #[test]
