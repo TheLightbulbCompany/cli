@@ -156,7 +156,8 @@ fn faults(path: &str, text: &str) -> Vec<String> {
         let system = ["cfg!(", "::WINDOWS", "::MACOS"];
         if n < body_until && code.starts_with("if ") && system.iter().any(|s| code.contains(s)) {
             let after = lines[n + 1..].iter().take_while(|l| **l != close);
-            if code.contains("return;") || after.into_iter().any(|l| l.contains("return;")) {
+            let returns = |l: &str| l.contains("return;") || l.contains("return Ok(");
+            if returns(code) || after.into_iter().any(|l| returns(l)) {
                 fault(n, "a test that returns before it checks anything");
             }
         }

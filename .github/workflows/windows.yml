@@ -2,13 +2,16 @@ name: windows
 on:
   push:
     branches: [main, prasiddha/windows, prasiddha/windows-release]
-  # No step here uses a secret. Not for the branches above, whose push has run already.
+  # No step here uses a secret. Not for our own Windows branches above: their push has run already.
   pull_request:
 permissions:
   contents: read
 jobs:
   windows:
-    if: "!startsWith(github.head_ref, 'prasiddha/windows')"
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !contains(fromJSON('["prasiddha/windows","prasiddha/windows-release"]'), github.head_ref)
     strategy:
       fail-fast: false
       matrix:

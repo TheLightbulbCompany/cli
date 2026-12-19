@@ -199,7 +199,8 @@ cited.
 
 Windows is not released, and no row above was checked there. `.github/workflows/windows.yml`
 runs the tests on x64 and arm64; one that does not run there says why beside it, as
-`// unix only: <why>`, and `tests/platform.rs` refuses one that gives no reason. Nobody has
+`// unix only: <why>`. `tests/platform.rs` refuses the usual ways to skip one without a reason; it
+reads the text, so a skip hidden in a helper or a variable is not seen. Nobody has
 yet tried by hand Claude Code, Codex, Cursor, Grok CLI and OpenCode signed in on a Windows
 computer, the dialogs on a real screen, sleep and wake, or two real networks. Pushing into Claude
 Code is off there until its messaging pipe has been read on a signed-in computer.

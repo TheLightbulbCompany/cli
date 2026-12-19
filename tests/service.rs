@@ -183,7 +183,7 @@ fn the_real_task() {
     assert_eq!(tasks().len(), 1);
     let old = std::mem::replace(&mut first, serves(&state).expect("a daemon answers"));
     assert_ne!(first, old);
-    assert!(!os::proc::exists(old));
+    until(5, "the old daemon is gone", || !os::proc::exists(old));
     let runs = os::process(first).unwrap().executable;
     assert!(same(&runs, &installed), "{}", runs.display());
 
