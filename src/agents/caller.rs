@@ -74,16 +74,38 @@ fn agent_named(name: &str, full: &str) -> Option<&'static str> {
         // Spark's helper that wraps its brain's shell commands (11 bytes, fits Linux's `comm`).
         "spark-agent" => Some("spark"),
         // The npm install's native binary is `.../opencode-ai/bin/opencode.exe`, on macOS too.
-        "opencode" | "opencode.exe" => Some("opencode"),
-        // Cursor's CLI runs as `.../cursor-agent/versions/<v>/node`.
-        "node" if full.contains("/cursor-agent/") => Some("cursor"),
+        // Scoop has version 2 beside the first as `opencode2`.
+        "opencode" | "opencode.exe" | "opencode2" => Some("opencode"),
+        // Cursor's CLI runs as `.../cursor-agent/versions/<v>/node`; Homebrew and Scoop keep it in
+        // `.../cursor-cli/<v>/`.
+        "node" if full.contains("/cursor-agent/") || full.contains("/cursor-cli/") => {
+            Some("cursor")
+        }
         // The Agent SDK's bundled CLI, run by Spark's brain.
         "node" if full.contains("/claude-agent-sdk/") => Some("claude"),
         // Claude's native binary is named by its version: `.../claude/versions/2.1.307`.
         _ if full.contains("/claude/versions/") => Some("claude"),
         _ if full.contains("/app-server-daemon/") => Some("codex"),
-        _ => None,
+        _ => download_named(name),
     }
+}
+
+/// The agent of a program under the name of its download (`codex-x86_64-pc-windows-msvc`,
+/// `grok-macos-aarch64`): the plain name is then only a link to it. By its start, since Linux's
+/// `comm` keeps 15 letters. Only names seen in the tools' own releases, installers and packages.
+fn download_named(name: &str) -> Option<&'static str> {
+    let starts = |all: &[&str]| all.iter().any(|s| name.starts_with(s));
+    // What follows `s` is a version.
+    let version = |s| {
+        let rest = name.strip_prefix(s);
+        rest.is_some_and(|r: &str| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    if starts(&["codex-x86_64", "codex-aarch64", "codex-command-r"]) {
+        return Some("codex");
+    }
+    // `grok-thin` starts Grok in its sandbox on Windows. Homebrew's Grok is `agent-host-<version>-…`.
+    let grok = starts(&["grok-macos-", "grok-linux-", "grok-windows-"]) || name == "grok-thin";
+    (grok || version("grok-") || version("agent-host-")).then_some("grok")
 }
 
 /// The process of `agent` that ran this hook.
@@ -295,6 +317,41 @@ mod tests {
         }
     }
 
+    /// A download keeps its build's name, and what a package manager calls by the plain name is
+    /// often a link to it. Seen in OpenAI's releases, x.ai's installers and Homebrew's casks.
+    #[test]
+    fn a_build_under_its_downloads_name_is_its_agent() {
+        for (name, agent) in [
+            ("codex-aarch64-apple-darwin", Some("codex")),
+            ("codex-x86_64-apple-darwin", Some("codex")),
+            ("codex-x86_64-unknown-linux-musl", Some("codex")),
+            ("codex-aarch64-unknown-linux-musl", Some("codex")),
+            // As Linux' `comm` cuts them.
+            ("codex-aarch64-u", Some("codex")),
+            ("codex-x86_64-un", Some("codex")),
+            ("codex-command-runner", Some("codex")),
+            ("codex-command-r", Some("codex")),
+            ("grok-macos-aarch64", Some("grok")),
+            ("grok-linux-x86_64", Some("grok")),
+            ("grok-linux-x86_", Some("grok")),
+            ("grok-1.0.67", Some("grok")),
+            ("agent-host-2.0.25-macos-aarch64", Some("grok")),
+            ("agent-host-2.0.", Some("grok")),
+            ("codex-notes", None),
+            ("codexbar", None),
+            ("grok-notes", None),
+            ("ngrok", None),
+            ("agent-host", None),
+        ] {
+            let path = format!("/x/{name}");
+            assert_eq!(classify_as(Path::new(&path), false), agent, "{path}");
+            let path = format!(r"C:\x\{name}.exe");
+            assert_eq!(classify_as(Path::new(&path), true), agent, "{path}");
+        }
+        let brew = "/opt/homebrew/Caskroom/cursor-cli/2026.12.15-99da7c2/dist-package/node";
+        assert_eq!(classify(Path::new(brew)), Some("cursor"));
+    }
+
     /// Every agent by its Windows path, on any system.
     #[test]
     fn classify_table_on_windows() {
@@ -307,6 +364,22 @@ mod tests {
                 r"C:\Users\a\AppData\Local\cursor-agent\versions\1\node.exe",
                 Some("cursor"),
             ),
+            // winget's, which `codex` there only links to.
+            (
+                r"C:\Users\a\AppData\Local\Microsoft\WinGet\Packages\OpenAI.Codex_x\codex-x86_64-pc-windows-msvc.exe",
+                Some("codex"),
+            ),
+            (r"C:\x\codex-aarch64-pc-windows-msvc.exe", Some("codex")),
+            (r"C:\x\codex-command-runner.exe", Some("codex")),
+            (r"C:\x\codex-notes.exe", None),
+            // Scoop's.
+            (
+                r"C:\Users\a\scoop\apps\cursor-cli\2026.12.15-99da7c2\node.exe",
+                Some("cursor"),
+            ),
+            (r"C:\x\grok-1.0.116-windows-x86_64.exe", Some("grok")),
+            (r"C:\Users\a\.grok\bin\grok-thin.exe", Some("grok")),
+            (r"C:\x\opencode2.exe", Some("opencode")),
             (r"C:\Users\a\.grok\bin\grok.exe", Some("grok")),
             (r"C:\Users\a\.grok\bin\agent.exe", Some("grok")),
             (r"C:\Users\a\.grok\bin\gork.exe", Some("grok")),
