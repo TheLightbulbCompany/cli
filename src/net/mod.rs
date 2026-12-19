@@ -1424,6 +1424,7 @@ fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>
     let store = d.store.lock().unwrap();
     let now = ipc::now() as i64;
     let mut stored: HashSet<String> = HashSet::new();
+    let tx = store.begin()?;
     loop {
         let before = pending.len();
         pending.retain(|e| {
@@ -1446,6 +1447,7 @@ fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>
             break;
         }
     }
+    tx.commit()?;
     if pending.len() > MAX_PENDING {
         eprintln!(
             "net: dropped {} waiting entries from {from}",
