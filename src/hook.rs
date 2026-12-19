@@ -225,7 +225,8 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
     };
     if os::WINDOWS {
         // Never recorded under a folder we cannot name: it could be one the person turned off.
-        h.cwd = on_disk(&h.cwd).ok_or_else(|| format!("cannot tell which folder {} is", h.cwd))?;
+        h.cwd = on_disk(&h.cwd, os::code_page())
+            .ok_or_else(|| format!("cannot tell which folder {} is", h.cwd))?;
     }
     daemon::ensure_running()?;
     let mut conn = Conn::open()?;
@@ -347,14 +348,19 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
 /// The folder a Windows agent's `cwd` means. Cursor writes a root as `/c:/x`, and PowerShell,
 /// which hands it our input, can turn the accents of `María` into `?` or misread them (`MarÃ­a`):
 /// then it is the folder on disk that differs in nothing but those. `None` when there is none, or
-/// more than one.
-fn on_disk(cwd: &str) -> Option<String> {
+/// more than one, or when the system's `code_page` holds characters of two bytes: misread, one can
+/// take the plain letter after it along, and `客户单A` would pass for its neighbour `客户`.
+fn on_disk(cwd: &str, code_page: u32) -> Option<String> {
     let cwd = match cwd.as_bytes() {
         [b'/', d, b':', ..] if d.is_ascii_alphabetic() => &cwd[1..],
         _ => cwd,
     };
     if loose(cwd) == cwd || Path::new(cwd).exists() {
         return Some(cwd.into());
+    }
+    // Japanese, Chinese (simplified), Korean, Chinese (traditional), Korean (Johab).
+    if matches!(code_page, 932 | 936 | 949 | 950 | 1361) {
+        return None;
     }
     let mut at = PathBuf::new();
     for part in Path::new(cwd).components() {
@@ -810,7 +816,7 @@ mod tests {
         for dir in ["Ana María/código", "Ana Mario", "Zoë", "Zoé"] {
             std::fs::create_dir_all(d.path().join(dir)).unwrap();
         }
-        let found = |p: &str| on_disk(&format!("{root}/{p}")).map(PathBuf::from);
+        let found = |p: &str| on_disk(&format!("{root}/{p}"), 1252).map(PathBuf::from);
         let want = Some(d.path().join("Ana María").join("código"));
         for lost in [
             "Ana María/código",
@@ -825,8 +831,29 @@ mod tests {
         assert_eq!(found("Ana Mar?a/n?"), None);
         // With nothing lost the folder need not be there.
         assert_eq!(found("gone"), Some(d.path().join("gone")));
-        assert_eq!(on_disk("/c:/Users/a b").as_deref(), Some("c:/Users/a b"));
-        assert_eq!(on_disk("").as_deref(), Some(""));
+        for page in [1252, 936] {
+            let found = on_disk("/c:/Users/a b", page);
+            assert_eq!(found.as_deref(), Some("c:/Users/a b"));
+            assert_eq!(on_disk("", page).as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn a_garbled_folder_is_not_guessed_on_a_two_byte_code_page() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["客户单A", "客户"] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        let at = |name: &str| d.path().join(name).to_string_lossy().into_owned();
+        // `客户单A` misread as 936: its last byte went with the `A`, and it looks like `客户`.
+        let misread = at("瀹㈡埛鍗旳");
+        assert_eq!(on_disk(&misread, 1252), Some(at("客户")));
+        for page in [932, 936, 949, 950, 1361] {
+            assert_eq!(on_disk(&misread, page), None, "{page}");
+            assert_eq!(on_disk(&at("???A"), page), None, "{page}");
+            // Read right, it is itself.
+            assert_eq!(on_disk(&at("客户单A"), page), Some(at("客户单A")));
+        }
     }
 
     fn hook(provider: &'static str, event: Event) -> Hook {

@@ -44,6 +44,11 @@ pub fn hostname() -> String {
     short_name(&String::from_utf8_lossy(&buf[..end]))
 }
 
+/// The system code page (Windows): here text is UTF-8.
+pub fn code_page() -> u32 {
+    65001
+}
+
 /// Whether `ipc::peer_pid` works here (Claude pushes need it).
 pub const PEER_PID: bool = true;
 

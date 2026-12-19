@@ -91,7 +91,9 @@ fn value(t: &str, new: &Value, s: &Style, indent: Option<&str>) -> String {
         for i in &items {
             let key = i.key.as_deref().unwrap_or_default();
             let Some(v) = new.get(key) else { continue };
-            // Compared as the whole object reads: a key written twice counts once, its last.
+            // Compared as the whole object reads: a key written twice counts once, its last. When
+            // that key is changed or removed its first copy goes too; the backup setup makes once
+            // (`<file>.lightbulb-backup`) still has it.
             let same = old.get(key) == Some(v);
             let text = if same {
                 i.value.into()
