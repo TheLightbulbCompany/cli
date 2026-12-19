@@ -1374,14 +1374,20 @@ fn leave_unsigned(dir: &std::path::Path) -> Result<i32> {
         };
     let store = crate::store::Store::open(&dir.join("state.db"))?;
     let name = crate::roster::replay(&crate::roster::entries(&store)?).team_name;
-    print!("Leave \"{name}\"? This computer's key changed, so the team cannot be told. Messages already stored here stay. [y/N] ");
+    let locked = crate::identity::locked(dir);
+    let key = if locked {
+        "cannot be opened"
+    } else {
+        "changed"
+    };
+    print!("Leave \"{name}\"? This computer's key {key}, so the team cannot be told. Messages already stored here stay. [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     if !matches!(answer.trim(), "y" | "Y" | "yes") {
         return Ok(0);
     }
-    if crate::identity::locked(dir) {
+    if locked {
         crate::identity::set_aside(dir)?;
     }
     crate::outbox::refuse_all(&store, daemon::ipc::now(), "not_member")?;
