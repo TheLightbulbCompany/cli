@@ -118,7 +118,8 @@ The Spark app process is a person: it has no agent above it. These executables a
 (`caller::classify`), found by file name or install path:
 
 - `claude`, `claude.exe`, anything under `/claude/versions/`
-- `codex`, `codex-command-runner`, any name that starts with `codex-x86_64` or `codex-aarch64` (its
+- `codex`, `codex-command-runner`, `codex-app-server…`, `codex-exec-server…`,
+  `codex-code-mode…`, any name that starts with `codex-x86_64` or `codex-aarch64` (its
   downloads, and what winget installs), anything under `/app-server-daemon/`
 - `cursor-agent`, and `node` under `/cursor-agent/` or `/cursor-cli/`
 - `grok`, `grok-native`, `grok-thin`, any name that starts with `grok-macos-`, `grok-linux-` or

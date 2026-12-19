@@ -100,7 +100,15 @@ fn download_named(name: &str) -> Option<&'static str> {
         let rest = name.strip_prefix(s);
         rest.is_some_and(|r: &str| r.starts_with(|c: char| c.is_ascii_digit()))
     };
-    if starts(&["codex-x86_64", "codex-aarch64", "codex-command-r"]) {
+    let codex = [
+        "codex-x86_64",
+        "codex-aarch64",
+        "codex-command-r",
+        "codex-app-serve",
+        "codex-exec-serv",
+        "codex-code-mode",
+    ];
+    if starts(&codex) {
         return Some("codex");
     }
     // `grok-thin` starts Grok in its sandbox on Windows. Homebrew's Grok is `agent-host-<version>-…`.
@@ -331,6 +339,10 @@ mod tests {
             ("codex-x86_64-un", Some("codex")),
             ("codex-command-runner", Some("codex")),
             ("codex-command-r", Some("codex")),
+            ("codex-app-server-aarch64-apple-darwin", Some("codex")),
+            ("codex-exec-server-x86_64-unknown-linux-musl", Some("codex")),
+            ("codex-code-mode-host-aarch64-apple-darwin", Some("codex")),
+            ("codex-app-serve", Some("codex")),
             ("grok-macos-aarch64", Some("grok")),
             ("grok-linux-x86_64", Some("grok")),
             ("grok-linux-x86_", Some("grok")),

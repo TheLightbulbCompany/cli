@@ -33,6 +33,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The arm computer opens with this window over everything; a dialog's yes needs the front.
+      - name: Close the sign-in window
+        shell: powershell
+        run: |
+          Add-Type -Namespace W -Name U -MemberDefinition '
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")]
+            public static extern uint GetWindowThreadProcessId(IntPtr w, out uint id);'
+          $w = [W.U]::FindWindow([NullString]::Value, 'Microsoft account')
+          if ($w -ne [IntPtr]::Zero) {
+            [uint32]$id = 0
+            [void][W.U]::GetWindowThreadProcessId($w, [ref]$id)
+            Get-Process -Id $id
+            Stop-Process -Id $id -Force
+          }
       # `Windows-Test: <cargo test args>` in the commit message limits the run. Never on main: a
       # squash merge carries the text of every commit.
       - name: Test
