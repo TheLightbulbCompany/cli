@@ -37,7 +37,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 /// Whether a peer's out-of-range memory head for our key was logged (`memory::saw`).
@@ -52,6 +52,8 @@ const PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ENTRIES: usize = 500;
 /// Every member is redialed this often (through each relay too), within the 60 s cap.
 const REDIAL: Duration = Duration::from_secs(30);
+/// How long after a connection another one can still be the peer's crossing dial (`adopt`).
+const CROSSING: Duration = Duration::from_secs(10);
 /// Entries one connection may hold waiting for their parents.
 const MAX_PENDING: usize = 10_000;
 const JOIN_WAIT: Duration = Duration::from_secs(600);
@@ -392,6 +394,8 @@ struct Link {
     tx: Tx,
     /// The member key that dialed this connection.
     dialer: String,
+    /// When it was adopted.
+    since: Instant,
     protocol: Protocol,
     /// Its last `hello` said it syncs memory.
     memory: bool,
@@ -611,13 +615,14 @@ impl Peers {
     }
 
     /// Takes `conn` (dialed by `dialer`) as `key`'s connection, unless the one held wins: of
-    /// two connections, the one the lower member key dialed; of two dialed by the same side,
-    /// the newer. The loser is closed.
+    /// two that crossed, the one the lower member key dialed; else the newer. The loser is
+    /// closed. A member dials only when it holds no link, so one that dials long after the link
+    /// held came up has lost it (its daemon crashed): the held one is dead, whoever dialed it.
     fn adopt(&self, key: &str, me: &str, conn: &Connection, dialer: &str, tx: &Tx) -> bool {
         let lower = key.min(me);
         let mut live = self.live.lock().unwrap();
         if let Some(old) = live.get(key) {
-            if old.dialer == lower && dialer != lower {
+            if old.dialer == lower && dialer != lower && old.since.elapsed() < CROSSING {
                 return false;
             }
             old.conn.close(VarInt::from_u32(SUPERSEDED), b"superseded");
@@ -626,6 +631,7 @@ impl Peers {
             conn: conn.clone(),
             tx: tx.clone(),
             dialer: dialer.to_string(),
+            since: Instant::now(),
             protocol: Protocol::Unknown,
             memory: false,
             heads_sent: None,
