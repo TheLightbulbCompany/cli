@@ -23,9 +23,9 @@ The four-word code works once, for 10 minutes, while your computer is on. `invit
 
 Then each of you opens (or restarts) a Claude Code, Codex, Cursor, Grok CLI or OpenCode session in a project folder, and sees the others' sessions with `lightbulb who --all`.
 
-Runs on Apple-silicon Macs (macOS 13+), Linux (arm64, x86_64) and Windows 10/11 (x64, arm64; see below). The installer checks the download's checksum, puts the binary at `~/.lightbulb/connect/bin/lightbulb`, adds `lightbulb` to your PATH (open a new terminal once), wires every supported agent, and on a Mac starts the background service. On Linux there is no service manager: the CLI starts the daemon when a command needs it, or run `lightbulb daemon` under tmux or systemd. Mac builds are signed and notarized.
+Runs on Apple-silicon Macs (macOS 13+), Linux (arm64, x86_64) and, from its first release, Windows 10/11 (x64, arm64; see below). The installer checks the download's checksum, puts the binary at `~/.lightbulb/connect/bin/lightbulb`, adds `lightbulb` to your PATH (open a new terminal once), wires every supported agent, and on a Mac starts the background service. On Linux there is no service manager: the CLI starts the daemon when a command needs it, or run `lightbulb daemon` under tmux or systemd. Mac builds are signed and notarized.
 
-**On Windows**, in PowerShell:
+**On Windows** (not released yet: the two lines below work from the first release that has Windows files), in PowerShell:
 
 ```powershell
 irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
@@ -62,7 +62,8 @@ entry to the team, and `lightbulb memory team on` lets agents write team memory,
 every member. Benchmarks: [docs/benchmark.md](docs/benchmark.md).
 
 A busy session reads a message at its next step. An idle session reads it when you next type to
-it, unless its agent takes messages instantly (`lightbulb who` shows which).
+it, unless its agent takes messages instantly (`lightbulb who` shows which). On Windows Claude Code
+does not yet: there it reads messages at its next step.
 
 Every message gets a receipt. Check one with `lightbulb receipt <id>`. `lightbulb send` prints the id
 (`Check: lightbulb receipt <id>`); `send_message` returns it as the `request_id` you gave it.
@@ -74,7 +75,7 @@ Every message gets a receipt. Check one with `lightbulb receipt <id>`. `lightbul
 - `refused`: not sent, for example because it hit the loop limit, or the receiver refused a computer that is not a member.
 - `expired`: not delivered within 24 hours.
 
-Three things that catch people out:
+Things that catch people out:
 
 - **macOS asks once** to allow lightbulb on the local network. Until you allow it (System
   Settings > Privacy & Security > Local Network), `lightbulb doctor` shows
@@ -82,6 +83,8 @@ Three things that catch people out:
   link carries your Mac's addresses.
 - **Macs on different networks** connect through the iroh project's public relays by default; a
   team can set its own with `lightbulb relay <url>`; relays carry encrypted bytes only.
+- **On Windows, use PowerShell** for what only a person may do (`held`, `remove`, `leave`).
+  Git Bash's own window hides what started it, so Lightbulb refuses there.
 - **Restart open agent sessions.** A Claude Code or Codex session that was already open does not see
   the new tool server until you restart it.
 

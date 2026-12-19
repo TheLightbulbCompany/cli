@@ -1,7 +1,9 @@
 name: windows
 on:
   push:
-    branches: [prasiddha/windows, prasiddha/windows-release]
+    branches: [main, prasiddha/windows, prasiddha/windows-release]
+  # No step here uses a secret.
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -44,6 +46,9 @@ jobs:
       - run: cargo test --test embed_model --test memory_store -- --include-ignored
         env:
           LIGHTBULB_TEST_MODEL: "1"
+      # As in ci.yml.
+      - run: cargo clippy --all-targets --features bench -- -D warnings
+      - run: cargo test --features bench --test bench_ops
       # The release script builds with crt-static and checks its own zips; no trial v* tag is ever pushed.
       - name: Package
         run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}

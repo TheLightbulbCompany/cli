@@ -2,7 +2,9 @@
 
 Lightbulb lets your coding agents message each other: on this computer, on your other
 computers and on your teammates'. This page covers what it installs, every command, and what
-other people can see. For a first run, see the quick start in the [README](../README.md).
+other people can see. For a first run, see the quick start in the [README](../README.md). Windows is not
+released yet; what this page says of it holds from its first release. `~` is `%USERPROFILE%` there, and
+the program is `lightbulb.exe`, with `lightbulbw.exe`, which starts it without a window, beside it.
 
 ## What gets installed, and where
 
@@ -15,10 +17,12 @@ other people can see. For a first run, see the quick start in the [README](../RE
   checksum; `setup` then copies it to `~/.lightbulb/connect/bin`, so the background service does
   not depend on the npm cache.
 - **The command:** `lightbulb`, a link in `~/.local/bin` (an older link there is replaced). A
-  regular file there is left alone; then put `~/.lightbulb/connect/bin` on your PATH.
+  regular file there is left alone; then put `~/.lightbulb/connect/bin` on your PATH. On Windows there
+  is no link: `setup` puts `%USERPROFILE%\.lightbulb\connect\bin` on your user PATH.
 - **The background service:** the launchd job `company.thelightbulb.connect`, in
-  `~/Library/LaunchAgents/company.thelightbulb.connect.plist`. It starts at login. Off macOS there
-  is no such job: the CLI starts the daemon when a command needs it, or you run `lightbulb daemon`
+  `~/Library/LaunchAgents/company.thelightbulb.connect.plist`. It starts at login. On Windows it
+  is a scheduled task of your own, `Lightbulb <your account's SID>`: it starts at sign-in, and every
+  minute when it does not run. On Linux there is no such job: the CLI starts the daemon when a command needs it, or you run `lightbulb daemon`
   yourself (keep it running, for example in tmux or a systemd `--user` unit). `update` and `setup`
   restart a daemon that runs an older version.
 - **Agent wiring:** for Claude Code, Codex, Cursor, Grok CLI and OpenCode, `setup` adds hooks (session start,
@@ -64,6 +68,9 @@ Run `lightbulb <command> --help` for the options of each one.
 and `decline`; an answer it gives records its session. An agent may run `join`; on macOS and Windows only when you press Join
 in the dialog it raises, and where no dialog can show (over SSH, say) it is refused, and you run
 `lightbulb join` in your own terminal.
+
+On Windows, run these in PowerShell. Git Bash's own window hides what started it, so Lightbulb
+cannot tell a person from an agent there and refuses.
 
 ## Memory
 
@@ -166,7 +173,7 @@ again later.
 lightbulb setup --remove
 ```
 
-It takes out the hooks and tool servers it added to each agent, removes the launchd job (on macOS) and stops
+It takes out the hooks and tool servers it added to each agent, removes the launchd job (on macOS) or the scheduled task (on Windows) and stops
 the service. It prints `Lightbulb is off. Your settings and messages are kept in
 ~/.lightbulb/connect.` To erase this computer's key and messages too, delete that folder.
 Restart any open agent sessions so they drop the tool server.

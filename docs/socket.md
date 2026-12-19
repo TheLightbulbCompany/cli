@@ -446,7 +446,9 @@ still pending.
   `name` is 1 to 255 bytes, has no `/`, does not start with `.`, and holds no control or invisible
   formatting characters; it defaults to the file's own name. A path that cannot be used is
   `bad_request` with `reason: "bad_file"` and the `file`; on Windows also `why`, a sentence to show.
-  There a file OneDrive keeps online is fetched first, and refused if it cannot be read whole.
+  There a file OneDrive keeps online is fetched first, and refused if it cannot be read whole. The
+  answer to the send waits for that, as long as OneDrive needs, so allow for it. After a timeout of
+  your own, ask `receipt`, or send again with the same `request_id`: it is never sent twice.
 - Only an `assign` or a `result` to a Spark may carry files. Any other kind or recipient is
   refused `unsupported`, and nothing is read.
 - Lightbulb copies each file when it is sent, so the original may change afterwards. If that

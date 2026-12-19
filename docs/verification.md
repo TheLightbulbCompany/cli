@@ -195,6 +195,15 @@ Earlier real-Mac passes are cited row by row above from `docs/acceptance-plan-a.
 `docs/acceptance-plan-b.md` (0.2.0 builds) and from `docs/acceptance-two-mac.md`; they stay as
 cited.
 
+## Windows
+
+Windows is not released, and no row above was checked there. `.github/workflows/windows.yml`
+runs the tests on x64 and arm64; one that does not run there says why beside it, as
+`// unix only: <why>`, and `tests/platform.rs` refuses one that gives no reason. Nobody has
+yet tried by hand Claude Code, Codex, Cursor, Grok CLI and OpenCode signed in on a Windows
+computer, the dialogs on a real screen, sleep and wake, or two real networks. Pushing into Claude
+Code is off there until its messaging pipe has been read on a signed-in computer.
+
 ## Numbers
 
 - `cargo test --no-fail-fast`: **439 passed, 0 failed, 2 ignored**, across 26 suites plus doc-tests (0 tests). Ignored: `daemon::net_ops::tests::sleep_under_me` (a helper process another test runs, not a test) and `tests/perf.rs::twenty_computers_fifty_sessions` (run by hand, see `docs/performance.md`). 401 passed on 0.2.2, so +38.
