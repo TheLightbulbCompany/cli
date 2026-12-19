@@ -573,7 +573,7 @@ pub fn ensure_running() -> Result<()> {
     ensure_running_within(Duration::from_secs(5))
 }
 
-/// `ensure_running`, waiting up to `wait` for launchd's daemon to answer.
+/// `ensure_running`, waiting up to `wait` for the daemon to answer.
 pub fn ensure_running_within(wait: Duration) -> Result<()> {
     let dir = paths::state_dir();
     let sock = dir.join(paths::SOCKET);
@@ -604,7 +604,7 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
         )
         .into());
     }
-    ensure_running_at(&daemon_exe()?, &dir)
+    ensure_running_at(&daemon_exe()?, &dir, wait)
 }
 
 /// The binary a daemon is started from: for the real install (the default state dir) the
@@ -623,12 +623,12 @@ fn daemon_exe() -> Result<PathBuf> {
 }
 
 /// `ensure_running` for an explicit binary and state dir (tests).
-pub fn ensure_running_at(exe: &Path, dir: &Path) -> Result<()> {
+pub fn ensure_running_at(exe: &Path, dir: &Path, wait: Duration) -> Result<()> {
     let sock = dir.join(paths::SOCKET);
     if answers_ping(&sock) {
         return Ok(());
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + wait;
     let mut child = spawn_daemon(exe, dir)?;
     let mut up = false;
     while !up && Instant::now() < deadline {
@@ -652,7 +652,7 @@ pub fn ensure_running_at(exe: &Path, dir: &Path) -> Result<()> {
     if up {
         Ok(())
     } else {
-        Err("daemon did not start within 5 s".into())
+        Err(format!("daemon did not start within {} s", wait.as_secs()).into())
     }
 }
 

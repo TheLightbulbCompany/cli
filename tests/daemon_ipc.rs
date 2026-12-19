@@ -6,6 +6,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 
+/// Long enough for a first start on a busy machine.
+const WAIT: Duration = Duration::from_secs(15);
+
 async fn connect(dir: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
     for _ in 0..50 {
         if let Ok(s) = UnixStream::connect(dir.join(paths::SOCKET)).await {
@@ -100,7 +103,7 @@ async fn two_ensure_running_calls_leave_one_daemon() {
     let calls: Vec<_> = (0..2)
         .map(|_| {
             let d = dir.path().to_path_buf();
-            tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d).unwrap())
+            tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT).unwrap())
         })
         .collect();
     for c in calls {
@@ -137,7 +140,7 @@ async fn ensure_running_right_after_shutdown_starts_a_new_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let exe = Path::new(env!("CARGO_BIN_EXE_lightbulb"));
     let d = dir.path().to_path_buf();
-    tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d).unwrap())
+    tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT).unwrap())
         .await
         .unwrap();
 
@@ -147,7 +150,7 @@ async fn ensure_running_right_after_shutdown_starts_a_new_daemon() {
         json!({"id": 1, "ok": true})
     );
     let d = dir.path().to_path_buf();
-    tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d).unwrap())
+    tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT).unwrap())
         .await
         .unwrap();
 
@@ -159,6 +162,15 @@ async fn ensure_running_right_after_shutdown_starts_a_new_daemon() {
     call(&mut lines, &mut w, json!({"id": 3, "op": "shutdown"})).await;
 }
 
+/// The caller's `wait` is what a direct start gets, as launchd's does: `setup` allows 15 s.
+#[test]
+fn a_direct_start_waits_as_long_as_its_caller_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let never_up = Path::new("/usr/bin/false");
+    let e = daemon::ensure_running_at(never_up, dir.path(), Duration::from_secs(1)).unwrap_err();
+    assert_eq!(e.to_string(), "daemon did not start within 1 s");
+}
+
 /// A daemon still flushing on shutdown holds the lock with no listener: the
 /// first spawned child loses the lock and exits, so ensure_running must respawn.
 #[tokio::test]
@@ -168,7 +180,7 @@ async fn ensure_running_respawns_when_a_dying_daemon_holds_the_lock() {
     let lock = std::fs::File::create(dir.path().join("daemon.lock")).unwrap();
     lock.try_lock().unwrap();
     let d = dir.path().to_path_buf();
-    let ensure = tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d));
+    let ensure = tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT));
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(lock);
     ensure.await.unwrap().unwrap();
