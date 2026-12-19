@@ -2,9 +2,17 @@ name: service-install
 
 # What an app that bundles lightbulb does on a Mac with real launchd: a first install, an update
 # over a running older release, and a start after the login job was unloaded. Run it before a tag.
+# `windows` is the same on a real Windows runner with Task Scheduler (a task deleted by hand, then
+# `setup`); it starts only by hand, so a pull request never waits on it.
 
 on:
   workflow_dispatch:
+    inputs:
+      first_windows_release:
+        description: "The first Windows release's tag (e.g. v0.12.0), for the update test; empty until a second Windows release exists (x64 only: the runner is x64)"
+        required: false
+        default: ""
+        type: string
   pull_request:
     paths: [Cargo.toml, src/cli.rs, .github/workflows/service-install.yml]
 
@@ -65,3 +73,104 @@ jobs:
           is "$want"
           launchctl print "$job" > /dev/null
           [ "$(pgrep -f 'lightbulb daemon' | wc -l | tr -d ' ')" = 1 ] || { pgrep -fl 'lightbulb daemon'; exit 1; }
+
+  windows:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    # PowerShell 7 and 5.1 alike; the account here is the runner's own, so the real task is used.
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      OLD_TAG: ${{ inputs.first_windows_release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+      # The real release, as a person has it. Its checksum is checked before it runs.
+      - name: Download the first Windows release
+        if: env.OLD_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:RUNNER_TEMP 'old'
+          New-Item -ItemType Directory -Force $old | Out-Null
+          gh release download $env:OLD_TAG --repo TheLightbulbCompany/cli --pattern 'lightbulb-windows-x86_64.zip*' --dir $old
+          if ($LASTEXITCODE) { throw "no Windows release $($env:OLD_TAG)" }
+          $zip = Join-Path $old 'lightbulb-windows-x86_64.zip'
+          $want = ((Get-Content -Raw "$zip.sha256").Trim() -split '\s+')[0]
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $want) { throw 'checksum mismatch' }
+          tar -x -f $zip -C $old
+          if ($LASTEXITCODE) { throw 'could not unpack the release' }
+          exit 0
+      - name: Install, update over a running release, delete the task by hand
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $new = Join-Path $PWD 'target\debug\lightbulb.exe'
+          $want = ((Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+          $task = "Lightbulb $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+          # The daemon that answers: `doctor` of the new program names it when it is older.
+          function Doctor { (& $new doctor 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+          function Is-Running($ver) {
+            for ($i = 0; $i -lt 30; $i++) {
+              $d = Doctor
+              if ($ver -ceq $want) {
+                if ($d -cmatch '(?m)^[^\r\n]*Background service[^\r\n]*\brunning\b(?![^\r\n]*\bnot\b)') { return }
+              } elseif ($d -cmatch "running $([regex]::Escape($ver)), not") { return }
+              Start-Sleep -Seconds 1
+            }
+            Write-Host $d
+            throw "want $ver"
+          }
+          function Task-Exists { schtasks /Query /TN $task *> $null; $LASTEXITCODE -eq 0 }
+
+          Write-Host '--- a first install by an app'
+          $before = (Get-ChildItem -Force (Join-Path $HOME '.claude'), (Join-Path $HOME '.codex') -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName) $($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
+          & $new service start
+          if ($LASTEXITCODE) { throw 'service start failed' }
+          Is-Running $want
+          if (-not (Task-Exists)) { throw 'service start made no task' }
+          $after = (Get-ChildItem -Force (Join-Path $HOME '.claude'), (Join-Path $HOME '.codex') -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName) $($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
+          if ($before -cne $after) { throw "service start touched a coding tool's folder" }
+
+          Write-Host '--- setup over it'
+          New-Item -ItemType Directory -Force (Join-Path $HOME '.claude') | Out-Null
+          & $new setup --no-downgrade
+          if ($LASTEXITCODE) { throw 'setup failed' }
+          Is-Running $want
+
+          if ($env:OLD_TAG) {
+            Write-Host '--- an update over a running first release'
+            $old = Join-Path $env:RUNNER_TEMP 'old\lightbulb.exe'
+            $oldVer = ((& $old --version | Out-String).Trim() -split ' ')[-1]
+            & $new setup --remove
+            Remove-Item -Recurse -Force (Join-Path $HOME '.lightbulb')
+            & $old setup --no-model
+            if ($LASTEXITCODE) { throw 'the first release did not set up' }
+            Is-Running $oldVer
+            & $new service start
+            if ($LASTEXITCODE) { throw 'service start did not update' }
+            Is-Running $want
+            & $new setup --no-downgrade
+            if ($LASTEXITCODE) { throw 'setup after the update failed' }
+            Is-Running $want
+          } else {
+            Write-Host '--- no first Windows release given: the update test is skipped'
+          }
+
+          Write-Host '--- a task deleted by hand, then setup'
+          schtasks /Delete /F /TN $task
+          if ($LASTEXITCODE) { throw 'could not delete the task' }
+          if (Task-Exists) { throw 'the task is still there' }
+          & $new setup --no-downgrade
+          if ($LASTEXITCODE) { throw 'setup after the delete failed' }
+          if (-not (Task-Exists)) { throw 'setup did not make the task again' }
+          Is-Running $want
+          $n = @(Get-CimInstance Win32_Process -Filter "Name = 'lightbulb.exe'" | Where-Object { $_.CommandLine -match ' daemon' }).Count
+          if ($n -ne 1) { Get-CimInstance Win32_Process -Filter "Name = 'lightbulb.exe'" | Format-List ProcessId, CommandLine; throw "$n daemons run, not one" }
+          exit 0
