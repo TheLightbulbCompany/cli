@@ -1600,6 +1600,79 @@ mod tests {
         }
     }
 
+    /// Each tool's driver over its fake, started as the tool is (on Windows through a `.cmd`
+    /// shim) from a home with a space, an accent and an apostrophe: it asks, is allowed, and
+    /// answers.
+    #[tokio::test]
+    async fn a_worker_runs_under_a_home_with_a_space_and_an_accent() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("Ana María O'Neil");
+        let folder = home.join("work/a1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let s = Store::open(&d.path().join("state.db")).unwrap();
+        fn no<T>(why: &str) -> T {
+            panic!("{why}")
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workers");
+        let bash = serde_json::json!({"tool": "Bash", "input": {"command": "ls"}});
+        let acp = serde_json::json!({"kind": "execute", "title": "ls"});
+        let opencode = serde_json::json!({"type": "bash", "pattern": "ls", "title": "ls"});
+        for (provider, fake, ask, allowed) in [
+            ("claude", "claude", bash, "allow"),
+            ("codex", "codex", "ls".into(), "accept"),
+            ("cursor", "acp", acp.clone(), "allow_once"),
+            ("grok", "acp", acp, "allow_once"),
+            ("opencode", "opencode", opencode, "once"),
+        ] {
+            let name = |ext: &str| format!("fake-{fake}.{ext}");
+            for file in [name("py"), name("cmd")] {
+                let (from, to) = (fixtures.join(&file), home.join(&file));
+                match cfg!(windows) {
+                    true => drop(std::fs::copy(from, to).unwrap()),
+                    // A link: a file this process wrote may not exec yet on Linux (ETXTBSY).
+                    false => drop(os::files::symlink(&from, &to)),
+                }
+            }
+            let program = home.join(name(if cfg!(windows) { "cmd" } else { "py" }));
+            let steps = serde_json::json!([{"ask": ask}, {"result": "héllo {last}"}]).to_string();
+            let p = Some(program.as_path());
+            let driver: Box<dyn Driver> = match provider {
+                "claude" => Box::new(claude::Claude::here(p, &home, &s).unwrap_or_else(no)),
+                "codex" => Box::new(codex::Codex::here(p, &home, &s).unwrap_or_else(no)),
+                "cursor" => Box::new(cursor::here(p, &home, &s).unwrap_or_else(no)),
+                "grok" => Box::new(grok::here(p, &home, &s).unwrap_or_else(no)),
+                _ => Box::new(opencode::here(p, &home, &s).unwrap_or_else(no)),
+            };
+            let mut env = driver.env();
+            env.extend([
+                ("FAKE_CLAUDE_SCRIPT", Some(steps.clone())),
+                ("FAKE_CODEX_SCRIPT", Some(steps.clone())),
+                ("FAKE_OPENCODE_SCRIPT", Some(steps.clone())),
+                ("FAKE_ACP_SCRIPT", Some(steps)),
+                ("FAKE_ACP_HARNESS", Some(provider.into())),
+            ]);
+            let argv = driver.argv(&folder, "s1");
+            let log = home.join(format!("{provider}.log"));
+            let (child, group) = driver::spawn(&argv, &env, &folder, &log).unwrap();
+            let (permission, mut asks) = tokio::sync::mpsc::channel::<PermissionRequest>(8);
+            let person = tokio::spawn(async move {
+                let ask = asks.recv().await.unwrap();
+                ask.reply.send(Decision::Allow).unwrap();
+            });
+            let relay = Relay {
+                permission,
+                session: oneshot::channel().0,
+            };
+            let run = driver.run(child, group.clone(), "do it".into(), relay);
+            let o = tokio::time::timeout(Duration::from_secs(40), run).await;
+            let said = || std::fs::read_to_string(&log).unwrap_or_default();
+            let o = o.unwrap_or_else(|_| panic!("{provider}: {}", said()));
+            assert_eq!(o.body, format!("héllo {allowed}"), "{provider}: {}", said());
+            assert_eq!(o.status, "done", "{provider}");
+            person.await.unwrap();
+        }
+    }
+
     #[test]
     fn no_launch_argv_contains_a_bypass_flag() {
         let folder = Path::new("/w/r1");

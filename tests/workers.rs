@@ -3,7 +3,7 @@
 //! ones (`fake-codex.py`, app-server JSON-RPC) or Cursor and Grok ones (`fake-acp.py`, ACP) or
 //! OpenCode ones (`fake-opencode.py`, HTTP and SSE), A assigns work to `<B>/<harness>:new`. Real
 //! daemons; B's dialogs are a fake `osascript` the test clicks (`Pair::click`), or a fixed answer.
-#![cfg(unix)] // windows: task 19
+#![cfg(unix)] // windows: task 22 (needs `common` on the pipe, and a dialog: tasks 8, 12, 15)
 
 use lightbulb::store::Worker;
 use lightbulb::workers::{self, Policy};

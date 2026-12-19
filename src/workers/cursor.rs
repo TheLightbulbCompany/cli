@@ -3,6 +3,7 @@
 
 use super::acp::Acp;
 use super::driver::{find, uncommented};
+use crate::os;
 use crate::store::Store;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -25,12 +26,6 @@ pub const FOLDER_CONFIG: &str = "this worker's folder has a Cursor Agent config 
 
 /// Exactly what follows the program.
 pub const ARGS: &[&str] = &["acp"];
-
-/// Where installers put Cursor Agent outside a home.
-const SYSTEM: [&str; 2] = [
-    "/opt/homebrew/bin/cursor-agent",
-    "/usr/local/bin/cursor-agent",
-];
 
 /// `permissions.allow` rules that allow every command or write without a prompt.
 const WILDCARDS: [&str; 6] = [
@@ -63,7 +58,13 @@ pub fn here(knob: Option<&Path>, home: &Path, store: &Store) -> Result<Acp, &'st
 /// part of the start that reads the store.
 pub fn installed(knob: Option<&Path>, home: &Path, store: &Store) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
-    program(knob, home, &SYSTEM.map(Path::new), store, path.as_deref())
+    program(
+        knob,
+        home,
+        &os::tool_paths(home, "cursor-agent"),
+        store,
+        path.as_deref(),
+    )
 }
 
 /// `here` once the program is found (`installed`, `None`: not found): the person's config is
@@ -114,13 +115,13 @@ pub fn config_dir(home: &Path, cursor_dir: Option<&OsStr>, xdg: Option<&OsStr>) 
 pub fn program(
     knob: Option<&Path>,
     home: &Path,
-    system: &[&Path],
+    system: &[impl AsRef<Path>],
     store: &Store,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    let known = [home.join(".local/bin/cursor-agent")]
+    let known = os::program_files(&home.join(".local/bin/cursor-agent"))
         .into_iter()
-        .chain(system.iter().map(|p| p.to_path_buf()))
+        .chain(system.iter().map(|p| p.as_ref().to_path_buf()))
         .collect();
     find(
         knob,
@@ -203,7 +204,7 @@ mod tests {
         );
         let s = Store::open(&d.path().join("state.db")).unwrap();
         let system_exe = sys.join("cursor-agent");
-        let system = [system_exe.as_path()];
+        let system = os::program_files(&system_exe);
         let path = std::env::join_paths([&bin]).unwrap();
         let find = || program(None, &home, &system, &s, Some(&path));
         assert_eq!(find(), None);
