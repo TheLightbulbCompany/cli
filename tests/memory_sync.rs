@@ -88,6 +88,23 @@ async fn me_scope_stays_home_team_scope_syncs() {
     assert!(held(&a, &ka).contains(&mine));
 }
 
+/// Team memory stays with the team it was written for: what was held when a team was left goes to
+/// no member of the next one, and is still read here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_left_teams_memory_does_not_reach_the_next_team() {
+    let (a, b) = (Env::new(), Env::new());
+    let old = remember(&a, op("old", "for the old team", Scope::Team));
+    a.store().clear_roster().unwrap(); // what leaving, a removal and joining another team all do
+    seed_pair(&a, &b);
+    let new = remember(&a, op("new", "for this team", Scope::Team));
+    common::start_pair(&a, &b, "", &[]);
+    let ka = a.identity().key;
+    until(10, "B holds the new entry", || held(&b, &ka).contains(&new));
+    assert_eq!(held(&b, &ka), [new]);
+    let facts = memory::facts(&a.store(), Some(Scope::Team), None).unwrap();
+    assert!(facts.iter().any(|f| f.id == old.id), "A still reads it");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entry_written_on_live_link_arrives_without_reconnect() {
     let (a, b) = common::pair(&[]);
