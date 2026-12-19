@@ -583,9 +583,15 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
     }
     let installed = std::env::var_os(paths::HOME_ENV).is_none()
         && os::home_dir().is_some_and(|h| os::service::installed(&h));
+    let began = Instant::now();
+    if let (true, Some(h)) = (installed, os::home_dir()) {
+        cli::sweep_programs(&h); // the task cannot run a program an update left aside
+    }
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
     if installed && os::service::kick() {
-        let deadline = Instant::now() + wait;
+        // Windows: 2 s of a hook's 5, so a daemon started directly still has its turn.
+        let share = if os::WINDOWS { wait * 2 / 5 } else { wait };
+        let deadline = Instant::now() + share;
         let mut looked = 0;
         while Instant::now() < deadline {
             if answers_ping(&sock) {
@@ -609,7 +615,13 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
             .into());
         }
     }
-    ensure_running_at(&daemon_exe()?, &dir, wait)
+    let left = if os::WINDOWS {
+        wait.saturating_sub(began.elapsed())
+            .max(Duration::from_secs(1))
+    } else {
+        wait
+    };
+    ensure_running_at(&daemon_exe()?, &dir, left)
 }
 
 /// The binary a daemon is started from: for the real install (the default state dir) the
@@ -646,8 +658,15 @@ pub fn ensure_running_at(exe: &Path, dir: &Path, wait: Duration) -> Result<()> {
         }
     }
     // A child that lost the lock to another daemon would wait for it forever: stop it, so
-    // bursts of callers do not pile up waiting daemons.
-    if up && os::proc::lock_holder(dir).is_some_and(|h| h != child.id()) {
+    // bursts of callers do not pile up waiting daemons. On Windows also when none answered: it
+    // would take over much later, perhaps after an update, as the old program.
+    let holder = os::proc::lock_holder(dir);
+    let waits = if up {
+        holder.is_some_and(|h| h != child.id())
+    } else {
+        os::WINDOWS && holder != Some(child.id())
+    };
+    if waits {
         let _ = child.kill();
     }
     // Reap the last child whenever it exits, so a long-lived caller is not

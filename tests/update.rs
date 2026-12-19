@@ -56,7 +56,7 @@ fn stub(path: &Path, version: &str) {
     let body = format!(
         r#"fn main() {{
     match std::env::args().nth(1).as_deref() {{
-        Some("version") => println!("lightbulb {version}"),
+        Some("version" | "--version") => println!("lightbulb {version}"),
         Some("setup") => {{
             let code = std::env::var("LB_TEST_SETUP_EXIT").map_or(0, |c| c.parse().unwrap());
             std::process::exit(code)
@@ -315,6 +315,27 @@ fn an_update_replaces_a_running_program() {
     }
     assert_eq!(fs::read_dir(&bin).unwrap().count(), PROGRAMS.len());
     assert_eq!(installed(&env), "lightbulb 9.9.9");
+}
+
+/// The signature names no version, so an old signed archive can be offered under a newer tag.
+#[cfg(windows)]
+#[test]
+fn an_archive_of_another_version_changes_nothing() {
+    let env = Env::new();
+    let canon = canonical(&env);
+    fs::create_dir_all(canon.parent().unwrap()).unwrap();
+    fs::write(&canon, "MZ old").unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    release(rel.path(), "v9.9.9", None);
+    sign(rel.path(), "v9.9.10", None);
+    let o = update(&env, rel.path(), &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    let said = text(&o.stderr);
+    assert!(
+        said.contains("holds lightbulb 9.9.9; nothing changed"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&canon).unwrap(), "MZ old");
 }
 
 #[test]

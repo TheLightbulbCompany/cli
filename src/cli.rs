@@ -1490,12 +1490,22 @@ fn relay_host(url: &str) -> String {
 
 // ---- alias and launchd ------------------------------------------------------------------
 
+/// Puts back an installed program that an interrupted update left only aside, and removes what
+/// finished ones did (`os::proc::sweep_replaced`).
+pub fn sweep_programs(home: &Path) {
+    let canon = canonical(home);
+    for p in os::HELPERS.iter().chain([&os::PROGRAM]) {
+        os::proc::sweep_replaced(&canon.with_file_name(p));
+    }
+}
+
 /// Puts this executable at the canonical path (unless it is already there with the same
-/// bytes), what belongs beside it (`os::HELPERS`) there too, and `~/.local/bin/lightbulb` at that, replacing any link there; a regular file there
-/// is left alone. Returns what to say; only a person's own run (`person`) edits their shell
-/// profile (`command_lines`). On Windows there is no link: the folder goes on the user's PATH,
-/// whoever runs it.
+/// bytes), what belongs beside it (`os::HELPERS`) there too, and `~/.local/bin/lightbulb` at
+/// that, replacing any link there; a regular file there is left alone. Returns what to say; only
+/// a person's own run (`person`) edits their shell profile (`command_lines`). On Windows there is
+/// no link: the folder goes on the user's PATH, whoever runs it.
 pub fn install_alias(home: &Path, exe: &Path, person: bool) -> Result<String> {
+    sweep_programs(home);
     let canon = canonical(home);
     if exe != canon {
         let mut new = vec![];
@@ -1515,10 +1525,20 @@ pub fn install_alias(home: &Path, exe: &Path, person: bool) -> Result<String> {
                 let tmp = to.with_extension("tmp");
                 fs::copy(&from, &tmp).map_err(|e| format!("{}: {e}", from.display()))?;
                 os::files::make_executable(&tmp)?;
+                // On the disk before it has the program's name: a power cut must not leave that
+                // name on an empty file.
+                if os::WINDOWS {
+                    fs::File::options().write(true).open(&tmp)?.sync_all()?;
+                }
                 new.push((tmp, to));
             }
         }
-        os::proc::replace_exe(&new)?;
+        let swapped = os::proc::replace_exe(&new);
+        // Still there only when that failed.
+        for (tmp, _) in &new {
+            let _ = fs::remove_file(tmp);
+        }
+        swapped?;
     }
     if os::WINDOWS {
         return Ok(path_entry(home, canon.parent().unwrap()));
@@ -1669,6 +1689,16 @@ fn install_release(home: &Path, base: &str, tag: &str) -> Result<bool> {
         if test_env("LIGHTBULB_ALLOW_UNSIGNED").is_none() {
             os::verify_signature(&new)?;
         }
+        // The signature names no version: an old signed archive under a newer tag is refused.
+        if os::WINDOWS {
+            let is = installed_version(&new)?;
+            if is.as_deref().and_then(parse_version) != parse_version(tag) {
+                let is = is.as_deref().unwrap_or("no version");
+                return Err(
+                    format!("The {tag} download holds lightbulb {is}; nothing changed.").into(),
+                );
+            }
+        }
         install_alias(home, &new, false)?;
         Ok(true)
     })();
@@ -1715,11 +1745,7 @@ pub fn refresh_setup(dir: &Path) {
     if !is_installed_exe(&home) {
         return;
     }
-    let canon = canonical(&home);
-    os::proc::sweep_replaced(&canon);
-    for h in os::HELPERS {
-        os::proc::sweep_replaced(&canon.with_file_name(h));
-    }
+    sweep_programs(&home);
     let last = fs::read_to_string(dir.join(SETUP_VERSION)).ok();
     if !setup_due(last.as_deref(), VERSION) || fs::write(dir.join(SETUP_VERSION), VERSION).is_err()
     {
@@ -1995,9 +2021,11 @@ fn running_version() -> Option<String> {
 }
 
 /// Makes the daemon that answers the one `exe` is: left alone when it already is (and the
-/// installed service names `exe`), else replaced (`install_job`; on Linux: stopped and started). launchd accepting the job is not a daemon answering, so it ends by starting one
-/// directly if needed and checking its version (`want`: `exe`'s, known without running a binary
-/// this process just copied: macOS scans a fresh binary slowly on its first run). Exit 0 only when `exe`'s version answers.
+/// installed service names `exe`), else replaced (`install_job`; on Linux: stopped and started).
+/// launchd accepting the job is not a daemon answering, so it ends by starting one directly if
+/// needed and checking its version (`want`: `exe`'s, known without running a binary this process
+/// just copied: macOS scans a fresh binary slowly on its first run). Exit 0 only when `exe`'s
+/// version answers.
 fn ensure_service(home: &Path, exe: &Path, want: Option<String>) -> Result<i32> {
     let running = running_version();
     let managed = os::service::KIND.is_some();
