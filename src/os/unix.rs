@@ -65,6 +65,32 @@ pub fn passwd_home() -> Option<PathBuf> {
     )))
 }
 
+/// The variable that names the home folder.
+pub const HOME_VAR: &str = "HOME";
+
+/// The program, as it is installed.
+pub const PROGRAM: &str = "lightbulb";
+/// What is installed beside it.
+pub const HELPERS: &[&str] = &[];
+
+/// Whether a worker keeps running when the daemon that started it ends.
+pub const WORKERS_OUTLIVE_THE_DAEMON: bool = true;
+
+/// The system's own program `name`.
+pub fn system_program(name: &str) -> PathBuf {
+    name.into()
+}
+
+/// Whether the install folder itself is on this user's PATH: a link in `~/.local/bin` is, here.
+pub fn on_user_path(_dir: &Path) -> bool {
+    false
+}
+
+/// Nothing to add (`on_user_path`).
+pub fn add_to_user_path(_home: &Path, _dir: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// This user's id (launchd's name for its domain).
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -321,7 +347,7 @@ pub mod proc {
     use std::fs::File;
     use std::io::{self, Write};
     use std::os::unix::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     /// What `signal_each` sends: asked to end, and killed.
@@ -504,10 +530,11 @@ pub mod proc {
         }
     }
 
-    /// Puts `new` at `dest`, which may be running: renamed over it, so the running one keeps its
+    /// Puts each `new` at its `dest`, which may be running: renamed over it, so the running one keeps its
     /// own file.
-    pub fn replace_exe(new: &Path, dest: &Path) -> io::Result<()> {
-        std::fs::rename(new, dest)
+    pub fn replace_exe(new: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+        new.iter()
+            .try_for_each(|(new, dest)| std::fs::rename(new, dest))
     }
 
     /// Removes what `replace_exe` left beside `dest`: nothing, here.

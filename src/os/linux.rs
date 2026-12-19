@@ -144,3 +144,63 @@ pub fn peer_pid(fd: std::os::fd::RawFd) -> Result<u32> {
 pub fn mark_downloaded(_: &Path) -> io::Result<()> {
     Ok(())
 }
+
+/// This build's release asset (`install.sh` picks the same one).
+#[cfg(target_arch = "aarch64")]
+pub const ASSET: &str = "lightbulb-linux-arm64.tar.gz";
+#[cfg(target_arch = "x86_64")]
+pub const ASSET: &str = "lightbulb-linux-x86_64.tar.gz";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("no release asset for this Linux architecture (arm64 and x86_64 only)");
+
+/// The release key signs what is installed here (`cli::release_key`), not codesign.
+pub const CODESIGNED: bool = false;
+
+/// Nothing to check in the program itself (`CODESIGNED`).
+pub fn verify_signature(_bin: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// The background service: none is written here.
+pub mod service {
+    use crate::cli::NO_SERVICE;
+    use crate::Result;
+    use std::path::Path;
+
+    pub use crate::os::Status;
+
+    pub const KIND: Option<&str> = None;
+
+    pub fn installed(_home: &Path) -> bool {
+        false
+    }
+
+    pub fn current(_home: &Path, _exe: &Path) -> bool {
+        false
+    }
+
+    pub fn load(_home: &Path) {}
+
+    pub fn install(_home: &Path, _exe: &Path) -> Result<bool> {
+        Err(NO_SERVICE.into())
+    }
+
+    pub fn refresh(_home: &Path, _exe: &Path) -> Result<()> {
+        Err(NO_SERVICE.into())
+    }
+
+    pub fn kick() -> bool {
+        false
+    }
+
+    pub fn uninstall(_home: &Path) -> Result<()> {
+        Err(NO_SERVICE.into())
+    }
+
+    pub fn status(_home: &Path) -> Status {
+        Status {
+            enabled: false,
+            loaded: false,
+        }
+    }
+}

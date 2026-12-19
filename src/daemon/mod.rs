@@ -550,8 +550,8 @@ pub fn user_name() -> String {
 }
 
 /// Makes sure a daemon is listening on this user's socket, starting one if not. When the
-/// launchd job is installed (macOS, the default state dir), launchd starts it, so there is
-/// never a second owner; otherwise this binary spawns one.
+/// service is installed (the default state dir), the system's service manager starts it, so
+/// there is never a second owner; otherwise this binary spawns one.
 pub fn ensure_running() -> Result<()> {
     ensure_running_within(Duration::from_secs(5))
 }
@@ -568,24 +568,33 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
     if key_mismatch(&dir).unwrap_or(false) {
         return Err(KEY_MISMATCH.into());
     }
-    let launchd = cfg!(target_os = "macos")
-        && cli::use_launchctl()
-        && std::env::var_os(paths::HOME_ENV).is_none()
-        && os::home_dir().is_some_and(|h| cli::plist_path(&h).exists());
+    let installed = std::env::var_os(paths::HOME_ENV).is_none()
+        && os::home_dir().is_some_and(|h| os::service::installed(&h));
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
-    if launchd && cli::kickstart() {
+    if installed && os::service::kick() {
         let deadline = Instant::now() + wait;
+        let mut looked = 0;
         while Instant::now() < deadline {
             if answers_ping(&sock) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
+            looked += 1;
+            // Task Scheduler drops a start asked for while the last run is still ending.
+            if os::WINDOWS && looked % 10 == 0 {
+                os::service::kick();
+            }
         }
-        return Err(format!(
-            "launchd's daemon did not answer within {} s",
-            wait.as_secs()
-        )
-        .into());
+        // Task Scheduler says yes to a start it then cannot make (nobody is signed in at the
+        // screen, only over ssh): there, go on and spawn one.
+        if !os::WINDOWS {
+            return Err(format!(
+                "{}'s daemon did not answer within {} s",
+                os::service::KIND.unwrap_or_default(),
+                wait.as_secs()
+            )
+            .into());
+        }
     }
     ensure_running_at(&daemon_exe()?, &dir, wait)
 }
