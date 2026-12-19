@@ -1,6 +1,6 @@
 //! Starting, holding and ending processes.
 
-use super::files::rename;
+use super::files::{rename, with_user};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
@@ -13,6 +13,9 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{
     SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevationType, TokenElevationTypeFull,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -98,6 +101,30 @@ pub fn lock_holder(dir: &Path) -> Option<u32> {
 /// Writes our pid where `lock_holder` reads it; `lock` is `dir`'s `daemon.lock`, held.
 pub fn note_holder(dir: &Path, _lock: &File) -> io::Result<()> {
     std::fs::write(pid_path(dir), format!("{}\n", std::process::id()))
+}
+
+/// Whether this process runs as administrator while this user's programs usually do not ("Run as
+/// administrator"). Not where everything of the user's has full rights (User Account Control is
+/// off): the scheduled task has them there too. What cannot be read counts as no.
+pub fn raised() -> bool {
+    let kind = with_user(|token, _| {
+        let (mut kind, mut len) = (0, 0);
+        // SAFETY: a live token handle; the size passed is `kind`'s, the type this class fills.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevationType,
+                std::ptr::from_mut(&mut kind).cast(),
+                size_of_val(&kind) as u32,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(kind)
+    });
+    kind.is_ok_and(|k| k == TokenElevationTypeFull)
 }
 
 /// Returns once this process is asked to stop: Ctrl-C or Ctrl-Break, or its console closing.

@@ -640,10 +640,17 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
             os::proc::restore_missing(&p);
         }
     }
+    // From a terminal with more rights than the task's, only the task may start it: one started
+    // directly would run with those rights, and so would every worker of its.
+    let raised = installed && os::proc::raised();
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
     if installed && os::service::kick() {
         // Windows: 2 s of a hook's 5, so a daemon started directly still has its turn.
-        let share = if os::WINDOWS { wait * 2 / 5 } else { wait };
+        let share = if os::WINDOWS && !raised {
+            wait * 2 / 5
+        } else {
+            wait
+        };
         let deadline = Instant::now() + share;
         let mut looked = 0;
         while Instant::now() < deadline {
@@ -667,6 +674,9 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
             )
             .into());
         }
+    }
+    if raised {
+        return Err(os::words::RAISED.into());
     }
     let left = if os::WINDOWS {
         wait.saturating_sub(began.elapsed())

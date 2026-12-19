@@ -17,6 +17,9 @@ pub const LAN_BLOCKED: &str = "net: this program was refused a send to the local
 /// What `doctor` says of `Local network` when Windows Firewall blocks the program.
 pub const FIREWALL_BLOCKS: &str = "Windows Firewall blocks lightbulb.exe, so teammates on the same network may not be found or connect directly. Other routes still work. An administrator can allow lightbulb.exe in Windows Security.";
 
+/// What an administrator terminal on Windows reads when the scheduled task started no service.
+pub const RAISED: &str = "The background service did not start, and Lightbulb does not start it with administrator rights. Run this again in a normal PowerShell window. Over SSH, sign in at that computer's screen first.";
+
 /// `--help` text that names the service.
 #[cfg(not(windows))]
 pub const HELP_DAEMON: &str =
@@ -75,7 +78,13 @@ mod tests {
     #[test]
     fn what_windows_reads_names_no_other_system() {
         if cfg!(windows) {
-            let all = [NO_ANSWER_HINT, LAN_BLOCKED, FIREWALL_BLOCKS, HELP_DAEMON];
+            let all = [
+                NO_ANSWER_HINT,
+                LAN_BLOCKED,
+                FIREWALL_BLOCKS,
+                RAISED,
+                HELP_DAEMON,
+            ];
             for s in all.iter().map(|s| s.to_lowercase()) {
                 for bad in ["macos", "keychain", "launchd", "chmod", "login item"] {
                     assert!(!s.contains(bad), "{s}");

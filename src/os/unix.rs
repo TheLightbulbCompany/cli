@@ -452,6 +452,12 @@ pub mod proc {
         true
     }
 
+    /// Whether this process has more rights than this user's programs usually do. Only Windows
+    /// has such terminals; root is another user here.
+    pub fn raised() -> bool {
+        false
+    }
+
     /// Starts `c` so that it outlives the caller, and what ends the caller.
     pub fn spawn_detached(c: &mut Command) -> io::Result<Child> {
         // Its own session, not only its own group: an agent's sandbox that ends a command by
