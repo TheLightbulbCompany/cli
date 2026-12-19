@@ -25,7 +25,7 @@ fn powershell() -> PathBuf {
 
 /// Whether an enabled rule blocks what comes in to `exe`, by what its own filter names. A rule
 /// for another program is not counted. No rule, an error or no answer in 10 s: false.
-/// ponytail: only the computer's own rules are read, so a block set by company policy is not seen.
+/// Not known: whether a block set by company policy is among the rules this object lists.
 pub fn firewall_blocks(exe: &Path) -> bool {
     let mut c = Command::new(powershell());
     c.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
