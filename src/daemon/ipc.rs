@@ -1963,7 +1963,8 @@ async fn stage_files(
                     .then(|| files::stage(&state, &p, name.as_deref()));
                 match f {
                     Some(Ok(f)) => Ok(f.wire()),
-                    _ => Err(p),
+                    Some(Err(e)) => Err((p, e.to_string())),
+                    None => Err((p, "not an absolute path".into())),
                 }
             })
             .collect::<Result<Vec<_>, _>>()
@@ -1971,11 +1972,14 @@ async fn stage_files(
     .await;
     match staged {
         Ok(Ok(refs)) => Ok(Some(refs)),
-        Ok(Err(p)) => Err(Response::err_with(
-            id,
-            BAD_REQUEST,
-            json!({ "reason": "bad_file", "file": p }),
-        )),
+        Ok(Err((p, why))) => {
+            let mut more = json!({ "reason": "bad_file", "file": p });
+            // OneDrive may not give a file that is only online.
+            if os::WINDOWS {
+                more["why"] = why.into();
+            }
+            Err(Response::err_with(id, BAD_REQUEST, more))
+        }
         Err(_) => Err(Response::err(id, INTERNAL)),
     }
 }

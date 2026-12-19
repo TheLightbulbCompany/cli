@@ -270,6 +270,11 @@ pub mod files {
         o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
     }
 
+    /// Opens `p` for reading, as `no_follow` does.
+    pub fn open_nofollow(p: &Path) -> io::Result<File> {
+        no_follow(OpenOptions::new().read(true)).open(p)
+    }
+
     /// `o` never waits on a FIFO or a device; a link is followed.
     pub fn no_wait(o: &mut OpenOptions) -> &mut OpenOptions {
         o.custom_flags(libc::O_NONBLOCK)
