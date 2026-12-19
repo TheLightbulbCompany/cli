@@ -12,6 +12,13 @@ pub fn private_dir(_p: &Path) -> io::Result<()> {
     unsupported()
 }
 
+/// Creates the folder `p` for this user only; one that exists is an error, and its parent must
+/// be there.
+// windows: task 6
+pub fn new_private_dir(_p: &Path) -> io::Result<()> {
+    unsupported()
+}
+
 /// Makes `p` (a folder or a file) this user's only.
 // windows: task 6
 pub fn make_private(_p: &Path) -> io::Result<()> {

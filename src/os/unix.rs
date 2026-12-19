@@ -48,11 +48,14 @@ pub fn home_dir() -> Option<PathBuf> {
 /// The account's home directory, from its passwd entry.
 pub fn passwd_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
+    // SAFETY: getuid has no preconditions; getpwuid returns null or an entry of its own.
     let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    // SAFETY: `pw` is not null where it is read, and the entry stays until the next getpw call.
     if pw.is_null() || unsafe { (*pw).pw_dir.is_null() } {
         return None;
     }
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        // SAFETY: neither pointer is null (above), and `pw_dir` is NUL-terminated.
         unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes(),
     )))
 }
@@ -72,6 +75,7 @@ pub fn resolve(p: &Path) -> io::Result<PathBuf> {
 pub fn local_tm(t: i64) -> Option<libc::tm> {
     // SAFETY: `tm` is plain data, and `localtime_r` writes only the one we pass it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to locals that live across the call.
     let ok = !unsafe { libc::localtime_r(&(t as libc::time_t), &mut tm) }.is_null();
     ok.then_some(tm)
 }
@@ -103,12 +107,15 @@ pub fn multicast_up() -> bool {
     let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
     let mut found = false;
     let mut p = head;
+    // SAFETY: null or an entry of the list, which lives until `freeifaddrs`.
     while let Some(i) = unsafe { p.as_ref() } {
+        // SAFETY: null or an address of that entry.
         let v4 =
             unsafe { i.ifa_addr.as_ref() }.is_some_and(|a| a.sa_family as i32 == libc::AF_INET);
         found |= v4 && i.ifa_flags & want == want && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0;
         p = i.ifa_next;
     }
+    // SAFETY: `head` came from `getifaddrs`, is freed once and not read again.
     unsafe { libc::freeifaddrs(head) };
     found
 }
@@ -121,7 +128,7 @@ pub fn same_computer_dir() -> Option<PathBuf> {
     if let Some(d) = OURS.get() {
         return Some(d.clone());
     }
-    let uid = unsafe { libc::getuid() };
+    let uid = uid();
     let d = PathBuf::from(format!("/tmp/lightbulb-{uid}"));
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
     let m = std::fs::symlink_metadata(&d).ok();
@@ -153,6 +160,12 @@ pub mod files {
             .mode(0o700)
             .create(p)
             .and_then(|_| std::fs::set_permissions(p, Permissions::from_mode(0o700)))
+    }
+
+    /// Creates the folder `p` for this user only; one that exists is an error, and its parent
+    /// must be there.
+    pub fn new_private_dir(p: &Path) -> io::Result<()> {
+        DirBuilder::new().mode(0o700).create(p)
     }
 
     /// The mode of what only this user may read: 0700 for a folder, 0600 for a file.

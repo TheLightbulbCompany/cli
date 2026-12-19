@@ -25,6 +25,8 @@ pub use windows::*;
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 compile_error!("Lightbulb builds for macOS, Linux and Windows only");
 
+pub const WINDOWS: bool = cfg!(windows);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Process {
     pub pid: u32,
@@ -68,6 +70,19 @@ mod tests {
         );
         assert_eq!(short_name("mac"), "mac");
         assert_eq!(short_name(&"a".repeat(80)).len(), 64);
+    }
+
+    #[test]
+    fn a_new_private_folder_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a");
+        files::new_private_dir(&p).unwrap();
+        assert!(files::is_private(&p).unwrap());
+        let again = files::new_private_dir(&p).unwrap_err();
+        assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists);
+        // Never its parents: a gone one is an error.
+        assert!(files::new_private_dir(&dir.path().join("b/c")).is_err());
+        assert!(!dir.path().join("b").exists());
     }
 
     #[cfg(unix)] // windows: task 4

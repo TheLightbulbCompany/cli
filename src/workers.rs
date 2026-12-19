@@ -303,7 +303,7 @@ pub fn workspace(base: &Path, id: &str, meta: &Meta) -> Result<(PathBuf, bool)> 
         }
     }
     if !dir.exists() {
-        os::files::private_dir(&dir)?;
+        os::files::new_private_dir(&dir)?;
     }
     os::files::make_private(&dir)?;
     Ok((dir, meta.repo.is_some() && !made))

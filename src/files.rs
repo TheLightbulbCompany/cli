@@ -84,13 +84,16 @@ pub fn dir(state: &Path) -> PathBuf {
     state.join("files")
 }
 
-/// `dir`, created 0700: before anything is written to it.
-fn create_dir(state: &Path) -> PathBuf {
+/// `dir`, created 0700: before anything is written to it. On Windows a file is private only
+/// through its folder, so a folder that cannot be made private is an error there; elsewhere each
+/// file's own mode keeps it.
+fn create_dir(state: &Path) -> std::io::Result<PathBuf> {
     let d = dir(state);
-    if std::fs::create_dir_all(&d).is_ok() {
-        let _ = os::files::make_private(&d);
+    let private = std::fs::create_dir_all(&d).and_then(|()| os::files::make_private(&d));
+    if os::WINDOWS {
+        private?;
     }
-    d
+    Ok(d)
 }
 
 /// Opens `path` for reading without following a symlink there, and without waiting on a FIFO
@@ -119,10 +122,10 @@ pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
     }
     let mut src = open_nofollow(path)?;
     // Checked again on what was opened: the path may have changed since.
-    if !ok(&src.metadata()?) {
+    if !os::files::is_plain(&src)? || !ok(&src.metadata()?) {
         return Err("not a regular file within the size cap".into());
     }
-    let d = create_dir(state);
+    let d = create_dir(state)?;
     let tmp = d.join(format!("{}.tmp", ulid::Ulid::generate()));
     let copied = (|| -> Result<FileRef> {
         let mut out =
@@ -328,7 +331,7 @@ fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
         _ => (name, String::new()),
     };
     let mut src = open_nofollow(stored)?;
-    if !src.metadata()?.file_type().is_file() {
+    if !os::files::is_plain(&src)? {
         return Err("not a file".into());
     }
     for n in 1..10_000 {
@@ -504,8 +507,11 @@ fn to_serve(d: &Daemon, member_key: &str, sha256: &str) -> Option<(File, u64)> {
         return None;
     }
     let file = open_nofollow(&dir(&d.dir).join(sha256)).ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_file().then_some((file, meta.len()))
+    if !os::files::is_plain(&file).ok()? {
+        return None;
+    }
+    let size = file.metadata().ok()?.len();
+    Some((file, size))
 }
 
 /// Appends what `r` yields to `part` until it holds `size` bytes (nothing past them is read),
@@ -523,12 +529,11 @@ pub async fn receive_into(
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(true);
     let mut out = os::files::no_follow(os::files::private(&mut options)).open(part)?;
-    let meta = out.metadata()?;
-    if !meta.is_file() {
+    if !os::files::is_plain(&out)? {
         return Err("not a file".into());
     }
     os::files::make_private_open(&out)?;
-    let mut held = meta.len();
+    let mut held = out.metadata()?.len();
     let mut buf = vec![0; CHUNK];
     while held < size {
         let want = (size - held).min(CHUNK as u64) as usize;
@@ -565,7 +570,7 @@ pub async fn fetch(d: &Arc<Daemon>, member_key: &str, f: &FileRef) -> Result<()>
         return Ok(());
     }
     let conn = d.peers.conn_of(member_key).ok_or("not connected")?;
-    let part = create_dir(&d.dir).join(part_name(&f.sha256, net::short(member_key)));
+    let part = create_dir(&d.dir)?.join(part_name(&f.sha256, net::short(member_key)));
     let mut offset = std::fs::symlink_metadata(&part).map_or(0, |m| m.len());
     if offset > f.size {
         std::fs::remove_file(&part)?;
@@ -635,7 +640,7 @@ mod tests {
     fn setup() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("state.db")).unwrap();
-        create_dir(d.path());
+        create_dir(d.path()).unwrap();
         (d, s)
     }
 
