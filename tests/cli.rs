@@ -1,4 +1,5 @@
 //! Drives the built binary against a temp state dir and a temp HOME.
+#![cfg(unix)] // windows: task 14
 
 use lightbulb::os;
 use serde_json::{json, Value};

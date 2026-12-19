@@ -1,5 +1,6 @@
 //! `lightbulb update` against a fake release folder (`LIGHTBULB_RELEASE_BASE=file://…`),
 //! its `.sha256` signed with a test release key (`LIGHTBULB_RELEASE_KEY`).
+#![cfg(unix)] // windows: task 16
 
 mod common;
 

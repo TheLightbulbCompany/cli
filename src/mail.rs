@@ -1648,6 +1648,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // windows: task 4
     use crate::{os, store::Session};
 
     fn setup() -> (tempfile::TempDir, Store) {
@@ -1699,6 +1700,7 @@ mod tests {
     }
 
     /// A registered session; `alive` picks this process's real birth time, else a wrong one.
+    #[cfg(unix)] // windows: task 4
     fn register(store: &Store, key: &str, alive: bool) {
         let birth = os::process(std::process::id()).unwrap().birth_micros;
         store
@@ -1904,6 +1906,7 @@ mod tests {
         receipt(store, &Key(from), rid).unwrap().unwrap().state
     }
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn send_stores_then_take_delivers_then_mark_read() {
         let (_d, s) = setup();
@@ -2129,6 +2132,7 @@ mod tests {
         assert_eq!((t, h), (first, 1));
     }
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn mail_for_a_gone_session_expires_after_24h() {
         let (_d, s) = setup();
@@ -2175,6 +2179,7 @@ mod tests {
         assert_eq!(take(&s, &k("m/bob"), 1000 + 100 * HOLD_S).unwrap().len(), 1);
     }
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn resumed_session_gets_the_mail_that_waited() {
         let (_d, s) = setup();
@@ -2604,6 +2609,7 @@ mod tests {
         assert!(receipt(&s, &k("c"), "req-1").unwrap().is_none());
     }
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn a_read_message_loses_its_text_but_the_terminal_keeps_its_own() {
         let (_d, s) = setup();

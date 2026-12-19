@@ -2,6 +2,7 @@
 //! The caller is pinned with LIGHTBULB_CONNECT_HOOK_CALLER, since the test runner is not
 //! an agent. That override is compiled out of release builds, so `cargo test --release`
 //! fails the pinned tests here; run them in a debug build.
+#![cfg(unix)] // windows: task 17
 
 use lightbulb::{os, paths};
 use serde_json::{json, Value};

@@ -214,6 +214,7 @@ fn from_doc(doc: &DocumentMut) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -261,6 +262,7 @@ mod tests {
         assert_eq!(expand_home("/a/~"), PathBuf::from("/a/~"));
     }
 
+    #[cfg(unix)] // windows: task 6
     #[test]
     fn config_defaults_and_set_round_trip() {
         let dir = tempfile::tempdir().unwrap();

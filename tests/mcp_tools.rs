@@ -1,6 +1,7 @@
 //! `mcp` driven over stdio as an agent drives it: the built binary, JSON-RPC lines.
 //! The calling agent is pinned with LIGHTBULB_CONNECT_HOOK_CALLER (debug builds only),
 //! since the test runner is not an agent.
+#![cfg(unix)] // windows: task 12
 
 use lightbulb::mail::MAX_HOPS;
 use lightbulb::{os, paths};

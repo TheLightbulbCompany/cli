@@ -1,5 +1,7 @@
 //! Push into Codex: a thread served by Codex's app-server daemon gets
 //! `<daemon codex> queue --thread <id> --message <framed>`; any other Codex thread is never pushed.
+#![cfg(unix)] // windows: task 21
+
 use lightbulb::{daemon, frame, os, paths};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;

@@ -1,6 +1,7 @@
 //! Memory entries replicate between members behind a `hello` capability: heads, paged frames,
 //! the `me` scope and a removed member. Real daemons; a member played by the test where it
 //! needs to see frames.
+#![cfg(unix)] // windows: task 12
 
 use lightbulb::daemon::net_ops;
 use lightbulb::memory::{self, Entry, Kind, Op, Scope, Source};

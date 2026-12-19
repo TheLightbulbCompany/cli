@@ -722,6 +722,7 @@ mod tests {
         assert_eq!(FileRef::parse(&format!("{}::x", "a".repeat(64))), None);
     }
 
+    #[cfg(unix)] // windows: task 13
     #[test]
     fn stage_copies_hashes_and_refuses_big_or_non_regular_files() {
         let (d, _s) = setup();
@@ -891,6 +892,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // windows: task 13
     #[test]
     fn a_failed_file_keeps_its_store_path_and_every_store_copy() {
         let (d, s) = setup();
@@ -927,6 +929,7 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"x");
     }
 
+    #[cfg(unix)] // windows: task 13
     #[test]
     fn opening_a_fifo_never_hangs() {
         let d = tempfile::tempdir().unwrap();
@@ -942,6 +945,7 @@ mod tests {
         assert_eq!(got, Ok(Some(false)), "opened at once, and not a file");
     }
 
+    #[cfg(unix)] // windows: task 13
     #[test]
     fn hand_over_never_writes_through_a_symlink() {
         let (d, s) = setup();
@@ -957,6 +961,7 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 
+    #[cfg(unix)] // windows: task 13
     #[test]
     fn gc_keeps_referenced_and_young_files() {
         let (d, s) = setup();
@@ -1048,8 +1053,10 @@ mod tests {
         assert_eq!(s.message("m2").unwrap().unwrap().files, vec![f.wire()]);
     }
 
+    #[cfg(unix)] // windows: task 13
     const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
+    #[cfg(unix)] // windows: task 13
     #[tokio::test]
     async fn receive_into_resumes_from_the_part_and_checks_the_hash() {
         let (d, _s) = setup();
@@ -1070,6 +1077,7 @@ mod tests {
         assert!(!part2.exists() && !stored.exists());
     }
 
+    #[cfg(unix)] // windows: task 13
     #[tokio::test]
     async fn receive_into_keeps_a_cut_part_and_reads_no_more_than_the_size() {
         let (d, _s) = setup();

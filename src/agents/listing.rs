@@ -266,20 +266,27 @@ fn job_over(l: &Listed) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)] // windows: task 4
     const PID: &str = "\"pid\": 4242";
 
     /// The fixture with its live rows' pid made this test process (a pid that lives).
+    #[cfg(unix)] // windows: task 4
     fn five() -> Vec<Listed> {
         let me = format!("\"pid\": {}", std::process::id());
         let text = include_str!("../../tests/fixtures/claude-agents/five.json").replace(PID, &me);
         parse(&text).unwrap()
     }
 
+    #[cfg(unix)] // windows: task 4
     const BUSY: &str = "4374580d-5ef8-454f-9896-a36e07a3108a";
+    #[cfg(unix)] // windows: task 4
     const BLOCKED: &str = "b1b2c3d4-0000-4000-8000-000000000002";
+    #[cfg(unix)] // windows: task 4
     const DONE: &str = "c1b2c3d4-0000-4000-8000-000000000003";
+    #[cfg(unix)] // windows: task 4
     const STOPPED: &str = "d1b2c3d4-0000-4000-8000-000000000004";
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn parse_maps_claudes_words_and_skips_what_has_no_pid() {
         let rows = five();
@@ -329,6 +336,7 @@ mod tests {
     /// An executable script in `dir`, written by a child `sh`: a parallel test's fork inherits
     /// any write fd this process holds until it execs, and exec of a file open for writing fails
     /// (ETXTBSY), which `read` takes for a `claude` that cannot start.
+    #[cfg(unix)] // windows: task 20
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::io::Write;
         let exe = dir.join(name);
@@ -345,6 +353,7 @@ mod tests {
         exe
     }
 
+    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_hanging_claude_and_its_children_are_gone_within_three_seconds() {
         let dir = tempfile::tempdir().unwrap();
@@ -370,6 +379,7 @@ mod tests {
     }
 
     /// Its output is complete, but a helper it left behind still holds the pipe open.
+    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_claude_that_answered_and_exited_is_read_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -379,6 +389,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
+    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_candidate_that_cannot_answer_falls_through_to_the_next() {
         let dir = tempfile::tempdir().unwrap();
@@ -414,6 +425,7 @@ mod tests {
     }
 
     /// A live process that is not Claude's binary is passed over for the installed one.
+    #[cfg(unix)] // windows: task 20
     #[test]
     fn candidates_skip_a_running_executable_that_is_no_claude() {
         let home = tempfile::tempdir().unwrap();

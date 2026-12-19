@@ -1,4 +1,5 @@
 //! `memory.remember` and `memory.recall` through a real daemon's socket.
+#![cfg(unix)] // windows: task 12
 
 use serde_json::{json, Value};
 

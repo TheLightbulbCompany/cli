@@ -377,7 +377,6 @@ async fn talk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn argv_is_app_server_without_approval_bypass() {
@@ -510,7 +509,7 @@ mod tests {
     fn exe(p: &Path) -> PathBuf {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::os::files::make_executable(p).unwrap();
         p.into()
     }
 

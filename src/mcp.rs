@@ -708,6 +708,7 @@ const INSTRUCTIONS: &str = "These tools message the other coding sessions (Claud
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)] // windows: task 6
     use std::fs;
 
     #[test]
@@ -743,6 +744,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // windows: task 6
     #[test]
     fn git_reads_origin_repo_and_branch_also_from_a_linked_worktree() {
         let d = tempfile::tempdir().unwrap();
@@ -794,6 +796,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // windows: task 6
     #[test]
     fn a_fifo_named_head_does_not_block() {
         let d = tempfile::tempdir().unwrap();

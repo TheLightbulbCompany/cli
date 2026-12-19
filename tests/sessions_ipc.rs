@@ -1,3 +1,5 @@
+#![cfg(unix)] // windows: task 12
+
 mod common;
 
 use common::{until, Env};

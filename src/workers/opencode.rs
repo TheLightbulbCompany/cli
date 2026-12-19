@@ -882,6 +882,7 @@ mod http {
 mod tests {
     use super::*;
     use crate::workers::driver::tests::{exe, session};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1047,6 +1048,7 @@ mod tests {
         assert_eq!(here(Some(&none), d.path(), &s).err(), Some(NOT_INSTALLED));
     }
 
+    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_plugin_that_mentions_permission_refuses_a_worker() {
         let (d, xdg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1229,6 +1231,7 @@ mod tests {
         assert_eq!(o.body, "MessageAbortedError");
     }
 
+    #[cfg(unix)] // windows: task 20
     #[tokio::test]
     async fn no_health_poll_before_it_says_it_listens() {
         let mut child = tokio::process::Command::new("sleep")

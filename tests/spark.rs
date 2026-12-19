@@ -1,5 +1,6 @@
 //! The `<member>/spark` address: a person registers it, any teammate's Spark (or agent session)
 //! sends it requests (`assign`), and the result goes back to the asker.
+#![cfg(unix)] // windows: task 12
 
 use serde_json::{json, Value};
 use std::time::Duration;

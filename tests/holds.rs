@@ -1,6 +1,7 @@
 //! Holds: another person's message parked until its person allows it, the answer doors, and
 //! expiry. The daemon tests play the teammate (`Peer`); the expiry tests drive `holds` with
 //! their own clock.
+#![cfg(unix)] // windows: task 15
 
 use lightbulb::daemon::net_ops;
 use lightbulb::holds;

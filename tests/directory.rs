@@ -1,6 +1,7 @@
 //! Presence and the directory across two computers: every member sees every session, a
 //! presence that names another member's prefix is dropped, a name one computer keeps is
 //! refused on the same person's other computer, and an `off` folder is never published.
+#![cfg(unix)] // windows: task 12
 
 use iroh::Endpoint;
 use lightbulb::daemon::ipc;

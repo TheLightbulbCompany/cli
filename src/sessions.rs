@@ -474,7 +474,9 @@ pub fn all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)] // windows: task 4
     use std::fs;
+    #[cfg(unix)] // windows: task 4
     use std::path::PathBuf;
 
     #[test]
@@ -492,6 +494,7 @@ mod tests {
     }
 
     /// A pid file of this test process in `home`, with `extra` JSON fields.
+    #[cfg(unix)] // windows: task 4
     fn pid_file(home: &Path, conversation: &str, extra: &str) {
         let dir = home.join(".claude/sessions");
         fs::create_dir_all(&dir).unwrap();
@@ -508,6 +511,7 @@ mod tests {
 
     /// The listing cannot end a process Claude's own pid file says is alive; `[]` degrades to
     /// the pid files. Parked terminals and SDK runs are not such sessions.
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn what_the_listing_leaves_out_stays_if_its_pid_file_is_verified() {
         let home = tempfile::tempdir().unwrap();
@@ -523,6 +527,7 @@ mod tests {
         assert!(live.iter().all(|s| s.status == Status::Live));
     }
 
+    #[cfg(unix)] // windows: task 4
     fn row(conversation: &str, provider: &str) -> store::Session {
         let me = os::process(std::process::id()).unwrap();
         store::Session {
@@ -546,6 +551,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // windows: task 4
     fn live_of(
         rows: &[store::Session],
         listed: Option<(&[listing::Listed], i64)>,
@@ -560,6 +566,7 @@ mod tests {
     }
 
     /// The process lives on after `/clear`: only knowing better ends its old conversation.
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn a_live_process_keeps_its_claude_row_only_while_nothing_says_otherwise() {
         let home = tempfile::tempdir().unwrap();
@@ -609,6 +616,7 @@ mod tests {
 
     /// `/clear` after the last read: the pid file names a conversation the read does not have, so
     /// the read's row for that process holds nothing.
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn a_read_older_than_the_pid_file_does_not_hold_the_conversation_it_left() {
         let home = tempfile::tempdir().unwrap();
@@ -629,6 +637,7 @@ mod tests {
     }
 
     /// One listed Claude session of this test process.
+    #[cfg(unix)] // windows: task 4
     fn listed_row(conversation: &str, status: &str) -> listing::Listed {
         listing::Listed {
             conversation: conversation.into(),
@@ -645,6 +654,7 @@ mod tests {
     }
 
     /// A listed SDK run is dropped by its pid file's entrypoint.
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn the_listing_drops_an_sdk_run() {
         let home = tempfile::tempdir().unwrap();
@@ -656,6 +666,7 @@ mod tests {
 
     /// A hook's `waiting` holds over a read that began before it, whatever the read says, and
     /// gives way to one that began after it.
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn a_hook_waiting_gives_way_only_to_a_newer_word() {
         let home = tempfile::tempdir().unwrap();
@@ -703,6 +714,7 @@ mod tests {
         assert_eq!(resume("vim", "x", "/tmp"), None);
     }
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn scan_claude_lists_live_sessions_with_cwd_and_status() {
         let home = tempfile::tempdir().unwrap();

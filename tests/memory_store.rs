@@ -1,4 +1,5 @@
 //! `memory`: signed entries, replay, the FTS5 index and the secret filter.
+#![cfg(unix)] // windows: task 12
 
 mod common;
 

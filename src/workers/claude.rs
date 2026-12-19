@@ -316,6 +316,7 @@ async fn talk(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -389,10 +390,11 @@ mod tests {
     fn exe(p: &Path) -> PathBuf {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::os::files::make_executable(p).unwrap();
         p.into()
     }
 
+    #[cfg(unix)] // windows: task 20
     fn session(s: &Store, key: &str, exe: &str, seen_at: i64) {
         s.put_session(&crate::store::Session {
             key: key.into(),
@@ -416,6 +418,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)] // windows: task 20
     #[test]
     fn the_program_is_found_without_a_login_path() {
         let d = tempfile::tempdir().unwrap();

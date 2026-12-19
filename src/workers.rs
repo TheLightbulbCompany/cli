@@ -1253,10 +1253,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // windows: task 19
     fn mode(p: &std::path::Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)] // windows: task 19
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
@@ -1268,6 +1270,7 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    #[cfg(unix)] // windows: task 19
     #[test]
     fn a_worker_folder_is_private_and_per_request() {
         let dir = tempfile::tempdir().unwrap();
@@ -1281,6 +1284,7 @@ mod tests {
         assert_eq!(g, base.join("a2"));
     }
 
+    #[cfg(unix)] // windows: task 19
     #[test]
     fn a_repo_hint_makes_a_worktree_of_a_clone_under_the_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1321,6 +1325,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // windows: task 19
     #[test]
     fn the_folder_is_named_by_the_assignment_id_and_refuses_dot_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -1356,6 +1361,7 @@ mod tests {
         assert_eq!(log_for(&base, &id), base.join(format!("{id}.log")));
     }
 
+    #[cfg(unix)] // windows: task 19
     #[tokio::test]
     async fn a_cancel_during_the_start_window_kills_the_worker() {
         use std::os::unix::process::ExitStatusExt;
@@ -1393,6 +1399,7 @@ mod tests {
         child.kill().await.unwrap();
     }
 
+    #[cfg(unix)] // windows: task 19
     #[tokio::test]
     async fn a_cancel_racing_registration_still_stops_the_worker() {
         let dir = tempfile::tempdir().unwrap();
@@ -1461,6 +1468,7 @@ mod tests {
 
     /// A worker of this process for `assign_id`, as session `key`; `alive` picks this
     /// process's real birth time, else a wrong one.
+    #[cfg(unix)] // windows: task 4
     fn worker_row(s: &Store, assign_id: &str, key: &str, alive: bool) -> i64 {
         let me = std::process::id();
         let birth = crate::os::process(me).unwrap().birth_micros as i64;
@@ -1499,6 +1507,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)] // windows: task 4
     #[test]
     fn a_restarted_daemon_reaps_a_worker_whose_process_is_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1732,6 +1741,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)] // windows: task 19
     #[tokio::test]
     async fn ordinary_cancel_stops_a_verified_survivor_and_closes_its_hold() {
         use std::os::unix::process::ExitStatusExt;

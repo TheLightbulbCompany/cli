@@ -1,4 +1,6 @@
 //! The dialog queue against a fake `osascript`. Multi-threaded: `until` blocks its thread.
+#![cfg(unix)] // windows: task 15
+
 mod common;
 
 use common::{script, until};

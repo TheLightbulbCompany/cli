@@ -3,6 +3,7 @@
 //! sessions across them. Prints join time, directory refresh, message latency, resident memory
 //! and wall time. Ignored by default; run it alone:
 //! `cargo test --test perf -- --ignored --nocapture`.
+#![cfg(unix)] // windows: task 22
 
 mod common;
 

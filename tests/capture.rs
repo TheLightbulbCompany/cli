@@ -1,4 +1,5 @@
 //! Local capture: sessions and tool calls the hooks send to the daemon, which writes them.
+#![cfg(unix)] // windows: task 12
 
 mod common;
 

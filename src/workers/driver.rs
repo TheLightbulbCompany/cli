@@ -398,14 +398,13 @@ pub fn uncommented(text: &str) -> String {
 pub(crate) mod tests {
     use super::launchable;
     use crate::store::Store;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     /// An executable script at `p`.
     pub fn exe(p: &Path) -> PathBuf {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::os::files::make_executable(p).unwrap();
         p.into()
     }
 
@@ -476,6 +475,7 @@ pub(crate) mod tests {
         assert!(!launchable(&program("--yolo")));
     }
 
+    #[cfg(unix)] // windows: task 19
     #[tokio::test]
     async fn a_natural_end_takes_the_whole_process_group() {
         let d = tempfile::tempdir().unwrap();
@@ -544,6 +544,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)] // windows: task 19
     #[test]
     fn descendants_finds_a_tool_that_left_the_process_group() {
         // A child in its own session, as OpenCode's shell tool starts one.
@@ -581,6 +582,7 @@ pub(crate) mod tests {
         parent.wait().unwrap();
     }
 
+    #[cfg(unix)] // windows: task 19
     #[test]
     fn running_in_finds_a_process_by_its_working_directory() {
         let d = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 //! Two computers talking: the QUIC transport, the membership gate and delta roster sync.
 //! Each test runs real daemons; a test that needs to see (or hand-build) frames plays one
 //! member itself, with that member's key, over its own iroh endpoint.
+#![cfg(unix)] // windows: task 11
 
 use iroh::Endpoint;
 use lightbulb::identity::Identity;
