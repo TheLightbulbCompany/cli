@@ -26,6 +26,7 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a[..] {
         ["sleep", secs] => std::thread::sleep(Duration::from_secs(secs.parse().unwrap())),
+        ["exe"] => println!("{}", exe.display()),
         ["version"] => println!("{}", exe.file_name().unwrap().display()),
         ["desktop", file] => std::fs::write(file, desktop()).unwrap(),
         ["read", file] => {
@@ -63,7 +64,7 @@ fn main() {
                 format!("console_window={} visible={}", !w.is_null(), seen != 0),
             )
             .unwrap();
-            std::thread::sleep(Duration::from_secs(4));
+            std::thread::sleep(Duration::from_secs(6));
         }
         _ => panic!("what? {a:?}"),
     }
@@ -188,13 +189,11 @@ fn sessions_seen() {
     let truth = sessions();
     let all = processes();
     let mut counts = std::collections::BTreeMap::<String, (u32, Vec<String>)>::new();
-    let mut wrong = 0;
+    let (mut unknown, mut wrong) = (0, 0);
     for (pid, _, name) in &all {
         let (api, real) = (session_of(*pid), truth.get(pid));
-        if api.as_ref().ok() != real {
-            wrong += 1;
-            println!("session differs: {}", look(*pid, name));
-        }
+        unknown += real.is_none() as u32;
+        wrong += api.as_ref().is_ok_and(|s| Some(s) != real) as u32;
         let place = if real == Some(&0) {
             "session 0"
         } else {

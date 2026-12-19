@@ -151,8 +151,8 @@ pub fn open_limited(pid: u32) -> io::Result<String> {
     }
 }
 
-/// (pid, class) of every visible top-level window.
-pub fn visible_windows() -> Vec<(u32, String)> {
+/// (pid, class, window) of every visible top-level window.
+pub fn visible_windows() -> Vec<(u32, String, usize)> {
     unsafe extern "system" fn each(w: HWND, out: LPARAM) -> i32 {
         // SAFETY: `out` is the Vec below, alive for the whole call.
         unsafe {
@@ -160,12 +160,12 @@ pub fn visible_windows() -> Vec<(u32, String)> {
                 let (mut pid, mut class) = (0, [0u16; 128]);
                 GetWindowThreadProcessId(w, &mut pid);
                 GetClassNameW(w, class.as_mut_ptr(), 128);
-                (*(out as *mut Vec<(u32, String)>)).push((pid, unwide(&class)));
+                (*(out as *mut Vec<(u32, String, usize)>)).push((pid, unwide(&class), w as usize));
             }
         }
         1
     }
-    let mut all: Vec<(u32, String)> = vec![];
+    let mut all: Vec<(u32, String, usize)> = vec![];
     // SAFETY: the callback only runs during this call.
     unsafe { EnumWindows(Some(each), &mut all as *mut _ as LPARAM) };
     all
@@ -205,7 +205,17 @@ pub fn desktop() -> String {
     }
 }
 
-/// Opens a process-wide limit-free pipe instance the raw way, to see whether a name can be joined.
+/// The 8.3 form of a path, or the path itself where the disk keeps none.
+pub fn short_path(p: &str) -> String {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let mut buf = [0u16; 1024];
+    // SAFETY: a NUL-terminated string and a buffer with its length.
+    let n = unsafe { GetShortPathNameW(wide(p).as_ptr(), buf.as_mut_ptr(), 1024) };
+    assert!(n > 0, "{}", io::Error::last_os_error());
+    unwide(&buf)
+}
+
+/// Makes one more instance of a pipe, to see whether somebody else can join the name.
 pub fn add_instance(name: &str) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::CreateNamedPipeW;

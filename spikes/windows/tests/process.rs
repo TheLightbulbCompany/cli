@@ -23,8 +23,42 @@ fn s6_a_parent_in_session_0() {
     print!("{}", String::from_utf8_lossy(&o.stdout));
     println!("S6: as a standard user:");
     let said = as_standard_user(HELPER, "sessions");
-    assert!(said.contains("session 0, open error 5, session api ok"));
-    assert!(said.contains("sessions wrong or unknown=0"));
+    // The plan assumed ProcessIdToSessionId still answers 0. It does not: it is refused too.
+    assert!(said.contains("session 0, open error 5, session api error 5"));
+    assert!(!said.contains("session 0, open error 5, session api ok"));
+    assert!(said.contains("does not know 0, differs from ProcessIdToSessionId 0"));
+    let child = said
+        .lines()
+        .find(|l| l.starts_with("child of WMI"))
+        .unwrap();
+    assert!(child.contains("session=Err(Some(5)) second opinion=Some(0) open=error 5"));
+    // WTSEnumerateProcesses is a Remote Desktop call: does it need that service?
+    let sc = |a: &str| {
+        let o = Command::new("sc.exe")
+            .args([a, "TermService"])
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&o.stdout).into_owned();
+        s.lines()
+            .find(|l| l.contains("STATE") || l.contains("FAILED"))
+            .unwrap_or(&s)
+            .trim()
+            .to_string()
+    };
+    println!("S6: TermService: {}", sc("query"));
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Stop-Service TermService -Force"])
+        .status();
+    let (state, all) = (sc("query"), processes());
+    let known = sessions();
+    let missing = all.iter().filter(|p| !known.contains_key(&p.0)).count();
+    println!(
+        "S6: TermService: {state}; of {} processes WTSEnumerateProcesses does not know {missing}",
+        all.len()
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Start-Service TermService"])
+        .status();
 }
 
 #[test]
@@ -63,7 +97,7 @@ fn s7_a_child_of_a_windowless_program() {
             .read_line(&mut pid)
             .unwrap();
         let pid: u32 = pid.trim().parse().unwrap();
-        std::thread::sleep(Duration::from_secs(4));
+        std::thread::sleep(Duration::from_secs(5));
         let new: Vec<_> = visible_windows()
             .into_iter()
             .filter(|w| !before.contains(w))
