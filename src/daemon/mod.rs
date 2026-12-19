@@ -396,6 +396,16 @@ pub async fn run(dir: &Path) -> Result<()> {
         return Err(os::proc::hand_over(new).into());
     }
     let _lock = lock?;
+    // We hold the lock, so any socket file left behind is stale.
+    let sock = dir.join(paths::SOCKET);
+    let unlink = || match fs::remove_file(&sock) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    if os::WINDOWS {
+        // At once: it names a pipe that is gone, and anyone may make one of that name by now.
+        unlink()?;
+    }
     let config = Config::load(dir)?;
     let (daemon, net) = boot(dir, config).await?;
     // Workers whose process went with the last daemon end; live ones are re-adopted.
@@ -404,12 +414,7 @@ pub async fn run(dir: &Path) -> Result<()> {
     crate::holds::reraise(&daemon);
     crate::files::resume(&daemon);
 
-    // We hold the lock, so any socket file left behind is stale.
-    let sock = dir.join(paths::SOCKET);
-    match fs::remove_file(&sock) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    unlink()?;
     // The secret patterns compile now, not inside the first capture write the hook waits for.
     crate::memory::refuse_secret("");
     let listener = os::ipc::bind(&sock)?;
@@ -1030,9 +1035,11 @@ mod tests {
         let unread = || mail::unread(&d.store.lock().unwrap(), &desk, 1).unwrap();
         // An `inbox` call, its connection open.
         let mut call = async || {
-            let mut mine = os::ipc::connect(&sock).await.unwrap();
-            let theirs = os::ipc::accept(&mut listener).await.unwrap();
-            tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
+            let (mine, _) = tokio::join!(os::ipc::connect(&sock), async {
+                let theirs = os::ipc::accept(&mut listener).await.unwrap();
+                tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
+            });
+            let mut mine = mine.unwrap();
             let req = json!({"id": 1, "op": "inbox", "key": desk.0, "wait_secs": 1,
                 "files_to": out.path()});
             let line = format!("{req}\n");

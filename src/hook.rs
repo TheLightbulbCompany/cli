@@ -397,6 +397,8 @@ fn loose(name: &str) -> String {
 }
 
 /// How long the hook waits for each capture write's answer: capture never slows the agent.
+/// Opening the connection is not in it: on Windows a service that stalls right then can hold that
+/// for up to 4 s (a free pipe, then its greeting).
 /// The daemon finishes a write it was not waited for.
 const CAPTURE_WAIT: Duration = Duration::from_millis(10);
 /// The one longer wait: a Stop's `capture.stop` that carries the session's `key` asks whether

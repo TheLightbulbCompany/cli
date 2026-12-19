@@ -1,6 +1,8 @@
 //! The daemon's local connection: a named pipe that only this user, on this computer, can open.
 //! Its name is random, new at every start, and kept in the state folder's `sock` file, so nobody
-//! else can make it first; a client also checks who owns the pipe before it sends anything.
+//! else can make it first. Beside the name is a second random value, the proof: the daemon says it
+//! first on every connection (`greet`), and a client sends nothing before it has heard it, nor to a
+//! pipe that another user owns.
 
 use super::{files, process};
 use std::cell::{Cell, RefCell};
@@ -22,10 +24,14 @@ use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPip
 
 /// What every pipe name starts with; 32 lowercase hex digits follow.
 const PREFIX: &str = r"\\.\pipe\lightbulb-";
+/// How long a client waits for a free pipe, and then for its greeting.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 pub struct Listener {
     name: String,
-    /// The file that holds `name`.
+    /// The line `greet` says.
+    hello: String,
+    /// The file that holds `name` and the proof.
     sock: PathBuf,
     /// The instance the next client gets.
     next: NamedPipeServer,
@@ -42,6 +48,8 @@ impl Drop for Listener {
 /// One end of a connection.
 pub struct Stream {
     pipe: Pipe,
+    /// What `greet` is to say; empty at a client's end.
+    hello: String,
     /// `None` when Windows will not say, or it had exited.
     peer: Option<Peer>,
 }
@@ -62,8 +70,9 @@ pub type ReadHalf = tokio::io::ReadHalf<Stream>;
 pub type WriteHalf = tokio::io::WriteHalf<Stream>;
 
 impl Stream {
-    fn server(pipe: NamedPipeServer) -> Stream {
+    fn server(pipe: NamedPipeServer, hello: String) -> Stream {
         Stream {
+            hello,
             peer: peer(pipe.as_raw_handle(), GetNamedPipeClientProcessId),
             pipe: Pipe::Server(pipe),
         }
@@ -71,6 +80,7 @@ impl Stream {
 
     fn client(pipe: NamedPipeClient) -> Stream {
         Stream {
+            hello: String::new(),
             peer: peer(pipe.as_raw_handle(), GetNamedPipeServerProcessId),
             pipe: Pipe::Client(pipe),
         }
@@ -135,14 +145,33 @@ pub struct Blocking {
     stream: RefCell<Stream>,
     timeout: Cell<Option<Duration>>,
     /// After `stream`, which is registered with it and so must go first.
-    rt: Runtime,
+    rt: OwnRuntime,
 }
 
-fn runtime() -> io::Result<Runtime> {
-    tokio::runtime::Builder::new_current_thread()
+/// A runtime that may be dropped inside another one, where a plain one panics.
+struct OwnRuntime(Option<Runtime>);
+
+impl std::ops::Deref for OwnRuntime {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("only drop takes it")
+    }
+}
+
+impl Drop for OwnRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+fn runtime() -> io::Result<OwnRuntime> {
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
-        .build()
+        .build()?;
+    Ok(OwnRuntime(Some(rt)))
 }
 
 /// Runs `f` to its end here; on a thread of its own when this one already belongs to a runtime,
@@ -156,7 +185,7 @@ fn run<T: Send>(rt: &Runtime, f: impl Future<Output = T> + Send) -> T {
 }
 
 impl Blocking {
-    fn new(rt: Runtime, stream: Stream) -> Blocking {
+    fn new(rt: OwnRuntime, stream: Stream) -> Blocking {
         Blocking {
             stream: RefCell::new(stream),
             timeout: Cell::new(None),
@@ -218,9 +247,20 @@ impl Write for Blocking {
     }
 }
 
+/// 32 hex digits nobody can guess.
+fn secret() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 /// A name nobody can guess.
 fn new_name() -> String {
-    format!("{PREFIX}{:032x}", rand::random::<u128>())
+    format!("{PREFIX}{}", secret())
+}
+
+/// The first line on every connection. Clients compare it whole, so it never changes but for the
+/// proof.
+fn hello(proof: &str) -> String {
+    format!("{{\"event\":\"hello\",\"proof\":\"{proof}\"}}\n")
 }
 
 /// An instance of the pipe `name`, for this user on this computer only. With `first` it is an
@@ -236,39 +276,61 @@ fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     unsafe { o.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
-/// Listens on a new pipe and names it in the file `sock`, where nothing may be yet.
+/// Listens on a new pipe and writes its name and proof in the file `sock`, where nothing may be yet.
 pub fn bind(sock: &Path) -> io::Result<Listener> {
-    let name = new_name();
+    let (name, proof) = (new_name(), secret());
     let next = create(&name, true)?;
     let new = sock.with_extension("new");
-    std::fs::write(&new, &name)?;
+    // Private before the proof is in it, whatever the folder is.
+    std::fs::write(&new, "")?;
     files::make_private(&new)?;
+    std::fs::write(&new, format!("{name}\n{proof}"))?;
     files::rename(&new, sock)?;
     Ok(Listener {
         name,
+        hello: hello(&proof),
         sock: sock.into(),
         next,
     })
 }
 
-/// The next connection. Nothing is lost when this is dropped before it answers.
+/// The next connection, not greeted yet (`greet`). Nothing is lost when this is dropped before it
+/// answers: a client already there is the next call's.
 pub async fn accept(l: &mut Listener) -> io::Result<Stream> {
     let connected = l.next.connect().await;
     // Before the one in use is let go: while one of ours lives the name is ours, and no client
     // finds it missing.
-    let next = create(&l.name, false)?;
+    let next = match create(&l.name, false) {
+        Ok(next) => next,
+        Err(e) => {
+            // The caller asks again at once, and the client is still there: do not spin.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return Err(e);
+        }
+    };
     let pipe = std::mem::replace(&mut l.next, next);
     connected?;
-    Ok(Stream::server(pipe))
+    Ok(Stream::server(pipe, l.hello.clone()))
 }
 
-/// The pipe the file `sock` names: one of ours, nothing else that a path could open.
-fn name_in(sock: &Path) -> io::Result<String> {
-    let mut name = String::new();
-    File::open(sock)?.take(128).read_to_string(&mut name)?;
+/// Says the proof on an accepted connection, before anything else is. Not in `accept`: a client
+/// that does not read must not keep others waiting.
+pub async fn greet(s: &mut Stream) -> io::Result<()> {
+    let hello = std::mem::take(&mut s.hello);
+    s.write_all(hello.as_bytes()).await
+}
+
+/// The pipe that the file `sock` names (one of ours, nothing else that a path could open), and the
+/// line it must greet with.
+fn read_sock(sock: &Path) -> io::Result<(String, String)> {
+    let mut text = String::new();
+    File::open(sock)?.take(128).read_to_string(&mut text)?;
     let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    match name.strip_prefix(PREFIX) {
-        Some(id) if id.len() == 32 && id.bytes().all(hex) => Ok(name),
+    let secret = |s: &str| s.len() == 32 && s.bytes().all(hex);
+    match text.split_once('\n') {
+        Some((name, proof)) if name.strip_prefix(PREFIX).is_some_and(secret) && secret(proof) => {
+            Ok((name.into(), hello(proof)))
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} does not name a Lightbulb pipe", sock.display()),
@@ -276,14 +338,24 @@ fn name_in(sock: &Path) -> io::Result<String> {
     }
 }
 
-/// Connects to the pipe that the file `sock` names. No such file, or no such pipe (the daemon
-/// that made it is gone): `NotFound`.
+/// Connects to the pipe that the file `sock` names, once it has proved itself. No such file, no
+/// such pipe (the daemon that made it is gone) or no proof: `NotFound`.
 pub async fn connect(sock: &Path) -> io::Result<Stream> {
-    open(&name_in(sock)?).await
+    let (name, hello) = read_sock(sock)?;
+    let mut s = open(&name).await?;
+    // Just its bytes, so that what follows them is the caller's.
+    let mut said = vec![0; hello.len()];
+    match tokio::time::timeout(PATIENCE, s.read_exact(&mut said)).await {
+        Ok(Ok(_)) if said == hello.as_bytes() => Ok(s),
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the pipe did not prove it is the background service's",
+        )),
+    }
 }
 
 async fn open(name: &str) -> io::Result<Stream> {
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + PATIENCE;
     let pipe = loop {
         // tokio's default lets the server ask who we are, never act as us.
         match ClientOptions::new().open(name) {
@@ -319,9 +391,8 @@ pub fn peer_pid(s: &Stream) -> io::Result<u32> {
 
 /// `connect`, off the async runtime.
 pub fn connect_blocking(sock: &Path) -> io::Result<Blocking> {
-    let name = name_in(sock)?;
     let rt = runtime()?;
-    let stream = run(&rt, open(&name))?;
+    let stream = run(&rt, connect(sock))?;
     Ok(Blocking::new(rt, stream))
 }
 
@@ -334,7 +405,7 @@ pub fn pair() -> io::Result<(Blocking, Blocking)> {
     run(&there, server.connect())?;
     Ok((
         Blocking::new(here, client),
-        Blocking::new(there, Stream::server(server)),
+        Blocking::new(there, Stream::server(server, String::new())),
     ))
 }
 
@@ -354,7 +425,6 @@ mod tests {
     /// or, as another user (no environment goes along), by a pipe name among its arguments.
     #[test]
     #[ignore = "a helper process"]
-    #[expect(clippy::zombie_processes, reason = "its child is to outlive it")]
     fn another_process() {
         if let Some(name) = std::env::args().find(|a| a.starts_with(PREFIX)) {
             return as_another_user(&name);
@@ -376,7 +446,7 @@ mod tests {
                 let pipe = File::options()
                     .read(true)
                     .write(true)
-                    .open(name_in(Path::new(sock)).unwrap())
+                    .open(read_sock(Path::new(sock)).unwrap().0)
                     .unwrap();
                 // SAFETY: a live file handle.
                 let ok = unsafe {
@@ -393,6 +463,7 @@ mod tests {
                     .spawn()
                     .unwrap();
                 println!("\n{}", heir.id());
+                drop(heir); // it outlives this process
                 let _ = std::io::stdin().read_line(&mut String::new());
             }
             _ => panic!("{told}"),
@@ -438,6 +509,19 @@ mod tests {
         (d, sock, l)
     }
 
+    /// The next connection, greeted.
+    async fn served(l: &mut Listener) -> Stream {
+        let mut s = accept(l).await.unwrap();
+        greet(&mut s).await.unwrap();
+        s
+    }
+
+    /// A client of `l`, and `l`'s end of it.
+    async fn both(sock: &Path, l: &mut Listener) -> (Stream, Stream) {
+        let (c, s) = tokio::join!(connect(sock), served(l));
+        (c.unwrap(), s)
+    }
+
     async fn line(s: &mut Stream) -> String {
         let mut b = [0; 64];
         let n = s.read(&mut b).await.unwrap();
@@ -448,10 +532,8 @@ mod tests {
     async fn a_line_goes_both_ways_and_two_clients_at_once() {
         let (_d, sock, mut l) = listener();
         assert!(files::is_private(&sock).unwrap());
-        let mut one = connect(&sock).await.unwrap();
-        let mut one_there = accept(&mut l).await.unwrap();
-        let mut two = connect(&sock).await.unwrap();
-        let mut two_there = accept(&mut l).await.unwrap();
+        let (mut one, mut one_there) = both(&sock, &mut l).await;
+        let (mut two, mut two_there) = both(&sock, &mut l).await;
         for (a, b, text) in [
             (&mut one, &mut one_there, "one\n"),
             (&mut two, &mut two_there, "two\n"),
@@ -475,7 +557,7 @@ mod tests {
         let serving = tokio::spawn(async move {
             let mut kept = vec![];
             for _ in 0..40 {
-                let mut s = accept(&mut l).await.unwrap();
+                let mut s = served(&mut l).await;
                 s.write_all(b"hi\n").await.unwrap();
                 kept.push(s);
             }
@@ -495,8 +577,10 @@ mod tests {
     #[tokio::test]
     async fn the_pipe_names_the_client_and_the_server() {
         let (_d, sock, mut l) = listener();
-        let (mut child, server) = other("connect", &sock);
-        let s = accept(&mut l).await.unwrap();
+        let there = sock.clone();
+        let child = tokio::task::spawn_blocking(move || other("connect", &there));
+        let s = served(&mut l).await;
+        let (mut child, server) = child.await.unwrap();
         assert_eq!(peer_pid(&s).unwrap(), child.id());
         assert_eq!(server, std::process::id());
         assert!(crate::os::process(child.id()).is_ok());
@@ -535,8 +619,12 @@ mod tests {
         let (_d, sock, l) = listener();
         let (_d2, sock2, l2) = listener();
         assert_ne!(l.name, l2.name);
-        assert_eq!(name_in(&sock).unwrap(), l.name);
-        assert_eq!(name_in(&sock2).unwrap(), l2.name);
+        assert_ne!(l.hello, l2.hello);
+        assert_eq!(read_sock(&sock).unwrap(), (l.name.clone(), l.hello.clone()));
+        assert_eq!(
+            read_sock(&sock2).unwrap(),
+            (l2.name.clone(), l2.hello.clone())
+        );
         assert_eq!(
             create(&l.name, true).map(drop).unwrap_err().raw_os_error(),
             DENIED
@@ -555,7 +643,7 @@ mod tests {
         let mut theirs =
             unsafe { o.create_with_security_attributes_raw(&name, (&raw mut attributes).cast()) }
                 .unwrap();
-        std::fs::write(&sock, &name).unwrap();
+        std::fs::write(&sock, format!("{name}\n{}", secret())).unwrap();
         let e = connect(&sock).await.map(drop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         let mut got = vec![];
@@ -572,7 +660,7 @@ mod tests {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/standard-user.ps1");
         let args = format!(
             "{} --exact {HELPER} --ignored --nocapture",
-            name_in(&sock).unwrap()
+            read_sock(&sock).unwrap().0
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
@@ -603,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn the_local_network_route_is_refused() {
         let (_d, sock, mut l) = listener();
-        let name = name_in(&sock).unwrap();
+        let name = l.name.clone();
         let end = name.strip_prefix(r"\\.\").unwrap();
         for host in ["localhost", "127.0.0.1"] {
             let e = ClientOptions::new()
@@ -613,8 +701,7 @@ mod tests {
             assert_eq!(e.raw_os_error(), DENIED, "{host}");
         }
         // The same pipe, by its own name.
-        let _c = connect(&sock).await.unwrap();
-        let s = accept(&mut l).await.unwrap();
+        let (_c, s) = both(&sock, &mut l).await;
         assert_eq!(peer_pid(&s).unwrap(), std::process::id());
     }
 
@@ -643,13 +730,75 @@ mod tests {
         assert_eq!(&got, b"hi\n");
     }
 
+    /// What follows the proof at once is all there for the caller.
+    #[tokio::test]
+    async fn nothing_after_the_greeting_is_lost() {
+        let (_d, sock, mut l) = listener();
+        l.hello.push_str("next\n");
+        let (mut c, _s) = both(&sock, &mut l).await;
+        assert_eq!(line(&mut c).await, "next\n");
+    }
+
+    /// A pipe of our name, made by this very user, that does not know the proof.
+    #[tokio::test]
+    async fn a_pipe_without_the_proof_is_sent_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("sock");
+        let proof = secret();
+        let half = &hello(&proof)[..40];
+        let short = &hello(&proof)[..hello(&proof).len() - 1];
+        for said in [
+            &*hello(&secret()),
+            "",
+            half,
+            short,
+            "{\"id\":1,\"ok\":true}\n",
+        ] {
+            let name = new_name();
+            let mut theirs = create(&name, true).unwrap();
+            std::fs::write(&sock, format!("{name}\n{proof}")).unwrap();
+            let t = Instant::now();
+            let impostor = async {
+                theirs.connect().await.unwrap();
+                theirs.write_all(said.as_bytes()).await.unwrap();
+                let mut got = vec![];
+                let _ = theirs.read_to_end(&mut got).await;
+                got
+            };
+            let (client, got) = tokio::join!(connect(&sock), impostor);
+            let e = client.map(drop).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{said:?}");
+            assert!(got.is_empty(), "{said:?} was answered {got:?}");
+            assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        }
+    }
+
+    /// The pause before the error, and that dropping `accept` in it loses no client.
+    #[tokio::test]
+    async fn an_accept_that_fails_waits_and_keeps_its_client() {
+        let (_d, sock, mut l) = listener();
+        let name = std::mem::replace(&mut l.name, "no pipe's name".into());
+        let mut c = std::pin::pin!(connect(&sock));
+        let t = Instant::now();
+        tokio::select! {
+            _ = &mut c => panic!("nobody greeted it"),
+            r = accept(&mut l) => assert!(r.is_err()),
+        }
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        let cut = tokio::time::timeout(Duration::from_millis(20), accept(&mut l)).await;
+        assert!(cut.is_err());
+        l.name = name;
+        let (c, _s) = tokio::join!(c, served(&mut l));
+        c.unwrap();
+    }
+
     #[tokio::test]
     async fn a_stale_sock_file_is_not_found() {
         let (_d, sock, l) = listener();
-        let name = name_in(&sock).unwrap();
+        let text = std::fs::read_to_string(&sock).unwrap();
         drop(l);
         assert!(!sock.exists(), "a stop leaves no name behind");
-        std::fs::write(&sock, name).unwrap();
+        std::fs::write(&sock, text).unwrap();
         let t = Instant::now();
         let e = connect_blocking(&sock).map(drop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
@@ -666,15 +815,20 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef";
         for bad in [
             "",
-            r"C:\x",
-            r"\\host\pipe\y",
-            r"\\.\pipe\other",
-            &format!(r"\\host\pipe\lightbulb-{id}"),
-            &format!("{PREFIX}{}", &id[1..]),
-            &format!("{PREFIX}{id}0"),
+            &format!("C:\\x\n{id}"),
+            &format!("\\\\host\\pipe\\y\n{id}"),
+            &format!("\\\\.\\pipe\\other\n{id}"),
+            &format!("\\\\host\\pipe\\lightbulb-{id}\n{id}"),
+            &format!("{PREFIX}{}\n{id}", &id[1..]),
+            &format!("{PREFIX}{id}0\n{id}"),
+            &format!("{PREFIX}{}\n{id}", id.to_uppercase()),
+            &format!("{PREFIX}..\\{}\n{id}", &id[3..]),
+            // The proof.
+            &format!("{PREFIX}{id}"),
             &format!("{PREFIX}{id}\n"),
-            &format!("{PREFIX}{}", id.to_uppercase()),
-            &format!(r"{PREFIX}..\{}", &id[3..]),
+            &format!("{PREFIX}{id}\n{}", &id[1..]),
+            &format!("{PREFIX}{id}\n{id}\n"),
+            &format!("{PREFIX}{id}\n{}", id.to_uppercase()),
         ] {
             std::fs::write(&sock, bad).unwrap();
             let e = connect_blocking(&sock).map(drop).unwrap_err();

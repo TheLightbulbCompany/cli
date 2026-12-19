@@ -328,6 +328,8 @@ pub fn signal_each(_pids: &[i32], _signal: i32) {}
 /// Nothing this process starts from here on holds its stdin, stdout or stderr unless it is given
 /// them. Windows hands a child every handle marked so, whatever its own three are: a daemon that
 /// held a caller's pipe would keep that caller waiting for as long as it runs.
+// ponytail: only these three. Any other handle our caller left inheritable still reaches the
+// daemon; std has no stable way to name the ones a child gets.
 pub fn keep_stdio() {
     for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         // SAFETY: no pointers; a missing handle is refused and changes nothing. std marks its own

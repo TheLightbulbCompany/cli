@@ -352,3 +352,22 @@ fn a_daemon_that_waited_ends_when_its_program_is_gone() {
     assert_eq!(lock_holder(dir.path()), None);
     assert!(!dir.path().join("state.db").exists());
 }
+
+/// Clients that connect and never read hold up nobody else.
+#[test]
+fn clients_that_never_read_hold_up_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = in_this_console(dir.path());
+    let sock = std::fs::read_to_string(dir.path().join(paths::SOCKET)).unwrap();
+    let name = sock.lines().next().unwrap();
+    let mut silent = vec![];
+    until("all are connected", || {
+        let pipe = std::fs::File::options().read(true).write(true).open(name);
+        silent.extend(pipe.ok()); // one can be busy for a moment
+        silent.len() == 20
+    });
+    assert!(ask(dir.path(), "ping").is_some());
+    drop(silent);
+    ask(dir.path(), "shutdown").unwrap();
+    assert!(child.wait().unwrap().success());
+}
