@@ -3,7 +3,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use windows_spike::unique;
+use windows_spike::{short_path, unique};
 
 const JSON: &str = r#"{"a":"é"}"#;
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
@@ -29,6 +29,8 @@ fn start(way: &str, line: &str) -> Command {
         _ => BASH,
     };
     let mut c = Command::new(program);
+    // CREATE_NO_WINDOW, as Codex does: its own console, with the code page a person's has.
+    c.creation_flags(0x0800_0000);
     c.env_remove("MSYS_NO_PATHCONV")
         .env_remove("MSYS2_ARG_CONV_EXCL");
     match way {
@@ -155,6 +157,16 @@ fn s8_what_powershell_pipes() {
     for way in ["powershell 5.1 -Command (Grok)", "pwsh -Command (Grok)"] {
         for (label, line) in [
             ("a string | cmd", format!("'{JSON}' | {cmd}")),
+            (
+                "its code page",
+                format!(
+                    "'' + [Console]::InputEncoding.CodePage + ' ' + $OutputEncoding.WebName; {cmd}"
+                ),
+            ),
+            (
+                "code page 65001, a string | cmd",
+                format!("[Console]::InputEncoding = [Text.Encoding]::UTF8; '{JSON}' | {cmd}"),
+            ),
             ("$input | cmd", format!("$input | {cmd}")),
             (
                 "$OutputEncoding utf8, a string | cmd",
@@ -165,7 +177,7 @@ fn s8_what_powershell_pipes() {
             let (said, code, rest) = run(way, &line, JSON.as_bytes());
             println!(
                 "S8: {way} | {label} | exit {code} | {said} {}",
-                if said == "did not run" {
+                if said == "did not run" || label.contains("its") {
                     rest
                 } else {
                     String::new()
@@ -179,7 +191,7 @@ fn s8_what_powershell_pipes() {
 fn s8_characters_in_the_path() {
     // Prints only; Task 17's list of refused characters comes from here.
     let root = format!(r"C:\tmp\{}", unique());
-    for c in "&^%$()`!,;=[]{}+~#@'é".chars() {
+    for c in "&^%$()`!,;=[]{}+~#@'é’”".chars() {
         for dir in [format!(r"{root}\a{c}b"), format!(r"{root}\a {c}b")] {
             let exe = echo_in(&dir);
             let line = format!("cmd /d /c \"{}\" hook x y", exe.display());
@@ -197,5 +209,60 @@ fn s8_characters_in_the_path() {
                 }
             );
         }
+    }
+}
+
+#[test]
+fn s8_a_line_without_quotes() {
+    for dir in [
+        r"C:\tmp\Ana",
+        r"C:\tmp\Maria-é.1",
+        r"C:\tmp\Ana María O'Neil",
+    ] {
+        let exe = echo_in(dir).display().to_string();
+        let short = short_path(&exe);
+        for (label, path) in [("long", exe.clone()), ("8.3", short.clone())] {
+            let line = format!("{} hook x y", path.replace('\\', "/"));
+            let broken: Vec<_> = WAYS
+                .into_iter()
+                .filter(|w| run(w, &line, JSON.as_bytes()).0 != want())
+                .collect();
+            println!(
+                "S8: no quotes, {label}: `{line}`: {}",
+                if broken.is_empty() {
+                    "right everywhere".into()
+                } else {
+                    format!("broken in {broken:?}")
+                }
+            );
+        }
+        std::fs::copy(env!("CARGO_BIN_EXE_spike"), format!("{dir}\\me.exe")).unwrap();
+        let me = short_path(&format!("{dir}\\me.exe"));
+        let o = Command::new(&me).arg("exe").output().unwrap();
+        println!(
+            "S8: started as {me}, current_exe is {}",
+            String::from_utf8_lossy(&o.stdout).trim()
+        );
+    }
+}
+
+#[test]
+fn s8_where_the_hook_input_goes_in_plain_git_bash() {
+    let exe = echo_in(r"C:\tmp\Ana O'Neil");
+    let line = format!("cmd /d /c \"{}\" hook x y", exe.display());
+    let json = r#"{"prompt":"say \"hi\" & echo RAN-%OS% & rem \""}"#.to_string() + "\n";
+    for way in ["Git Bash, plain", "Git Bash, both switches (Grok)"] {
+        let mut c = start(way, &line);
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(json.as_bytes());
+        let o = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        println!(
+            "S8: {way}: words of the hook input ran as a command: {} :: {out:?}",
+            out.contains("RAN-Windows_NT")
+        );
     }
 }
