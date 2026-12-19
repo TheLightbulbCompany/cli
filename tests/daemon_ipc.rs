@@ -58,6 +58,7 @@ async fn ipc_answers_ping_and_rejects_unknown_op() {
     let status = call(&mut lines, &mut w, json!({"id": 4, "op": "status"})).await;
     assert_eq!(status["ok"], true);
     assert_eq!(status["protocol"], 1);
+    assert_eq!(status["api"], 1);
     assert_eq!(status["sessions"], 0);
     assert_eq!(status["member_key_short"].as_str().unwrap().len(), 12);
     // The team id is the solo network's genesis hash.

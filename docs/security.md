@@ -111,6 +111,14 @@ on this computer (`lightbulb held`, `approve H<n>`). That request is answered by
 once per member: Always allow or refuse, and revocable with `lightbulb workers policy`. An
 envelope that carries an A2A body is refused `unsupported`.
 
+Joining the team is the only grant for Spark. Any member may ask any teammate's Spark to do
+something (an `assign` to `<member>/spark`), and nothing in Lightbulb holds, declines or asks
+about it. The receiving Spark treats the request as the asker's words and applies its own
+person's settings and approvals before it acts. Files that arrive with a request are stored
+`0600` in the state folder, marked as downloaded (quarantined) on macOS when handed to a folder,
+and never opened or run by Lightbulb. Remove the member (`lightbulb remove`) to take the grant
+back.
+
 Each peer connection's send queue is bounded (256 frames). A peer that stalls is disconnected and
 reconnects, so one slow peer cannot grow this computer's memory.
 

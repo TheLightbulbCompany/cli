@@ -36,7 +36,25 @@ Setup then downloads the memory model (about 31 MB, once, into the state folder)
 | `--executable <path>` | The binary the hooks, tool servers and background service run. Default: `~/.lightbulb/connect/bin/lightbulb`, which setup installs from the binary you ran. |
 | `--server-name <name>` | The tool server's name, also used in Cursor's and Grok's allow rules. Default: `lightbulb`. |
 | `--verbose` | Also list the files each agent's setup changed. |
+| `--no-downgrade` | Keep the installed copy (`~/.lightbulb/connect/bin/lightbulb`) when it is newer than this binary, and let it do the wiring. For an app that bundles a copy, such as Spark. It asks nothing and reads no input. Exit 0: wired and the service runs. Exit 1: an agent ended with hooks but no tools, or the service that answers is not the installed version. Replacing a running older service is a person's step: from an agent that step refuses (the agent files are already written by then). A bundled copy never updates itself; only the installed copy does. |
 | `--no-model` | Do not download the memory model. Memory search is keyword-only. The choice is kept (`memory_model` in `config.toml`), also through the automatic setup after an update, until you run `lightbulb setup` again without it. |
+
+### service start
+
+When you use it: an app (Spark) starts Lightbulb's background service without wiring any coding tool.
+
+```
+lightbulb service start
+```
+
+`--help`: Install this binary (never over a newer one) and run the background service, without touching any agent's config. Exit 0 when it runs.
+
+Installs this binary as `~/.lightbulb/connect/bin/lightbulb` unless a newer one is there, and
+starts the background service from it (the login job on macOS). A running older service is
+replaced. It never edits a coding tool's settings, and never runs `setup`. A person must run it:
+from an agent it answers `Run this from your own terminal, not from an agent.` and changes
+nothing. Exit 0 only when the installed version is the one that answers (also if it already did);
+exit 1, with a line saying which version runs, when it is not.
 
 ### doctor
 

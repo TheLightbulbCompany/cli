@@ -240,6 +240,8 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
                 json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "protocol": ours,
+                    // The socket API's version (`docs/socket.md`): 1 until a breaking change.
+                    "api": 1,
                     "member_key_short": daemon.identity.short,
                     "team": { "id": t.roster.team_id, "name": t.roster.team_name },
                     "sessions": sessions,
