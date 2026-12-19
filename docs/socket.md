@@ -185,7 +185,7 @@ should be told `no_worker` instead.
 - An agent's `team.invite` first asks its person in a dialog on this computer: `<agent> wants to
   invite someone to your team.`, with Don't invite (the default) and Invite. Invite gives it a `once`
   link whatever it asked for, and its person is told when it is used. Don't invite, no answer in 10
-  minutes, a second ask while one is on screen, or no dialog (Linux, Windows, no screen) is refused
+  minutes, a second ask while one is on screen, or no dialog (Linux, no screen) is refused
   `not_a_person`: nothing is made, and no live link is shown.
 - `team.get`'s `live_invites` are the `invite_id`s of this computer's invites that still work: not
   used, ended or expired. Never the links. The four-word code of a `once` invite is that same invite:
@@ -212,9 +212,11 @@ should be told `no_worker` instead.
   cancelled link can still work through the team founder's computer until the cancel reaches it.
 - `team.remove` ends a member's access, and with it the right to ask this team's Sparks. It mints a
   new link (`line`) because every live link ended.
-- `team.join` on macOS asks the person in a dialog when an agent runs it; a person (Spark) is not
-  asked. On Windows there is no dialog yet: an agent's join is answered `state: "refused"` with
-  `reason: "needs_a_person"`, and nothing is joined.
+- `team.join` on macOS and Windows asks the person in a dialog when an agent runs it, with Don't join
+  (the default) and Join; a person (Spark) is not asked. The answer comes once the person has
+  pressed a button, up to 10 minutes later. Don't join, or closing the dialog, is `state: "refused"`
+  with `reason: "person_said_no"`; no answer in time, or no dialog (no screen, as over SSH), is
+  `reason: "needs_a_person"`. Either way nothing is joined and no other computer was asked.
 
 ### Sessions and directory
 

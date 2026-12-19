@@ -81,7 +81,7 @@ pub struct Knobs {
     /// How long a join keeps dialing while no member has answered (30 s): a computer that has
     /// just started may not reach anyone on its first pass. `LIGHTBULB_CONNECT_DEBUG_DIAL_WAIT_S`.
     pub dial_wait: Duration,
-    /// The program dialogs run: `/usr/bin/osascript` (none off macOS), or
+    /// The program that shows dialogs (`os::dialog_program`), or
     /// `LIGHTBULB_CONNECT_DEBUG_OSASCRIPT`.
     pub osascript: PathBuf,
     /// `LIGHTBULB_CONNECT_DEBUG_DROP_ACKS=1`: every `ack` that arrives is dropped.
@@ -105,13 +105,6 @@ pub struct Knobs {
     /// The OpenCode a worker runs, or `LIGHTBULB_CONNECT_DEBUG_OPENCODE` (a fake harness).
     pub opencode_program: Option<PathBuf>,
 }
-
-/// Off macOS there is no dialog program: an empty one answers nothing (`dialog::Queue`).
-const OSASCRIPT: &str = if cfg!(target_os = "macos") {
-    "/usr/bin/osascript"
-} else {
-    ""
-};
 
 impl Knobs {
     #[cfg(debug_assertions)]
@@ -144,7 +137,7 @@ impl Knobs {
                 .and_then(|v| v.parse().ok())
                 .map_or(DIAL_WAIT, Duration::from_secs),
             osascript: var("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT")
-                .map_or(OSASCRIPT.into(), Into::into),
+                .map_or_else(os::dialog_program, Into::into),
             drop_acks: var("LIGHTBULB_CONNECT_DEBUG_DROP_ACKS").is_some_and(|v| v == "1"),
             outbox_s: var("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S")
                 .and_then(|v| v.parse().ok())
@@ -169,7 +162,7 @@ impl Knobs {
             dialog: None,
             join_wait: JOIN_WAIT,
             dial_wait: DIAL_WAIT,
-            osascript: OSASCRIPT.into(),
+            osascript: os::dialog_program(),
             drop_acks: false,
             outbox_s: outbox::TTL_S,
             relay_only: false,

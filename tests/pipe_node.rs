@@ -90,23 +90,3 @@ fn node_under_spark_agent_is_no_person() {
     let r: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(r, json!({"id": 7, "ok": true, "person": true}));
 }
-
-/// There is no dialog on Windows yet to ask its person in, so an agent's join is a no, before any
-/// other computer is reached.
-#[cfg(windows)]
-#[test]
-fn an_agent_join_is_refused_on_windows() {
-    let mut e = Env::new();
-    e.pin = Some(common::this_pin());
-    // `None` for the knob that answers dialogs: the real way, which has no program.
-    e.daemon(
-        false,
-        "",
-        &[("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT", String::new())],
-    );
-    let before = e.heads();
-    let r = e.ask(json!({"id": 1, "op": "team.join", "code": "a-b-c-d"}));
-    assert_eq!(r["state"], "refused", "{r}");
-    assert_eq!(r["reason"], "needs_a_person", "{r}");
-    assert_eq!(e.heads(), before);
-}

@@ -61,7 +61,7 @@ Run `lightbulb <command> --help` for the options of each one.
 
 `held`, `remove`, `leave` and `relay <url>` refuse to run from an agent's shell
 (`Run this from your own terminal, not from an agent.`). An agent may run `invite`, `approve`
-and `decline`; an answer it gives records its session. An agent may run `join`; on macOS only when you press Join
+and `decline`; an answer it gives records its session. An agent may run `join`; on macOS and Windows only when you press Join
 in the dialog it raises, and where no dialog can show (over SSH, say) it is refused, and you run
 `lightbulb join` in your own terminal.
 
@@ -115,7 +115,7 @@ Nothing is sent anywhere but your teammates' computers; the one request memory m
 
 Everyone on the network is trusted: a message from a member goes straight to the session it
 names, and an invite is the approval for a join. Nothing is held and nothing asks you, but an
-agent's own `invite`, and its `join` on a Mac, which you confirm in a dialog. To stop
+agent's own `invite`, and its `join` on a Mac or on Windows, which you confirm in a dialog. To stop
 someone, `lightbulb remove <name>`. When an agent's invite brings someone in, a dialog tells you
 (Keep or Remove).
 

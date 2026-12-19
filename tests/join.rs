@@ -380,7 +380,7 @@ fn an_agent_joins_when_its_person_presses_join() {
     assert_eq!((members(&a).len(), members(&b).len()), (2, 2));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))] // which has no dialog
 #[test]
 fn dont_join_refuses_an_agent_and_admits_nothing() {
     let (a, b, t) = agent_joiner(&[dialog("Don't join")]);
@@ -392,7 +392,7 @@ fn dont_join_refuses_an_agent_and_admits_nothing() {
 
 /// `dialog("")`: no window can answer (SSH), and a timeout reads the same.
 /// The CLI runs under this pinned process: the agent is told what its person must do.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))] // which has no dialog
 #[test]
 fn with_no_dialog_an_agent_is_refused_and_told_what_to_do() {
     let (a, b, t) = agent_joiner(&[dialog("")]);
@@ -411,17 +411,16 @@ fn with_no_dialog_an_agent_is_refused_and_told_what_to_do() {
 }
 
 /// The dialog's own words, and Don't join first (the default); a fake `osascript` that gives up.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))] // which has no dialog
 #[test]
 fn the_dialog_says_what_happens_and_giving_up_is_no() {
     let d = tempfile::tempdir().unwrap();
     let log = d.path().join("log");
-    let fake = common::script(
+    let gave_up = "button returned:Join, gave up:true";
+    let fake = common::fake_dialog(
         d.path(),
-        &format!(
-            "printf '%s\\n' \"$@\" >{}\necho 'button returned:Join, gave up:true'",
-            log.display()
-        ),
+        &format!("printf '%s\\n' \"$@\" >{}\necho '{gave_up}'", log.display()),
+        &[("", gave_up)],
     );
     let (_a, b, t) = agent_joiner(&[(
         "LIGHTBULB_CONNECT_DEBUG_OSASCRIPT",
@@ -440,6 +439,42 @@ fn the_dialog_says_what_happens_and_giving_up_is_no() {
         )),
         "{shown}"
     );
+}
+
+/// The real way, with the dialog on screen: until the person presses Join the agent has no answer
+/// and nobody is dialed.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn an_agents_join_waits_for_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let fake = common::fake_dialog(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$@\" >>{d}/log\n\
+             while [ ! -e {d}/Lightbulb.answer ]; do sleep 0.02; done\ncat {d}/Lightbulb.answer"
+        ),
+        &[],
+    );
+    let (a, b, t) = agent_joiner(&[(
+        "LIGHTBULB_CONNECT_DEBUG_OSASCRIPT",
+        fake.display().to_string(),
+    )]);
+    std::thread::scope(|s| {
+        let joining = s.spawn(|| agent_join(&b, &t));
+        until(10, "the person is asked", || {
+            std::fs::read_to_string(dir.path().join("log")).is_ok_and(|l| l.contains("Don't join"))
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!joining.is_finished());
+        assert_eq!((members(&a).len(), members(&b).len()), (1, 1));
+        let new = dir.path().join("new");
+        std::fs::write(&new, "button returned:Join, gave up:false").unwrap();
+        std::fs::rename(&new, dir.path().join("Lightbulb.answer")).unwrap();
+        let r = joining.join().unwrap();
+        assert_eq!(r["state"], "admitted", "{r}");
+    });
+    assert_eq!((members(&a).len(), members(&b).len()), (2, 2));
 }
 
 /// The desktop app exists only on macOS and Windows: elsewhere an agent joins as before, nobody
@@ -682,23 +717,25 @@ fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
 /// A fake `osascript` in `dir` that logs every dialog's argv to `log` and answers `Remove` to the
 /// notice that has `marker` in its text and Invite to an agent's ask to invite; any other
 /// dialog waits to be withdrawn.
-#[cfg(unix)] // windows: task 15
 fn notice_osascript(dir: &std::path::Path, marker: &str) -> (&'static str, String) {
     let d = dir.display();
-    let p = common::script(
+    let p = common::fake_dialog(
         dir,
         &format!(
             "printf '%s\\n' \"$@\" >>{d}/log\ncase \"$*\" in *'{marker}'*) \
              echo 'button returned:Remove, gave up:false';; *'wants to invite'*) \
              echo 'button returned:Invite, gave up:false';; *) exec sleep 600;; esac"
         ),
+        &[
+            (marker, "button returned:Remove, gave up:false"),
+            ("wants to invite", "button returned:Invite, gave up:false"),
+        ],
     );
     ("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT", p.display().to_string())
 }
 
 /// A pinned (agent) daemon A, with the notice fake; whoever calls `team.invite` from this
 /// process is an agent. A's session is registered so the notice names it.
-#[cfg(unix)] // windows: task 15
 fn agent_daemon(dir: &std::path::Path) -> Env {
     let a = Env::new();
     let me = std::process::id();
@@ -712,7 +749,6 @@ fn agent_daemon(dir: &std::path::Path) -> Env {
     a
 }
 
-#[cfg(unix)] // windows: task 15
 async fn carol_joins(a: &Env, ticket: &str) {
     let t = ticket::decode(ticket).unwrap();
     let cand = identity();
@@ -720,7 +756,6 @@ async fn carol_joins(a: &Env, ticket: &str) {
     until(10, "carol is in with no Allow", || members(a).len() == 2);
 }
 
-#[cfg(unix)] // windows: task 15
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agents_invite_is_one_time_and_its_use_raises_a_notice_and_remove_removes() {
     let dir = tempfile::tempdir().unwrap();
@@ -744,7 +779,6 @@ async fn an_agents_invite_is_one_time_and_its_use_raises_a_notice_and_remove_rem
     until(30, "carol is removed again", || members(&a).len() == 1);
 }
 
-#[cfg(unix)] // windows: task 15
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_persons_invite_raises_no_notice() {
     let dir = tempfile::tempdir().unwrap();

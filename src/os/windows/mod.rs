@@ -1,6 +1,7 @@
 //! What only Windows does, one concern a file. A body marked `windows: task N` is not written
 //! yet: it says `Unsupported`, or the nearest answer its type allows.
 
+mod dialog;
 pub mod files;
 pub mod ipc;
 pub mod proc;
@@ -9,6 +10,7 @@ mod secret;
 pub mod service;
 mod tools;
 
+pub use dialog::{ask_person, dialog_args, dialog_program};
 pub use process::*;
 pub use secret::*;
 pub use service::{add_to_user_path, on_user_path};
