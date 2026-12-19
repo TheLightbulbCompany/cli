@@ -305,8 +305,8 @@ fn repo_key_as(url: &str, windows: bool) -> Option<String> {
             _ => &url,
         },
     };
-    // The drive of `file:///C:/api` is no folder.
-    let drive = |s: &str| windows && s.ends_with(':');
+    // The drive of `file:///C:/api` is no folder, nor is the `?` of `\\?\C:\api`.
+    let drive = |s: &str| windows && (s.ends_with(':') || s == "?");
     let mut segs = path.split('/').filter(|s| !s.is_empty() && !drive(s)).rev();
     let last = segs.next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
@@ -806,6 +806,7 @@ mod tests {
             ("file:///C:/api.git", Some("api")),
             (r#""C:\\Users\\Ana\\a;b\\api.git""#, Some("a;b/api")),
             (r"\\\\?\\C:\\Users\\Ana\\dev\\api", Some("dev/api")),
+            (r"\\\\?\\C:\\api", Some("api")),
             ("C:", None),
             (r"C:\\", None),
             ("git@github.com:Acme/api.git", Some("acme/api")),
