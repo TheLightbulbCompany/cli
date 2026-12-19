@@ -255,7 +255,9 @@ fn pid_files(home: &Path, member_short: &str) -> Vec<(Session, bool, Option<i64>
         if started.abs_diff(started_ms) > 10_000 {
             continue;
         }
-        // Pushing checks the socket's peer pid, which only `os::PEER_PID` platforms can.
+        // Pushing checks the socket's peer pid, which only `os::PEER_PID` platforms can. Windows
+        // has none, and nobody has read Claude's pipe and sign-in there, so it is never pushed:
+        // mail waits for the next hook.
         let socket = v["messagingSocketPath"]
             .as_str()
             .map(PathBuf::from)

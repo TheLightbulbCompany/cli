@@ -1,19 +1,23 @@
 //! Push into Claude Code: the daemon posts a user frame into the session's messaging socket.
-#![cfg(unix)] // windows: task 21
+//! Not on Windows: nobody has read Claude's messaging pipe or its sign-in on a signed-in Windows
+//! computer, so there no session is push tier and mail waits for the next hook.
 
-use lightbulb::{daemon, frame, os, paths};
+#[cfg(unix)]
+use lightbulb::frame;
+use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
+use lightbulb::{daemon, os, paths};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
-async fn connect(sock: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
+async fn connect(sock: &Path) -> (Lines<BufReader<ReadHalf>>, WriteHalf) {
     for _ in 0..50 {
-        if let Ok(s) = UnixStream::connect(sock).await {
-            let (r, w) = s.into_split();
+        if let Ok(s) = ipc::connect(sock).await {
+            let (r, w) = ipc::split(s);
             return (BufReader::new(r).lines(), w);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -21,13 +25,18 @@ async fn connect(sock: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHal
     panic!("daemon socket never came up");
 }
 
-async fn call(
-    l: &mut Lines<BufReader<OwnedReadHalf>>,
-    w: &mut OwnedWriteHalf,
-    req: Value,
-) -> Value {
+async fn call(l: &mut Lines<BufReader<ReadHalf>>, w: &mut WriteHalf, req: Value) -> Value {
     w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     serde_json::from_str(&l.next_line().await.unwrap().unwrap()).unwrap()
+}
+
+/// Where a session's messaging socket is: a file in `home`; on Windows a pipe name nothing serves.
+fn socket_path(home: &Path, sock: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!(r"\\.\pipe\lightbulb-test-{sock}"))
+    } else {
+        home.join(sock)
+    }
 }
 
 /// One Claude home for the whole binary (the env var is process-wide): this process is
@@ -48,7 +57,7 @@ fn claude_home() -> &'static Path {
         ] {
             let entry = json!({"pid": me, "sessionId": conv, "cwd": "/tmp", "startedAt": started,
                 "kind": "interactive", "status": "idle",
-                "messagingSocketPath": home.path().join(sock)});
+                "messagingSocketPath": socket_path(home.path(), sock)});
             std::fs::write(dir.join(format!("{file}.json")), entry.to_string()).unwrap();
         }
         std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", home.path());
@@ -62,8 +71,8 @@ async fn start(
     conv: &str,
 ) -> (
     tempfile::TempDir,
-    Lines<BufReader<OwnedReadHalf>>,
-    OwnedWriteHalf,
+    Lines<BufReader<ReadHalf>>,
+    WriteHalf,
     String,
 ) {
     claude_home();
@@ -85,7 +94,8 @@ async fn start(
         .iter()
         .find(|s| s["key"] == key.as_str())
         .cloned();
-    assert_eq!(mine.unwrap_or_default()["tier"], "push", "{s}");
+    let listed = if cfg!(windows) { "next_step" } else { "push" };
+    assert_eq!(mine.unwrap_or_default()["tier"], listed, "{s}");
     (dir, l, w, key)
 }
 
@@ -95,8 +105,8 @@ fn sender(to: &str) -> String {
 }
 
 async fn receipt(
-    l: &mut Lines<BufReader<OwnedReadHalf>>,
-    w: &mut OwnedWriteHalf,
+    l: &mut Lines<BufReader<ReadHalf>>,
+    w: &mut WriteHalf,
     to: &str,
     rid: &str,
 ) -> Value {
@@ -109,6 +119,7 @@ async fn receipt(
         .clone()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered() {
     let listener = UnixListener::bind(claude_home().join("ok.sock")).unwrap();
@@ -152,6 +163,7 @@ async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered(
 }
 
 /// An assignment is pushed with its own header: its done_when and deadline, and how to answer.
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_push_frames_an_assignment_as_one() {
     let listener = UnixListener::bind(claude_home().join("assign.sock")).unwrap();
@@ -197,7 +209,9 @@ async fn claude_push_frames_an_assignment_as_one() {
 
 #[tokio::test]
 async fn a_failed_push_leaves_the_mail_for_the_next_hook() {
-    // The socket file exists (so the session is push tier) but nothing listens on it.
+    // The socket file exists (so the session is push tier) but nothing listens on it. On Windows
+    // push is off, so nothing is tried and the mail waits just the same.
+    #[cfg(unix)]
     drop(UnixListener::bind(claude_home().join("gone.sock")).unwrap());
     let (_dir, mut l, mut w, to) = start("gone-conv").await;
 
