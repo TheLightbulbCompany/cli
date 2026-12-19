@@ -644,6 +644,11 @@ fn capture_op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, person: boo
             if let Some(text) = body["text"].as_str() {
                 let _ = turn(&store, &sid, "assistant", text);
             }
+            // But a disk error can end the transaction there, the tokens with it: then no nudge is
+            // spent, and the Stop fails whole. (A commit for the turn alone could outlast the hook.)
+            if store.conn().is_autocommit() {
+                return Err("the Stop could not be written".into());
+            }
             // `key`: the hook can hand the agent a nudge on this Stop.
             let nudge = match body["key"].as_str() {
                 Some(key) => store.nudge(&sid, key, now() as i64)?,

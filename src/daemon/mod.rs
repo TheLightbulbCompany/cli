@@ -792,6 +792,35 @@ mod tests {
         lock_dir_within(dir.path(), limit).unwrap();
     }
 
+    /// A disk error can end the Stop's transaction at its reply (here a trigger does): the Stop
+    /// fails whole, and the nudge is still there for the next one.
+    #[tokio::test]
+    async fn a_stop_the_disk_refused_spends_no_nudge() {
+        let (_dir, d, _net) = booted().await;
+        let ask = |op: &'static str, more: serde_json::Value| {
+            let mut body = json!({"harness": "claude", "conversation": "c1"});
+            let more = more.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(more);
+            let d = d.clone();
+            async move { json!(ipc::op(1, op, &body, &d, ipc::Caller(None)).await) }
+        };
+        let call = json!({"cwd": "/tmp/proj", "tool": "Bash", "args": "ls"});
+        let r = ask("capture.tool_call", call).await;
+        assert_eq!(r["stored"], true, "{r}");
+        let sql = |sql: &str| d.store.lock().unwrap().conn().execute_batch(sql).unwrap();
+        sql("CREATE TEMP TRIGGER t BEFORE INSERT ON main.capture_turns \
+             BEGIN SELECT RAISE(ROLLBACK, 'disk I/O error'); END");
+        let stop = json!({"key": "k/claude:c1", "prompt_tokens": 7, "text": "done"});
+        let r = ask("capture.stop", stop.clone()).await;
+        assert_eq!(r["ok"], false, "{r}");
+        sql("DROP TRIGGER t");
+        let r = ask("capture.stop", stop).await;
+        assert_eq!(r["nudge"], true, "{r}");
+        let s = d.store.lock().unwrap();
+        let all = crate::capture::sessions_since(&s, -1).unwrap();
+        assert_eq!(all[0].prompt_tokens, Some(7));
+    }
+
     #[tokio::test]
     async fn the_daily_update_waits_for_a_running_worker() {
         let (_dir, d, _net) = booted().await;
