@@ -140,6 +140,67 @@ fn a_plain_message_to_spark_is_refused_policy() {
     assert_eq!(r["receipt"]["reason"], "policy", "{r}");
 }
 
+/// A teammate's session answers a Spark that wrote to it, and only that: no other plain message
+/// reaches the Spark.
+#[test]
+fn a_session_answers_the_spark_that_wrote_to_it() {
+    let (a, b) = pair(&[]);
+    register(&a);
+    let me = lightbulb::os::process(std::process::id()).unwrap();
+    let session = |conv: &str| {
+        let r = b.ask(json!({"id":1,"op":"register","session":{"provider":"codex",
+            "conversation":conv,"pid":me.pid,"birth_micros":me.birth_micros,"cwd":"/tmp"}}));
+        r["key"].as_str().expect("a session").to_string()
+    };
+    let from = session("x");
+    let write = |as_: &str, to: &str, rid: &str| {
+        let r = person(
+            &a,
+            json!({"id":1,"op":"send","from":as_,"to":to,"text":"which port?","request_id":rid,
+            "wait":true}),
+        );
+        assert_eq!(r["receipt"]["state"], "stored", "{r}");
+        b.take_one(to)
+    };
+    let asked = write("spark", &from, "q1");
+    let said = asked["framed"].as_str().unwrap();
+    assert!(said.contains("send_message(reply_to=\"q1\")"), "{said}");
+    let reply = |from: &str, to: Value, parent: Value, rid: &str| {
+        b.ask(
+            json!({"id":1,"op":"send","from":from,"to":to,"reply_to":parent,"text":"8080",
+            "request_id":rid,"wait":true}),
+        )["receipt"]
+            .clone()
+    };
+    let r = reply(&from, Value::Null, json!("q1"), "a1");
+    assert_eq!(r["state"], "stored", "{r}");
+    let m = take_spark(&a);
+    assert_eq!(
+        (&m["kind"], &m["text"], &m["from"], &m["reply_to_request"]),
+        (
+            &json!("message"),
+            &json!("8080"),
+            &json!(from),
+            &json!("q1")
+        ),
+        "{m}"
+    );
+
+    // No parent, a's person's message as the parent, and another session's answer.
+    let to = json!(spark(&a));
+    write("terminal", &from, "q2");
+    let other = session("y");
+    for (from, parent) in [
+        (&from, Value::Null),
+        (&from, json!("q2")),
+        (&other, asked["id"].clone()),
+    ] {
+        let rid = common::ulid();
+        let r = reply(from, to.clone(), parent, &rid);
+        assert_eq!(r["reason"], "policy", "{r}");
+    }
+}
+
 #[test]
 fn only_a_person_may_read_or_speak_as_spark() {
     let a = pinned();

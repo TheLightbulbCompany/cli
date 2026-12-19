@@ -915,6 +915,37 @@ fn find_sessions_lists_teammates_with_person_and_computer() {
     }
 }
 
+/// An agent answers the Spark on its own computer as the frame tells it to.
+#[test]
+fn send_message_answers_the_spark_that_wrote() {
+    let e = common::Env::new();
+    e.daemon(false, "", &[]);
+    common::register(&e);
+    let key = register_on(&e, "claude", "c1", &me(), "/tmp");
+    let r = common::person(
+        &e,
+        json!({"id": 1, "op": "send", "from": "spark", "to": key, "text": "which port?",
+        "request_id": "q1"}),
+    );
+    assert_eq!(r["receipt"]["state"], "stored", "{r}");
+    let mut m = mcp_on(&e, &me());
+    let shown = m.tool("check_inbox", json!({})).text;
+    assert!(shown.contains("which port?"), "{shown}");
+    assert!(shown.contains("from Your Spark"), "{shown}");
+    let reply = json!({"request_id": "a1", "text": "8080", "reply_to": "q1"});
+    let v = m.tool("send_message", reply).json();
+    assert_eq!(v["state"], "stored", "{v}");
+    let got = common::take_spark(&e);
+    assert_eq!(
+        (&got["text"], &got["reply_to_request"]),
+        (&json!("8080"), &json!("q1")),
+        "{got}"
+    );
+    let chat = json!({"request_id": "a2", "text": "hi", "session_id": common::spark(&e)});
+    let v = m.tool("send_message", chat).json();
+    assert_eq!(v["reason"], "policy", "{v}");
+}
+
 #[test]
 fn send_message_to_teammate_says_where_it_waits() {
     let (a, b) = (common::Env::new(), common::Env::new());

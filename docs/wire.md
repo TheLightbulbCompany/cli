@@ -69,7 +69,7 @@ A refusal reaches the sender with state `refused` and one of these reasons:
 | `bad_request` | a malformed envelope or a bad signature |
 | `unsupported` | the receiver does not take this kind of message |
 | `request_id_reused` | the `request_id` was already used for another message or recipient |
-| `policy` | the message may not go to that address. A plain `message` to a Spark address is `policy`: a Spark takes requests, not chat |
+| `policy` | the message may not go to that address. A plain `message` to a Spark address is `policy`, unless its `reply_to` is a message that Spark sent to this sender |
 | `declined` | the person answered no |
 | `not_member` | the sender or the recipient is not a member of the receiver's team |
 | `not_a_member` | sent by older builds only |

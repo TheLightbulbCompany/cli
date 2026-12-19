@@ -259,7 +259,7 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
             "Not sent: {}.",
             match at("reason") {
                 "policy" if to_spark && p.kind == Some("message") => {
-                    "a Spark takes requests (assign), not plain messages".to_string()
+                    "a Spark takes requests (assign) and answers (reply_to) to what it sent you, no other messages".to_string()
                 }
                 "no_worker" if to_spark => "their Spark is not running".into(),
                 "policy" => "they do not take messages from you".to_string(),
@@ -675,8 +675,13 @@ pub(crate) fn check_kind(
 ) -> std::result::Result<(), &'static str> {
     let too_long = |v: &Option<String>, max| v.as_ref().is_some_and(|s| s.chars().count() > max);
     match kind {
-        // A Spark takes requests, not chat.
-        "message" if crate::spark::is_spark(to) => Err("policy"),
+        // A Spark takes requests, not chat; but whoever it wrote to may answer that.
+        "message"
+            if crate::spark::is_spark(to)
+                && !parent.is_some_and(|p| p.from_key == to && p.to_key == from) =>
+        {
+            Err("policy")
+        }
         // No build sends a plain message with terms or a status.
         "message" if meta.is_empty() => Ok(()),
         "message" => Err("bad_request"),
@@ -1549,7 +1554,7 @@ mod tests {
         let r = serde_json::json!({"state": "refused", "reason": "policy"});
         assert_eq!(
             receipt_note(&r, Some(&p("message"))).as_deref(),
-            Some("Not sent: a Spark takes requests (assign), not plain messages.")
+            Some("Not sent: a Spark takes requests (assign) and answers (reply_to) to what it sent you, no other messages.")
         );
     }
 
@@ -1735,6 +1740,46 @@ mod tests {
         };
         s.put_message(&m).unwrap();
         m
+    }
+
+    /// The receiving side checks it too: a teammate's plain message reaches a Spark only as the
+    /// answer of the session that Spark wrote to.
+    #[test]
+    fn receive_takes_a_plain_message_to_a_spark_only_as_an_answer_to_it() {
+        let (_d, s) = setup();
+        let wrote = |from: &str, to: &str| {
+            let m = Message {
+                id: ulid::Ulid::generate().to_string(),
+                from_key: from.into(),
+                to_key: to.into(),
+                kind: "message".into(),
+                ..spark_assign(&setup().1, 0)
+            };
+            s.put_message(&m).unwrap();
+            m.id
+        };
+        let (peer, roster, _) = peer_mail("m/spark", "x");
+        let got = |from: &str, parent: Option<String>| {
+            let rid = ulid::Ulid::generate().to_string();
+            let mut env = peer_env(from, "m/spark", &rid, "message", Meta::default());
+            if let Frame::Envelope { reply_to, hops, .. } = &mut env {
+                (*reply_to, *hops) = (parent, 1);
+            }
+            let a = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (a.state, a.reason)
+        };
+        let policy = (State::Refused, Some("policy".to_string()));
+        let asked = wrote("m/spark", "p/codex:a");
+        assert_eq!(got("p/codex:a", Some(asked.clone())), (State::Stored, None));
+        assert_eq!(got("p/codex:a", None), policy);
+        assert_eq!(got("p/codex:b", Some(asked)), policy);
+        for parent in [
+            wrote("m/terminal", "p/codex:a"),
+            wrote("m/claude:1", "p/codex:a"),
+            wrote("p/codex:a", "m/spark"),
+        ] {
+            assert_eq!(got("p/codex:a", Some(parent)), policy);
+        }
     }
 
     #[test]

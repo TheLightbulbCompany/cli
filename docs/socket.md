@@ -210,7 +210,10 @@ answer is `{receipt}`.
 | to a coding session | `from: "terminal"` or `"spark"`, `to`, `text`, `reply_to?` | text only; `files` is refused `unsupported` |
 
 A plain message (no `kind`) answering an assign sent to you is turned into its `result`. A plain
-message to a Spark address is refused `policy`: a Spark takes requests, not chat. A `kind` that does
+message to a Spark address is refused `policy`, with one exception: an answer, with `reply_to`, to a
+message that Spark itself sent to that same sender. So when Spark writes to a coding session, here or
+on a teammate's computer, the session's answer arrives in Spark's inbox as `kind: "message"`, with
+`reply_to_request` set to Spark's `request_id`. It starts no work. A `kind` that does
 not exist is `unsupported`.
 
 ### Receipt
@@ -242,7 +245,7 @@ Refusal reasons Spark must put into words:
 | Reason | Meaning |
 |---|---|
 | `no_worker` | that teammate's Spark never registered, or ended its address (a closed Spark does not give this: the request waits) |
-| `policy` | a plain message went to a Spark address; or a `progress`, `result` or `cancel` that does not answer a request between those two Sparks |
+| `policy` | a plain message went to a Spark address and does not answer a message that Spark sent to its sender; or a `progress`, `result` or `cancel` that does not answer a request between those two Sparks |
 | `unsupported` | files to a recipient that is not a Spark, files on anything but an assign or result, more than 10 files, a bad file ref, or a kind or message the receiver does not take |
 | `busy` | their file store is full (2 GiB), or this member already holds 1 GiB of it |
 | `loop` | too many messages (see Limits). `limit` says `rate` or `hops` |
