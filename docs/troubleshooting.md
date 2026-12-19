@@ -62,6 +62,8 @@ only for the Windows account that made it. Fix, as the line says: `lightbulb lea
 ### `State folder         readable by others`
 
 On Windows, `%USERPROFILE%\.lightbulb\connect` must belong to you alone. Fix: `lightbulb setup`.
+If it names a file that belongs to another Windows account, move or delete that file (an administrator can), then run
+it again.
 
 On macOS and Linux, `~/.lightbulb/connect` must be readable only by you (mode `700`, its socket `600`). Fix:
 `chmod 700 ~/.lightbulb/connect`. If the line stays red, the socket is too open: run

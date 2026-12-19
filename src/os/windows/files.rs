@@ -29,11 +29,12 @@ use windows_sys::Win32::Security::{
     TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, GetFileInformationByHandle, GetFileType, ReOpenFile,
-    BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+    CreateDirectoryW, GetFileInformationByHandle, GetFileType, GetVolumeInformationByHandleW,
+    ReOpenFile, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// The computer's own account (the services that index, back up and scan files).
@@ -73,6 +74,11 @@ pub fn new_private_dir(p: &Path) -> io::Result<()> {
     make_private(p)
 }
 
+/// `make_private`'s work, and an error names the file it is about.
+fn named<T>(p: &Path, r: io::Result<T>) -> io::Result<T> {
+    r.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))
+}
+
 /// Makes `p` (a folder or a file) this user's only; one that belongs to another account is an
 /// error. A folder that was open to others is closed first, and then everything inside it is made
 /// this user's only too: on Windows a file can be opened by its path whatever its folder allows.
@@ -82,12 +88,12 @@ pub fn make_private(p: &Path) -> io::Result<()> {
     let open = |access| open_acl(p, access);
     let f = open(READ_CONTROL)?;
     if !f.metadata()?.is_dir() {
-        return narrow(open);
+        return named(p, narrow(open).map(drop));
     }
     if only_ours(&f, true)? {
         return Ok(());
     }
-    can_be_ours(&f)?;
+    named(p, can_be_ours(&f))?;
     let me = user_sid()?;
     // Without the computer's own account's entry: the mark of a folder not done yet.
     set(&open, &format!("O:{me}D:P(A;OICI;FA;;;{me})"))?;
@@ -96,7 +102,10 @@ pub fn make_private(p: &Path) -> io::Result<()> {
     check(&f, true)
 }
 
-/// `make_private` for everything inside the folder `p`, following no link.
+/// `make_private` for everything inside the folder `p`, following no link. What is removed
+/// meanwhile is skipped.
+// ponytail: opens every file once, so a worker's folder with a large checkout in it takes a while,
+// only the first time it is found open to others. Nothing is written down to go on from.
 fn narrow_inside(p: &Path) -> io::Result<()> {
     for e in std::fs::read_dir(p)? {
         let e = e?;
@@ -107,13 +116,16 @@ fn narrow_inside(p: &Path) -> io::Result<()> {
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&inside)
         });
-        match done {
-            // Removed meanwhile.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            r => r?,
-        }
-        if e.file_type()?.is_dir() {
-            narrow_inside(&inside)?;
+        // Of what was opened: a link or a junction is no folder there.
+        let done = done.and_then(|f| Ok(f.metadata()?.is_dir()));
+        match named(&inside, done) {
+            Ok(true) => match narrow_inside(&inside) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                r => r?,
+            },
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -131,6 +143,7 @@ pub fn make_private_open(f: &File) -> io::Result<()> {
         // SAFETY: a valid handle that nothing else closes.
         Ok(unsafe { OwnedHandle::from_raw_handle(h) }.into())
     })
+    .map(drop)
 }
 
 /// Whether `p` is this user's only, as `make_private` leaves it.
@@ -280,26 +293,58 @@ fn private_to_us(folder: bool) -> io::Result<String> {
 }
 
 /// Makes what `open` opens (for the access it is given), not what is inside it, this user's only.
-fn narrow(open: impl Fn(u32) -> io::Result<File>) -> io::Result<()> {
+/// Gives what it opened.
+fn narrow(open: impl Fn(u32) -> io::Result<File>) -> io::Result<File> {
     let f = open(READ_CONTROL)?;
-    if only_ours(&f, false)? {
-        return Ok(());
+    if !only_ours(&f, false)? {
+        can_be_ours(&f)?;
+        set(&open, &private_to_us(f.metadata()?.is_dir())?)?;
+        check(&f, false)?;
     }
-    can_be_ours(&f)?;
-    set(&open, &private_to_us(f.metadata()?.is_dir())?)?;
-    check(&f, false)
+    Ok(f)
+}
+
+fn no_access_lists() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "this disk cannot keep a file private to one user",
+    )
+}
+
+/// Whether `f`'s disk keeps access lists (FAT and exFAT do not). One that will not say counts as
+/// keeping them: what is set is read back anyway (`check`).
+fn keeps_access_lists(f: &File) -> bool {
+    let mut flags = 0;
+    // SAFETY: a live file handle, one out pointer, and no buffers.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            f.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    ok == 0 || flags & FILE_PERSISTENT_ACLS != 0
 }
 
 /// An error when `f` belongs to an account that is neither this user nor the computer's: what it
 /// holds is not this user's, and an owner can always let itself back in.
 fn can_be_ours(f: &File) -> io::Result<()> {
+    // It would give an owner that is nobody's.
+    if !keeps_access_lists(f) {
+        return Err(no_access_lists());
+    }
     let (owner, ..) = security_of(f)?;
     match &*owner {
         ADMINISTRATORS | SYSTEM => Ok(()),
         o if o == user_sid()? => Ok(()),
         _ => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "it, or something in it, belongs to another Windows account",
+            "this belongs to another Windows account",
         )),
     }
 }
@@ -343,10 +388,7 @@ fn set(open: &impl Fn(u32) -> io::Result<File>, sddl: &str) -> io::Result<()> {
 fn check(f: &File, whole: bool) -> io::Result<()> {
     match only_ours(f, whole)? {
         true => Ok(()),
-        false => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "this disk cannot keep a file private to one user",
-        )),
+        false => Err(no_access_lists()),
     }
 }
 
@@ -752,7 +794,12 @@ mod tests {
         // A link out of the folder is not followed.
         let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
-        icacls(&outside, &["/grant", "*S-1-1-0:R"]);
+        let theirs = outside.join("theirs");
+        std::fs::write(&theirs, "x").unwrap();
+        for p in [&outside, &theirs] {
+            icacls(p, &["/grant", "*S-1-1-0:R"]);
+        }
+        let before = (acl(&outside), acl(&theirs));
         junction(&p.join("link"), &outside);
         private_dir(&p).unwrap();
         assert!(is_private(&p).unwrap());
@@ -760,7 +807,7 @@ mod tests {
             assert_eq!(acl(&f).2, ours());
             assert_eq!(acl(&f).0, me());
         }
-        assert!(acl(&outside).2.iter().any(|e| e.starts_with("S-1-1-0 ")));
+        assert_eq!((acl(&outside), acl(&theirs)), before);
         // Anything made there from now on is private too.
         std::fs::write(sub.join("new"), "x").unwrap();
         assert!(is_private(&sub.join("new")).unwrap());
@@ -783,7 +830,11 @@ mod tests {
         std::fs::write(&f, "x").unwrap();
         icacls(&f, &OTHER);
         for _ in 0..2 {
-            assert!(private_dir(&p).is_err());
+            let e = private_dir(&p).unwrap_err().to_string();
+            assert_eq!(
+                e,
+                format!("{}: this belongs to another Windows account", f.display())
+            );
             assert!(!is_private(&p).unwrap());
         }
         std::fs::remove_file(&f).unwrap();
