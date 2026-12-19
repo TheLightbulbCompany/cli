@@ -1286,6 +1286,8 @@ fn claude_step(net: &Net, event: &str, extra: Value, cwd: &std::path::Path) -> S
     payload["session_id"] = json!(A);
     payload["cwd"] = json!(cwd);
     let out = net.hook_raw("claude", event, payload.to_string().as_bytes(), Some(&me));
+    // Shown when the test fails: an answer not waited for is named here.
+    eprintln!("{event}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
