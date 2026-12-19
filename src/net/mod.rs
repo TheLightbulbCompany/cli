@@ -1634,7 +1634,8 @@ pub(crate) fn short(key: &str) -> &str {
 /// Whether an mDNS send goes out: `"on"`; `"blocked"` when it is refused with
 /// `EHOSTUNREACH` while an interface that can multicast is up, which is what macOS answers
 /// every multicast of a program without the Local Network permission; `"no network"` when no
-/// such interface is up (Wi-Fi off gives the same error). iroh's mDNS lookup only logs a
+/// such interface is up (Wi-Fi off gives the same error; on Windows the send may even pass, so
+/// there the interfaces are asked either way). iroh's mDNS lookup only logs a
 /// refusal (at `tracing` level, which this daemon does not print), so without this the daemon
 /// is deaf to the LAN and says nothing. The probe is a 12-byte mDNS header with no questions:
 /// nobody answers it.
@@ -1643,12 +1644,14 @@ fn lan_probe() -> &'static str {
         return "on";
     };
     let r = s.send_to(&[0; 12], "224.0.0.251:5353");
-    if !r.is_err_and(|e| os::lan_refused(&e)) {
-        "on"
-    } else if os::multicast_up() {
-        "blocked"
-    } else {
-        "no network"
+    let refused = r.is_err_and(|e| os::lan_refused(&e));
+    if !refused && !os::WINDOWS {
+        return "on";
+    }
+    match (os::multicast_up(), refused) {
+        (true, true) => "blocked",
+        (true, false) => "on",
+        (false, _) => "no network",
     }
 }
 
@@ -1693,8 +1696,6 @@ mod local {
         let s = std::fs::read_to_string(dir()?.join(key)).ok()?;
         let (addr, pid) = s.split_once(' ')?;
         let pid: u32 = pid.trim().parse().ok()?;
-        // Loopback discovery is macOS-only for now: elsewhere `os::process` errors, so the
-        // file is skipped (Linux follows when there is a Linux build).
         crate::os::process(pid).ok()?;
         addr.parse().ok()
     }

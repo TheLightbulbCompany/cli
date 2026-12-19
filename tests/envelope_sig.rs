@@ -1,7 +1,6 @@
 //! Envelopes and the sending computer's signature: the receiver verifies `sig` over the raw
 //! JSON it got and keeps `sig` and the signed `sent_at`; one carrying an older build's A2A
 //! Message (`a2a`) is refused `unsupported`. A real daemon (A) and B played by the test (`Peer`).
-#![cfg(unix)] // windows: task 11
 
 use lightbulb::identity::Identity;
 use lightbulb::net::frames::{envelope_sig, Frame};

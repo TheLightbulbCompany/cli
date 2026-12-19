@@ -1,7 +1,6 @@
 //! Admission: a candidate joins with a ticket; a listed member checks it, asks its person
 //! (or admits at once for an open link), writes the `admit` and hands over the roster. Real
 //! daemons; a test that needs a hand-built request plays the candidate over its own endpoint.
-#![cfg(unix)] // windows: task 11
 
 mod common;
 
@@ -300,9 +299,7 @@ fn bad_link_and_unreachable_texts() {
     let t = invite(&a, "reusable");
     // A is gone (the ticket's addresses answer nothing): nobody is reachable.
     a.ask(json!({"id": 1, "op": "shutdown"}));
-    until(10, "A stops", || {
-        std::os::unix::net::UnixStream::connect(a.state.path().join("sock")).is_err()
-    });
+    until(10, "A stops", || common::connect(&a).is_err());
     b.daemon(
         false,
         "",
@@ -445,8 +442,9 @@ fn the_dialog_says_what_happens_and_giving_up_is_no() {
     );
 }
 
-/// The desktop app exists only on macOS: elsewhere an agent joins as before, nobody asked.
-#[cfg(not(target_os = "macos"))]
+/// The desktop app exists only on macOS and Windows: elsewhere an agent joins as before, nobody
+/// asked.
+#[cfg(target_os = "linux")]
 #[test]
 fn off_macos_an_agent_joins_with_no_dialog() {
     let (a, b, t) = agent_joiner(&[dialog("Don't join")]);
@@ -684,6 +682,7 @@ fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
 /// A fake `osascript` in `dir` that logs every dialog's argv to `log` and answers `Remove` to the
 /// notice that has `marker` in its text and Invite to an agent's ask to invite; any other
 /// dialog waits to be withdrawn.
+#[cfg(unix)] // windows: task 15
 fn notice_osascript(dir: &std::path::Path, marker: &str) -> (&'static str, String) {
     let d = dir.display();
     let p = common::script(
@@ -699,6 +698,7 @@ fn notice_osascript(dir: &std::path::Path, marker: &str) -> (&'static str, Strin
 
 /// A pinned (agent) daemon A, with the notice fake; whoever calls `team.invite` from this
 /// process is an agent. A's session is registered so the notice names it.
+#[cfg(unix)] // windows: task 15
 fn agent_daemon(dir: &std::path::Path) -> Env {
     let a = Env::new();
     let me = std::process::id();
@@ -712,6 +712,7 @@ fn agent_daemon(dir: &std::path::Path) -> Env {
     a
 }
 
+#[cfg(unix)] // windows: task 15
 async fn carol_joins(a: &Env, ticket: &str) {
     let t = ticket::decode(ticket).unwrap();
     let cand = identity();
@@ -719,6 +720,7 @@ async fn carol_joins(a: &Env, ticket: &str) {
     until(10, "carol is in with no Allow", || members(a).len() == 2);
 }
 
+#[cfg(unix)] // windows: task 15
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agents_invite_is_one_time_and_its_use_raises_a_notice_and_remove_removes() {
     let dir = tempfile::tempdir().unwrap();
@@ -742,6 +744,7 @@ async fn an_agents_invite_is_one_time_and_its_use_raises_a_notice_and_remove_rem
     until(30, "carol is removed again", || members(&a).len() == 1);
 }
 
+#[cfg(unix)] // windows: task 15
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_persons_invite_raises_no_notice() {
     let dir = tempfile::tempdir().unwrap();
