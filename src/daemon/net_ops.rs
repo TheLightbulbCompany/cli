@@ -780,7 +780,7 @@ mod tests {
     fn runner_of(child: u32) -> std::path::PathBuf {
         let above = os::parent(child).unwrap();
         match os::WINDOWS {
-            true => os::parent_of(&above).unwrap().executable,
+            true => os::parent_of(&above).unwrap().0.executable,
             false => above.executable,
         }
     }
