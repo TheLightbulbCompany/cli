@@ -1365,6 +1365,36 @@ fn claude_hooks_need_no_shell() {
 }
 
 #[test]
+fn claude_on_windows_says_which_version_it_needs() {
+    let home = all_agents();
+    let h = home.path();
+    let needs = "needs Claude Code 2.1.139 or later";
+    let line = |r: &Report| agent(r, "claude").line();
+    let first = line(&setup_windows(h, WIN, false));
+    assert!(first.contains(needs), "{first}");
+    // Once, when the hooks are written; never on removing them, nor on a Mac.
+    for remove in [false, true] {
+        let later = line(&setup_windows(h, WIN, remove));
+        assert!(!later.contains(needs), "{later}");
+    }
+    let mac = run_as(h, Path::new("/x/lightbulb"), None, false, false);
+    assert!(!line(&mac).contains(needs));
+}
+
+#[test]
+fn doctor_still_says_run_setup_where_a_hook_line_is_safe() {
+    let home = all_agents();
+    for (name, dir) in AGENTS {
+        let now = status_as(home.path(), name, dir, Path::new(WIN), true);
+        let not_set_up = State::Failed {
+            why: String::new(),
+            hooks: false,
+        };
+        assert_eq!(now, not_set_up, "{name}");
+    }
+}
+
+#[test]
 fn the_other_hooks_are_the_shared_line() {
     let home = all_agents();
     let h = home.path();
@@ -1407,6 +1437,10 @@ fn a_path_no_shell_can_take_wires_nothing() {
             );
             assert!(a.wrote.is_empty() && !a.connected() && a.fix("lightbulb").is_none());
             assert_eq!(fs::read_dir(h.join(dir)).unwrap().count(), 0, "{dir}");
+            // `doctor` gives the same reason, and no other.
+            let now = status_as(h, agent_name, dir, Path::new(&exe), true);
+            assert_eq!(now, a.state);
+            assert!(line.ends_with(&a.short()), "{line} / {}", a.short());
         }
         // These two start the program themselves.
         for name in ["claude", "opencode"] {

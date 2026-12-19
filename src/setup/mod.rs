@@ -201,6 +201,18 @@ fn in_the_way(server: &str) -> String {
 
 /// `agent`'s state as its files under `home` are (`doctor`).
 pub fn status(home: &Path, agent: &str, dir: &str) -> State {
+    let exe = crate::cli::canonical(home);
+    status_as(home, agent, dir, &exe, crate::os::WINDOWS)
+}
+
+fn status_as(home: &Path, agent: &str, dir: &str, exe: &Path, windows: bool) -> State {
+    let ctx = Ctx {
+        home,
+        exe: &exe.to_string_lossy(),
+        server: DEFAULT_SERVER,
+        remove: false,
+        windows,
+    };
     match (
         home.join(dir).is_dir(),
         wired(home, agent),
@@ -217,9 +229,13 @@ pub fn status(home: &Path, agent: &str, dir: &str) -> State {
             State::HooksOnly(in_the_way(DEFAULT_SERVER))
         }
         (_, true, None) => State::HooksOnly("tools missing (run setup)".into()),
-        (_, false, _) => State::Failed {
-            why: String::new(),
-            hooks: false,
+        // What setup would say, not "run setup".
+        (_, false, _) => match ctx.no_hook_line(agent) {
+            Some(why) => State::NoHookLine(why),
+            None => State::Failed {
+                why: String::new(),
+                hooks: false,
+            },
         },
     }
 }
@@ -326,16 +342,13 @@ fn run_as(
             remove,
             windows,
         };
-        // The three that hand a hook line to a shell; the others start our program themselves.
-        let by_line = !remove && ["codex", "cursor", "grok"].contains(&name);
-        let no_line = by_line.then(|| ctx.hook_command(name, "stop").err());
         r.state = if !home.join(dir).is_dir() {
             State::NotInstalled
         } else if !valid_server_name(server) {
             let why = "the server name takes letters, digits, - and _".into();
             State::Failed { why, hooks: false }
-        } else if let Some(Some(e)) = no_line {
-            State::NoHookLine(e.to_string())
+        } else if let Some(why) = ctx.no_hook_line(name) {
+            State::NoHookLine(why)
         } else {
             match configure(&ctx, &mut r) {
                 Err(e) => State::Failed {
@@ -409,7 +422,8 @@ impl AgentReport {
             State::NotInstalled => "not installed".into(),
             State::Connected(_) => "connected".into(),
             State::HooksOnly(why) => format!("hooks only — {why}"),
-            State::Failed { .. } | State::NoHookLine(_) | State::Removed => "not connected".into(),
+            State::NoHookLine(why) => format!("not connected — {why}"),
+            State::Failed { .. } | State::Removed => "not connected".into(),
         }
     }
 }
@@ -433,6 +447,15 @@ impl Ctx<'_> {
             )
             .into()
         })
+    }
+
+    /// Why installing can give `agent` no hook line, if so. Only these three hand one to a shell; on
+    /// Windows the others start our program themselves.
+    fn no_hook_line(&self, agent: &str) -> Option<String> {
+        if self.remove || !["codex", "cursor", "grok"].contains(&agent) {
+            return None;
+        }
+        Some(self.hook_command(agent, "stop").err()?.to_string())
     }
 
     /// Whether a hook command runs our executable. On Windows, however its path is written.

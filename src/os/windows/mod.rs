@@ -13,6 +13,12 @@ pub use secret::*;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// The system code page: how programs that predate Unicode, PowerShell 5.1 among them, read a file.
+pub fn code_page() -> u32 {
+    // SAFETY: takes nothing, only reads a setting.
+    unsafe { windows_sys::Win32::Globalization::GetACP() }
+}
+
 fn unsupported<T>() -> io::Result<T> {
     Err(io::ErrorKind::Unsupported.into())
 }

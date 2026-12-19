@@ -8,7 +8,8 @@ use serde_json::json;
 
 pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     let mut notes = vec![];
-    edit_json(ctx, &ctx.home.join(".claude/settings.json"), r, |doc| {
+    let settings = ctx.home.join(".claude/settings.json");
+    edit_json(ctx, &settings, r, |doc| {
         if !ctx.remove && doc["disableAllHooks"] == true {
             notes.push("Claude Code has disableAllHooks set; its hooks will not run".into());
         }
@@ -33,6 +34,10 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
         Ok(())
     })?;
     r.notes.append(&mut notes);
+    // An older one does not know `args`. Said when they are written.
+    if ctx.windows && !ctx.remove && r.wrote.contains(&settings) {
+        r.notes.push("needs Claude Code 2.1.139 or later".into());
+    }
     let config = ctx.home.join(".claude.json");
     let mut owner = Owner::Absent;
     edit_json(ctx, &config, r, |doc| {
