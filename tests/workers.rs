@@ -41,6 +41,12 @@ const FAKE_CODEX: &str = fake!("fake-codex");
 const FAKE_ACP: &str = fake!("fake-acp");
 const FAKE_OPENCODE: &str = fake!("fake-opencode");
 
+/// A daemon whose timers run every 3 s, not 60. The same knob is how long mail may wait unsent, in
+/// whole seconds: at 1 a result stored as the second turned expired before it was sent.
+fn timers() -> (&'static str, String) {
+    ("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "3".into())
+}
+
 /// How B is set up.
 #[derive(Default)]
 struct Opts {
@@ -613,14 +619,13 @@ fn a_worker_killed_with_its_daemon_sends_a_failed_result_on_restart() {
 
 #[test]
 fn row_6_deadline_stops_the_worker_and_an_unanswered_start_hold_expires() {
-    // Both timers (B: worker deadline, hold expiry; A: its assignments' deadlines) run every
-    // second.
+    // Both sides run `timers` (B: worker deadline, hold expiry; A: its assignments' deadlines).
     let p = hosted(
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..Opts::default()
         },
     );
@@ -971,7 +976,7 @@ fn row_14_a_prompt_left_open_is_answered_later() {
         Opts {
             always: true,
             button: Some(""),
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
             ..Opts::default()
         },
     );
@@ -982,12 +987,12 @@ fn row_14_a_prompt_left_open_is_answered_later() {
             .as_array()
             .is_some_and(|h| h.len() == 1)
     });
-    // Older than `PERMISSION_S`, and the expiry timer (every second) has run since.
+    // Older than `PERMISSION_S`, and the expiry timer (`timers`) has run since.
     let c = rusqlite::Connection::open(p.b.state.path().join("state.db")).unwrap();
     let back = lightbulb::holds::PERMISSION_S + 60;
     c.execute("UPDATE holds SET created_at = created_at - ?1", [back])
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(std::time::Duration::from_secs(5));
     let h = lightbulb::holds::get(&p.b.store(), 1).unwrap().unwrap();
     assert!(h.is_open(), "{}", h.state);
     let r = person(
@@ -1472,8 +1477,8 @@ fn codex_row_6_deadline_stops_it() {
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..codex()
         },
     );
@@ -1750,8 +1755,8 @@ fn acp_row_6_deadline(h: &'static str) {
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..acp(h)
         },
     );
@@ -2076,8 +2081,8 @@ fn opencode_row_6_deadline_stops_it() {
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..opencode()
         },
     );
