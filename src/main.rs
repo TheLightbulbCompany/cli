@@ -247,6 +247,14 @@ enum Command {
     /// Always exits 0; errors go to stderr.
     #[command(hide = true)]
     Hook { agent: String, event: String },
+    /// Run by the background service on Windows, which reads the answer: asks the person a question
+    /// on this computer's screen.
+    #[command(hide = true)]
+    AskPerson {
+        /// The title, the text, then the buttons, the default one first.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Run the stdio MCP server an agent talks to (find_sessions, send_message, ...).
     #[command(hide = true)]
     Mcp {
@@ -406,6 +414,7 @@ fn run() -> lightbulb::Result<()> {
             eprintln!("Unknown command: {verb}. Run lightbulb --help.");
             exit(2)
         }
+        Command::AskPerson { args } => exit(lightbulb::os::ask_person(&args)),
         Command::Mcp {
             tools_json: true, ..
         } => print!("{}", mcp::TOOLS),

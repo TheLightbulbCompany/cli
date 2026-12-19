@@ -1,6 +1,5 @@
 //! The team verbs against the built binary: `invite`, `remove`, `leave`, and the roster the
 //! daemon keeps across restarts.
-#![cfg(unix)] // windows: task 11
 
 use lightbulb::daemon::net_ops;
 use lightbulb::identity::Identity;
@@ -8,7 +7,6 @@ use lightbulb::roster::{self, Entry, Kind};
 use lightbulb::store::Store;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::process::Output;
 
 mod common;
@@ -61,7 +59,7 @@ impl Env {
 
     /// Stops the daemon and waits until it has let go of its lock.
     fn stop(&self) {
-        let mut s = UnixStream::connect(self.state.path().join("sock")).unwrap();
+        let mut s = common::connect(self).unwrap();
         writeln!(s, r#"{{"id":1,"op":"shutdown"}}"#).unwrap();
         let _ = s.read_to_end(&mut vec![]);
         let lock = std::fs::File::open(self.state.path().join("daemon.lock")).unwrap();

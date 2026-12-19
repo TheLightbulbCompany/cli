@@ -106,12 +106,14 @@ no dialog. With no dialog (over SSH, on Linux) the invite is refused, and the pe
 the relay: a command run from an agent's shell or tools is refused. It does not stop a program
 that you run yourself as your own user.
 
-On macOS an agent's join first asks the person in a native dialog on this computer, before anything is dialed: `An agent on this computer asked to join a team, invited by computer <key>. Teammates
+On macOS and Windows an agent's join first asks the person in a native dialog on this computer, before anything is dialed: `An agent on this computer asked to join a team, invited by computer <key>. Teammates
 there will see your sessions' names, folders and status, and their Spark can ask yours to do things.`, with Join and Don't join. Don't join is
 the default, and it gives up after 10 minutes as a no. With no dialog
 (over SSH, say) the join is refused, and the person runs `lightbulb join` in their own terminal. A
-person's terminal and an agent's join off macOS are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
-against code running as the person, which can also detach or edit local state.
+person's terminal and an agent's join on Linux are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
+against code running as the person, which can also detach or edit local state, or, on Windows, press the dialog's button itself: Windows lets a
+program do that to the windows of any other that runs as the same user. On macOS an ordinary program
+needs the Accessibility permission for the same thing.
 
 The other prompts are that notice for an agent's invite and the request to start a fresh worker
 on this computer (`lightbulb held`, `approve H<n>`). That request is answered by the person only,

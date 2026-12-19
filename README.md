@@ -49,7 +49,7 @@ the one thing a teammate's agent cannot do unasked: you allow it per teammate wi
 
 ## Approvals
 
-When a worker on your computer wants to run something risky, it waits for you. On a Mac a dialog
+When a worker on your computer wants to run something risky, it waits for you. On a Mac or on Windows a dialog
 asks; anywhere, `lightbulb held` lists what is waiting and `lightbulb approve H1` or
 `lightbulb decline H1` answers. Agents cannot answer these: only a person at the computer can.
 
