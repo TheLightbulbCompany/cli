@@ -1,0 +1,37 @@
+name: windows
+on:
+  push:
+    branches: [prasiddha/windows]
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    name: windows (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            spikes/windows
+      # `Windows-Test: <cargo test args>` in the commit message limits the run.
+      - name: Test
+        shell: bash
+        env:
+          MSG: ${{ github.event.head_commit.message }}
+        run: |
+          args=$(printf '%s\n' "$MSG" | sed -n 's/^Windows-Test: *//p' | head -n1)
+          if [[ "$args" =~ [^A-Za-z0-9_:.\ -] ]]; then
+            echo "Windows-Test trailer may hold only letters, digits, _ : . - and spaces"
+            exit 1
+          fi
+          clang --version || true
+          # shellcheck disable=SC2086
+          cargo test --manifest-path spikes/windows/Cargo.toml $args -- --nocapture
