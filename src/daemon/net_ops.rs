@@ -52,8 +52,8 @@ struct Gate {
 
 fn gate(op: &str) -> Gate {
     Gate {
-        person_only: op == "team.remove",
-        member: matches!(op, "team.remove" | "team.invite"),
+        person_only: matches!(op, "team.remove" | "team.invite_cancel"),
+        member: matches!(op, "team.remove" | "team.invite" | "team.invite_cancel"),
     }
 }
 
@@ -569,9 +569,26 @@ impl TeamOps<'_> {
                     id,
                     json!({"line": ticket::join_line(&s), "app_link": ticket::app_link(&s),
                         "link": ticket::web_link(&s),
-                        "ticket": s, "expires_at": t.expires_at, "replaced": replaced,
+                        "ticket": s, "invite_id": t.ticket_id, "expires_at": t.expires_at,
+                        "replaced": replaced,
                         "mode": invite}),
                 )
+            }
+            // `team.invite_cancel {invite_id}` -> `{}`: ends the one-time invite `invite_id`
+            // (the `invite_id` of its `team.invite`); a used, ended or unknown id is `not_found`.
+            "team.invite_cancel" => {
+                let open = body["invite_id"].as_str().is_some_and(|i| {
+                    r.links
+                        .get(i)
+                        .is_some_and(|l| l.once && l.signer == me_key && l.expires_at > self.now)
+                });
+                if !open {
+                    return Ok(Response::err(id, NOT_FOUND));
+                }
+                // ponytail: this is the `invite --new` route, which ends every live link of this
+                // computer, not just this one. A per-link end entry if that cost shows.
+                self.new_link(LINK_MODE, false, true)?;
+                Response::ok(id, json!({}))
             }
             // `team.remove {member}` -> `{name, line}`: the removal ends every live link, so a
             // new one follows it.

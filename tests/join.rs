@@ -702,3 +702,62 @@ async fn a_persons_invite_raises_no_notice() {
     assert!(!log.contains("invited"), "{log}");
     assert_eq!(members(&a).len(), 2);
 }
+
+#[test]
+fn a_once_invite_from_the_socket_lasts_24h_and_joins_once() {
+    let (a, c1, c2) = (Env::new(), Env::new(), Env::new());
+    a.daemon(false, &computer("mac"), &[dialog("Allow")]);
+    let r = person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let t = ticket::decode(r["ticket"].as_str().unwrap()).unwrap();
+    assert_eq!(r["invite_id"], t.ticket_id, "{r}");
+    let left = r["expires_at"].as_i64().unwrap() - common::now_s();
+    assert!((86_395..=86_405).contains(&left), "{r}");
+    let t = r["ticket"].as_str().unwrap();
+    c1.daemon(false, "", &[peers(&[&a])]);
+    assert_eq!(join(&c1, t, "carol")["state"], "admitted");
+    c2.daemon(false, "", &[peers(&[&a])]);
+    refused(&join(&c2, t, "dave"), "bad_ticket");
+}
+
+#[test]
+fn a_cancelled_invite_cannot_join() {
+    let (a, c) = (Env::new(), Env::new());
+    a.daemon(false, &computer("mac"), &[dialog("Allow")]);
+    let r = person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let id = r["invite_id"].as_str().unwrap();
+    let r2 = person(
+        &a,
+        json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    c.daemon(false, "", &[peers(&[&a])]);
+    refused(
+        &join(&c, r["ticket"].as_str().unwrap(), "carol"),
+        "bad_ticket",
+    );
+    // Gone now: a second cancel and an unknown id are both `not_found`.
+    for id in [id, "nope"] {
+        let r = person(
+            &a,
+            json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+        );
+        assert_eq!(r["error"], "not_found", "{r}");
+    }
+}
+
+#[test]
+fn an_agent_cannot_cancel_an_invite_over_the_socket() {
+    let mut a = Env::new();
+    a.pin = Some(common::this_pin());
+    a.daemon(false, &computer("mac"), &[]);
+    let r = person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let id = r["invite_id"].as_str().unwrap();
+    let r = a.ask(json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}));
+    assert_eq!(r["reason"], "not_a_person", "{r}");
+    // Still open: the person can cancel it.
+    let r = person(
+        &a,
+        json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+}

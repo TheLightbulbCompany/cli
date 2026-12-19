@@ -226,6 +226,9 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
                 "not sent: that computer's Spark is not running".into()
             }
             "refused" if at("reason") == "no_worker" => format!("not sent: {}", no_worker(at("harness"), " (find_workers lists who takes assignments)")),
+            "refused" if at("reason") == "busy" && r["spark"] == true => format!(
+                "not sent: {person}'s computer has no room for the files right now; try later"
+            ),
             "refused" if at("reason") == "busy" && remote => format!("not sent: {person}'s computer is running all the workers it allows; try later or another worker"),
             "refused" if at("reason") == "declined" && remote => format!("not sent: {person} declined to start a worker"),
             "queued" if remote => {
@@ -262,6 +265,9 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
                 "policy" => "they do not take messages from you".to_string(),
                 "declined" if remote => format!("{who} declined to start a worker"),
                 "declined" => "they declined it".into(),
+                "busy" if to_spark => {
+                    format!("{who}'s computer has no room for the files right now; try later")
+                }
                 "busy" => format!("{who}'s computer is running all the workers it allows; try later or another worker"),
                 "not_member" => "that computer is not in your team".into(),
                 "request_id_reused" => "that request id was used for another message".into(),
@@ -1509,6 +1515,24 @@ mod tests {
     fn a_no_worker_refusal_has_a_note() {
         let r = serde_json::json!({"state": "refused", "reason": "no_worker", "person": "aden", "where": "mac"});
         assert_eq!(receipt_note(&r, None).as_deref(), Some("not sent: that computer does not take fresh workers yet (find_workers lists who takes assignments)"));
+    }
+
+    #[test]
+    fn a_busy_spark_request_says_no_room_for_the_files() {
+        let r = serde_json::json!({"state": "refused", "reason": "busy", "person": "aden", "where": "mac", "spark": true});
+        let none = receipt_note(&r, None).unwrap();
+        let p = ForPerson {
+            to: Some("a/spark"),
+            rid: "r1",
+            kind: Some("assign"),
+            cmd: "lightbulb",
+            check: false,
+        };
+        let some = receipt_note(&r, Some(&p)).unwrap();
+        for note in [none, some] {
+            assert!(note.contains("no room for the files right now"), "{note}");
+            assert!(!note.contains("workers"), "{note}");
+        }
     }
 
     #[test]
