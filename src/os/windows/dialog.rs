@@ -227,6 +227,7 @@ unsafe extern "system" fn on_event(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowLongW, GetWindowTextW, PostMessageW, GWL_EXSTYLE, WM_CLOSE,
         WM_KEYDOWN, WS_EX_TOPMOST,
@@ -296,6 +297,12 @@ mod tests {
             let (mut name, front) = ([0u16; 80], GetForegroundWindow());
             let len = GetWindowTextW(front, name.as_mut_ptr(), name.len() as i32);
             let name = String::from_utf16_lossy(&name[..len as usize]);
+            // On GitHub's arm computer Windows' own Search stays in front: a program that sent the
+            // last key may take its place.
+            if front != w && std::env::var_os("GITHUB_ACTIONS").is_some() {
+                keybd_event(VK_MENU as u8, 0, 0, 0);
+                keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+            }
             let given = SetForegroundWindow(w);
             println!("in front: {name:?}, ours: {}, given: {given}", front == w);
             PostMessageW(w, TDM_CLICK_BUTTON as u32, JOIN, 0) != 0

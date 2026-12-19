@@ -10,8 +10,9 @@ use std::time::Duration;
 /// speaks. A rule Windows made itself often holds a lower-case path, and others hold
 /// `%variables%`; `-eq` ignores case. The firewall's own object, not `Get-NetFirewall…`: those
 /// first load a module, then ask for each rule's program apart, and took over 10 s on Windows on arm.
+/// The action comes first: every look at a rule is a call, and few of the hundreds block.
 const SCRIPT: &str = "$n = 0; (New-Object -ComObject HNetCfg.FwPolicy2).Rules | \
-    Where-Object { $_.Enabled -and $_.Direction -eq 1 -and $_.Action -eq 0 -and \
+    Where-Object { $_.Action -eq 0 -and $_.Enabled -and $_.Direction -eq 1 -and \
     $_.ApplicationName -and [Environment]::ExpandEnvironmentVariables($_.ApplicationName) -eq \
     $env:LIGHTBULB_FIREWALL_EXE } | ForEach-Object { $n++ }; $n";
 
