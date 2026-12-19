@@ -1,19 +1,12 @@
-#![cfg(unix)] // windows: task 12
-
 mod common;
 
-use common::{until, Env};
+use common::{fake_claude, in_folder, path_with, until, Env, PRINT};
+use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{daemon, os, paths};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 
-async fn call(
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
-    w: &mut OwnedWriteHalf,
-    req: Value,
-) -> Value {
+async fn call(lines: &mut Lines<BufReader<ReadHalf>>, w: &mut WriteHalf, req: Value) -> Value {
     w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
 }
@@ -30,13 +23,13 @@ async fn register_sessions_end_round_trip() {
     let sock = dir.path().join(paths::SOCKET);
     let mut stream = None;
     for _ in 0..50 {
-        if let Ok(s) = UnixStream::connect(&sock).await {
+        if let Ok(s) = ipc::connect(&sock).await {
             stream = Some(s);
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let (r, mut w) = stream.expect("daemon socket never came up").into_split();
+    let (r, mut w) = ipc::split(stream.expect("daemon socket never came up"));
     let mut lines = BufReader::new(r).lines();
 
     let birth = os::process(std::process::id()).unwrap().birth_micros;
@@ -154,21 +147,12 @@ fn register_takes_waiting_with_what_for_and_end_takes_a_reason() {
 fn claude_shim(listing: &str) -> (tempfile::TempDir, String) {
     let shim = tempfile::tempdir().unwrap();
     std::fs::write(shim.path().join("listing.json"), listing).unwrap();
-    set_shim(
+    fake_claude(
         shim.path(),
-        &format!("cat '{}'", shim.path().join("listing.json").display()),
+        &format!("{PRINT} \"{}\"", shim.path().join("listing.json").display()),
     );
-    let path = format!("{}:/usr/bin:/bin", shim.path().display());
+    let path = path_with(shim.path());
     (shim, path)
-}
-
-fn set_shim(dir: &std::path::Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = dir.join("claude");
-    let tmp = dir.join("claude.new");
-    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(tmp, bin).unwrap();
 }
 
 fn register_claude(e: &Env, conversation: &str, status: &str, waiting_for: Option<&str>) {
@@ -232,9 +216,9 @@ fn the_listing_feeds_sessions_and_when_claude_fails_nothing_alive_ends() {
 
     // Claude fails and there are no pid files here: nothing says these are over.
     let tries = shim.path().join("tries");
-    set_shim(
+    fake_claude(
         shim.path(),
-        &format!("echo x >> '{}'\nexit 1", tries.display()),
+        &format!("echo x >> \"{}\"\nexit 1", tries.display()),
     );
     until(15, "the failed read lands", || {
         register_claude(&e, "mine", "busy", None);
@@ -346,9 +330,9 @@ fn a_pid_file_clears_a_hook_waiting_only_if_updated_after_it() {
 fn only_a_changed_status_asks_for_a_fresh_listing() {
     let (shim, path) = claude_shim("[]");
     let tries = shim.path().join("tries");
-    set_shim(
+    fake_claude(
         shim.path(),
-        &format!("echo x >> '{}'\necho '[]'", tries.display()),
+        &format!("echo x >> \"{}\"\necho []", tries.display()),
     );
     let reads = || {
         std::fs::read_to_string(&tries)
@@ -396,12 +380,12 @@ fn only_a_changed_status_asks_for_a_fresh_listing() {
 fn a_debug_daemon_never_runs_a_claude_it_was_not_told_to() {
     let shim = tempfile::tempdir().unwrap();
     let ran = shim.path().join("ran");
-    set_shim(
+    fake_claude(
         shim.path(),
-        &format!("touch '{}'\necho '[]'", ran.display()),
+        &format!("echo x >> \"{}\"\necho []", ran.display()),
     );
     let e = Env::new();
-    let path = format!("{}:/usr/bin:/bin", shim.path().display());
+    let path = path_with(shim.path());
     e.daemon(false, "", &[("PATH", path)]);
     register_claude(&e, "mine", "idle", None);
     assert_eq!(listed(&e).len(), 1);
@@ -412,7 +396,12 @@ fn a_debug_daemon_never_runs_a_claude_it_was_not_told_to() {
 #[test]
 fn a_hanging_claude_delays_neither_sessions_nor_register() {
     let (shim, path) = claude_shim("[]");
-    set_shim(shim.path(), "exec sleep 10");
+    let hang = if cfg!(windows) {
+        "ping -n 11 127.0.0.1 >nul"
+    } else {
+        "exec sleep 10"
+    };
+    fake_claude(shim.path(), hang);
     let e = Env::new();
     e.daemon(
         false,
@@ -457,7 +446,7 @@ fn live_row(conversation: &str, pid: u32) -> Value {
 fn set_listing(shim: &tempfile::TempDir, rows: Value) {
     let (tmp, file) = (shim.path().join("new"), shim.path().join("listing.json"));
     std::fs::write(&tmp, rows.to_string()).unwrap();
-    std::fs::rename(tmp, file).unwrap();
+    os::files::rename(&tmp, &file).unwrap();
 }
 
 /// Every row's last word as `secs` older, in place of waiting for it.
@@ -486,10 +475,7 @@ fn poke(e: &Env) {
 fn a_listed_session_that_disappears_becomes_an_ended_row_with_its_title() {
     let a = "a1b2c3d4-0000-4000-8000-00000000000a";
     let b = "a1b2c3d4-0000-4000-8000-00000000000b";
-    let mut child = std::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
+    let mut child = common::sleeper().spawn().unwrap();
     let me = std::process::id();
     let (e, shim) = listing_daemon(&json!([live_row(a, me), live_row(b, child.id())]).to_string());
     let projects = e.home.path().join(".claude/projects/-tmp-p");
@@ -521,7 +507,7 @@ fn a_listed_session_that_disappears_becomes_an_ended_row_with_its_title() {
     assert_eq!(moved["title"], "Fix the list");
     assert_eq!(
         moved["resume"],
-        format!("cd '/tmp/p' && claude --resume {a}")
+        in_folder("/tmp/p", &format!("claude --resume {a}"))
     );
     assert!(moved["ended_at"].as_i64().unwrap() >= common::now_s() - 60);
     assert_eq!(by(&over, b).unwrap()["reason"], "process-exited");
@@ -594,7 +580,10 @@ fn a_finished_job_ends_once_and_is_not_reborn() {
     assert_eq!(row["reason"], "job-done");
     assert_eq!(row["cwd"], "/tmp/p");
     assert_eq!(row["title"], "the job");
-    assert_eq!(row["resume"], format!("cd '/tmp/p' && claude --resume {j}"));
+    assert_eq!(
+        row["resume"],
+        in_folder("/tmp/p", &format!("claude --resume {j}"))
+    );
     assert!(row["handle"].is_null(), "an old job uses up no number");
     assert!(by(&listed(&e), j).is_none());
     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -659,7 +648,7 @@ fn a_finished_job_past_the_window_never_shows_and_is_not_recreated() {
 fn a_hidden_folder_gets_no_row() {
     let j = "a1b2c3d4-0000-4000-8000-00000000000a";
     let e = Env::new();
-    let off = e.home.path().canonicalize().unwrap().join("off");
+    let off = os::resolve(e.home.path()).unwrap().join("off");
     std::fs::create_dir_all(&off).unwrap();
     let cwd = off.to_str().unwrap();
     let me = std::process::id();
@@ -703,10 +692,7 @@ fn an_ended_row_keeps_the_name_it_had_while_live() {
     let dir = e.home.path().join(".claude/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let me = std::process::id();
-    let mut child = std::process::Command::new("sleep")
-        .arg("100")
-        .spawn()
-        .unwrap();
+    let mut child = common::sleeper().spawn().unwrap();
     let pid_file = |file: &str, pid: u32, conversation: &str, name: &str| {
         let path = dir.join(file);
         let v = json!({"pid": pid, "sessionId": conversation, "cwd": "/tmp/p", "status": "busy",
@@ -759,9 +745,9 @@ fn an_ended_row_keeps_the_name_it_had_while_live() {
 fn a_fresh_row_absent_from_the_listing_stays_until_a_listing_15_s_later_lacks_it() {
     let (shim, path) = claude_shim("[]");
     let reads = shim.path().join("reads");
-    set_shim(
+    fake_claude(
         shim.path(),
-        &format!("echo x >> '{}'\necho '[]'", reads.display()),
+        &format!("echo x >> \"{}\"\necho []", reads.display()),
     );
     let e = Env::new();
     e.daemon(false, "", &[("PATH", path), (LISTING, "1".into())]);
@@ -853,9 +839,9 @@ fn what_ended_while_no_one_looked_is_stamped_with_its_transcripts_last_write() {
 fn an_idle_computer_reads_the_listing_at_most_once_a_minute() {
     let (shim, path) = claude_shim("[]");
     let reads = shim.path().join("reads");
-    set_shim(
+    fake_claude(
         shim.path(),
-        &format!("echo x >> '{}'\necho '[]'", reads.display()),
+        &format!("echo x >> \"{}\"\necho []", reads.display()),
     );
     let e = Env::new();
     e.daemon(false, "", &[("PATH", path), (LISTING, "1".into())]);

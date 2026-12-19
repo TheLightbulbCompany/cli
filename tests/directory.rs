@@ -1,7 +1,6 @@
 //! Presence and the directory across two computers: every member sees every session, a
 //! presence that names another member's prefix is dropped, a name one computer keeps is
 //! refused on the same person's other computer, and an `off` folder is never published.
-#![cfg(unix)] // windows: task 12
 
 use iroh::Endpoint;
 use lightbulb::daemon::ipc;
@@ -22,7 +21,7 @@ fn stored_off(p: &std::path::Path) -> String {
         .to_str()
         .unwrap()
         .to_string();
-    if cfg!(target_os = "macos") {
+    if os::FOLD_CASE {
         r.to_lowercase()
     } else {
         r
@@ -265,7 +264,8 @@ async fn a_teammates_ended_session_is_seen_for_a_week_and_never_its_resume() {
     let mine = row(&a, None).unwrap();
     assert_eq!(mine["status"], "ended", "{mine}");
     assert_eq!(
-        mine["resume"], "cd '/tmp/work/api' && claude --resume a1",
+        mine["resume"],
+        common::in_folder("/tmp/work/api", "claude --resume a1"),
         "{mine}"
     );
     assert_eq!(mine["cwd"], "/tmp/work/api", "{mine}");
@@ -417,7 +417,7 @@ async fn off_folder_sessions_are_not_published() {
     }
     // The off folder as `folder` stores it, its sessions as their hook reports them: both
     // resolved (the daemon itself makes no filesystem call on either).
-    std::os::unix::fs::symlink(&secret, root.path().join("alias")).unwrap();
+    common::link_dir(&secret, &root.path().join("alias"));
     let off = root.path().join("x/../secret");
     a.daemon(false, "", &[]);
     let sa = a.short();
@@ -538,7 +538,6 @@ async fn a_headless_run_is_listed_nowhere() {
 /// listing stamps the line. A job that ends after it is news.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_jobs_over_after_the_first_listing_are_published() {
-    use std::os::unix::fs::PermissionsExt;
     let shim = tempfile::tempdir().unwrap();
     let listing = shim.path().join("listing.json");
     let job = |id: &str, started: u64| {
@@ -548,11 +547,10 @@ async fn only_jobs_over_after_the_first_listing_are_published() {
     let old = "a1b2c3d4-0000-4000-8000-00000000000a";
     let new = "a1b2c3d4-0000-4000-8000-00000000000b";
     std::fs::write(&listing, json!([job(old, ipc::now() - 3_600)]).to_string()).unwrap();
-    let exe = shim.path().join("claude");
-    std::fs::write(&exe, format!("#!/bin/sh\ncat '{}'\n", listing.display())).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let print = format!("{} \"{}\"", common::PRINT, listing.display());
+    common::fake_claude(shim.path(), &print);
     let env = [
-        ("PATH", format!("{}:/usr/bin:/bin", shim.path().display())),
+        ("PATH", common::path_with(shim.path())),
         ("LIGHTBULB_CONNECT_DEBUG_LISTING", "1".to_string()),
     ];
     let (a, b) = common::pair(&env);
@@ -588,7 +586,7 @@ fn a_discovered_claude_session_keeps_its_hooks_folder() {
     let secret = root.path().join("secret");
     std::fs::create_dir_all(secret.join("proj")).unwrap();
     let link = root.path().join("via-link");
-    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    common::link_dir(&secret, &link);
     let me = std::process::id();
     let claude = a.home.path().join(".claude/sessions");
     std::fs::create_dir_all(&claude).unwrap();
@@ -625,7 +623,7 @@ fn a_session_refused_under_an_off_folder_is_not_discovered_either() {
     let secret = root.path().join("secret");
     std::fs::create_dir_all(secret.join("proj")).unwrap();
     let link = root.path().join("via-link");
-    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    common::link_dir(&secret, &link);
     let base = std::fs::read_to_string(a.state.path().join("config.toml")).unwrap();
     let set = |off: bool| {
         let extra = if off {
@@ -708,7 +706,9 @@ async fn a_group_send_reaches_a_teammates_sessions() {
         "bob/*",
         "to the team",
     ];
-    let o = a.detached(&argv, "");
+    // No perl on Windows, where `detached` has a process of its own above the program.
+    let argv = &argv[if cfg!(windows) { 3 } else { 0 }..];
+    let o = a.detached(argv, "");
     assert!(o.status.success(), "{}{}", out(&o), common::err(&o));
     assert!(out(&o).contains("(Claude Code)"), "{}", out(&o));
     assert_eq!(b.take_one(&kb)["text"], "to the team");
@@ -719,7 +719,7 @@ async fn a_group_send_reaches_a_teammates_sessions() {
         true
     );
     until(10, "A sees it ended", || !sees(&a, &kb));
-    let o = a.detached(&argv, "");
+    let o = a.detached(argv, "");
     assert!(!o.status.success(), "{}", out(&o));
     assert!(
         common::err(&o).contains("No live session matches."),
