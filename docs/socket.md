@@ -81,8 +81,11 @@ Spark does this by itself on every Mac that has a coding tool.
    (`~/.lightbulb/connect/bin/lightbulb`) unless a newer one is there, and starts the service.
    It never edits a coding tool's settings. Exit 0 when the installed version answers, 1 when
    not. It needs a person: run from an agent it refuses and changes nothing.
-2. Then run the bundled `lightbulb setup --no-downgrade [--no-model] [--verbose]`.
+2. Then run the bundled `lightbulb setup --no-downgrade [--verbose]`.
    - It asks nothing and reads no input.
+   - It never downloads the memory model and never changes the person's choice about it
+     (`memory_model`), also when a newer installed copy does the wiring. A person who wants the
+     model runs `lightbulb setup`.
    - A newer installed copy is kept, and that copy does the wiring. Otherwise the bundled copy is
      installed first.
    - Exit 0: the agents are wired and the service runs. Exit 1: an agent ended with hooks but
@@ -105,8 +108,8 @@ All fields are in the request body next to `op` and `id`.
 | `register` | `{app: "spark"}` | `{key: "<me>/spark"}` | yes |
 | `end` | `{key: "<me>/spark"}` | `{ended: bool}` | yes (for this key) |
 | `subscribe` | `{}` | `{}`, then event lines | no |
-| `team.get` | `{}` | `{team_id, name, members: [{key, short, name, computer, person_id, role, admitted_at, by?, online}], heads, removed}` | no |
-| `team.invite` | `{mode?: "reusable"\|"new"\|"once"}` | `{ticket, line, app_link, link, invite_id, expires_at, replaced, mode, code?, code_secs?}` | no |
+| `team.get` | `{}` | `{team_id, name, members: [{key, short, name, computer, person_id, role, admitted_at, by?, online}], live_invites: [invite_id], heads, removed}` | no |
+| `team.invite` | `{mode?: "reusable"\|"new"\|"once"}` | `{ticket, line, app_link, link, invite_id, expires_at, replaced, mode, code?, code_secs?}` | an agent needs its person's click |
 | `team.invite_cancel` | `{invite_id}` | `{}` | yes |
 | `team.join` | `{ticket \| code, name?}` | `{state: "admitted"\|"waiting"\|"refused", reason?, team, online}` | no |
 | `team.remove` | `{member: <name or key>}` | `{name, line}` | yes |
@@ -138,8 +141,15 @@ should be told `no_worker` instead.
 
 - `team.invite`: a person gets the mode they ask for; `reusable` (default) reprints this
   computer's live 7-day link, `new` mints a link and ends every earlier link of this computer, and
-  `once` mints a link for one join. An agent that asks gets `once` whatever it asked for, and its
-  person is told when it is used.
+  `once` mints a link for one join. A person (Spark) is not asked anything.
+- An agent's `team.invite` first asks its person in a dialog on this computer: `<agent> wants to
+  invite someone to your team.`, with Don't invite (the default) and Invite. Invite gives it a `once`
+  link whatever it asked for, and its person is told when it is used. Don't invite, no answer in 10
+  minutes, a second ask while one is on screen, or no dialog (Linux, no screen) is refused
+  `not_a_person`: nothing is made, and no live link is shown.
+- `team.get`'s `live_invites` are the `invite_id`s of this computer's invites that still work: not
+  used, ended or expired. Never the links. A four-word code has an invite of its own, so there can be
+  an id you did not get from `team.invite`; look for yours.
 - `mode: "once"` answers `invite_id` and `expires_at`: a once link lasts 24 hours.
 - `code` and `code_secs` (a four-word code and its seconds left) are added when a code invite
   could be served.

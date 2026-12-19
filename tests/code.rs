@@ -30,7 +30,7 @@ fn inviter(url: &str) -> (Env, String, Value) {
         &format!("{}relay = \"{url}\"\n", computer("mac")),
         &[dialog("Allow"), relay_only()],
     );
-    let r = a.ask(json!({"id": 1, "op": "team.invite"}));
+    let r = person(&a, json!({"id": 1, "op": "team.invite"}));
     assert_eq!(r["ok"], true, "{r}");
     let code = r["code"].as_str().expect("an invite carries a code").into();
     (a, code, r)

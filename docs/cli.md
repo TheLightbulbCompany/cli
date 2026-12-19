@@ -6,8 +6,9 @@ Run `lightbulb <command> --help` for the full text in your terminal.
 
 Commands that change who is in the team or how it connects (`held`, `remove`, `relay <url>`,
 `leave`) must be run by a person at a terminal, not by an agent. Run from an agent, they answer
-`Run this from your own terminal, not from an agent.` An agent may run `invite` (always
-one-time; its person is told when it is used, with a Remove button), `join`, `approve` and
+`Run this from your own terminal, not from an agent.` An agent may run `invite` (its
+person presses Invite in a dialog first; always one-time; its person is told when it is used, with a
+Remove button), `join`, `approve` and
 `decline`.
 
 ## Getting started
@@ -36,7 +37,7 @@ Setup then downloads the memory model (about 31 MB, once, into the state folder)
 | `--executable <path>` | The binary the hooks, tool servers and background service run. Default: `~/.lightbulb/connect/bin/lightbulb`, which setup installs from the binary you ran. |
 | `--server-name <name>` | The tool server's name, also used in Cursor's and Grok's allow rules. Default: `lightbulb`. |
 | `--verbose` | Also list the files each agent's setup changed. |
-| `--no-downgrade` | Keep the installed copy (`~/.lightbulb/connect/bin/lightbulb`) when it is newer than this binary, and let it do the wiring. For an app that bundles a copy, such as Spark. It asks nothing and reads no input. Exit 0: wired and the service runs. Exit 1: an agent ended with hooks but no tools, or the service that answers is not the installed version. Replacing a running older service is a person's step: from an agent that step refuses (the agent files are already written by then). A bundled copy never updates itself; only the installed copy does. |
+| `--no-downgrade` | Keep the installed copy (`~/.lightbulb/connect/bin/lightbulb`) when it is newer than this binary, and let it do the wiring. For an app that bundles a copy, such as Spark. It asks nothing and reads no input. It never downloads the memory model and never changes the saved choice (`memory_model`), so `--no-model` has no effect with it. Exit 0: wired and the service runs. Exit 1: an agent ended with hooks but no tools, or the service that answers is not the installed version. Replacing a running older service is a person's step: from an agent that step refuses (the agent files are already written by then). A bundled copy never updates itself; only the installed copy does. |
 | `--no-model` | Do not download the memory model. Memory search is keyword-only. The choice is kept (`memory_model` in `config.toml`), also through the automatic setup after an update, until you run `lightbulb setup` again without it. |
 
 ### service start
@@ -84,6 +85,10 @@ lightbulb invite [OPTIONS]
 Prints a four-word code (it works once, for 10 minutes), a `https://thelightbulb.company/j#…`
 link and this computer's join line (the reusable invite unless an option says otherwise; reusable
 for 7 days). After `--new` it says `Every earlier invite from this computer stopped working.`
+
+Run by an agent, it waits for its person to press Invite in a dialog, then prints a one-time invite.
+With no yes, or where no dialog can show (Linux, SSH), it prints `Run this from your own terminal, not from an agent.
+Ask your person to run lightbulb invite themselves.`
 
 | Option | Meaning |
 |---|---|

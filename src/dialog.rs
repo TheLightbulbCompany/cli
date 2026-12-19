@@ -45,6 +45,8 @@ pub fn args(title: &str, text: &str, buttons: &[&str]) -> Vec<String> {
 
 /// The dialog id of an agent's `team.join`: `show_next`, one at a time (`Daemon::joining`).
 pub const JOIN_CONFIRM: &str = "JC";
+/// The dialog id of an agent's `team.invite`, likewise (`admission::invite_confirmed`).
+pub const INVITE_CONFIRM: &str = "IC";
 
 /// Dialog id `<prefix><n>`'s `n` (`J` a join request, `H` a hold).
 pub fn number(id: &str, prefix: char) -> Option<i64> {

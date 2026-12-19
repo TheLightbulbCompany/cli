@@ -946,6 +946,32 @@ fn a_refresh_adds_the_waiting_hooks() {
     }
 }
 
+/// An app's `setup --no-downgrade` leaves the model choice as it is and downloads nothing, also
+/// when the installed copy runs it on itself, as a kept newer copy does.
+#[test]
+fn no_downgrade_leaves_the_model_choice_alone() {
+    for saved in ["", "memory_model = false\n", "memory_model = true\n"] {
+        let e = Env::new();
+        let file = e.state.path().join("config.toml");
+        std::fs::write(&file, saved).unwrap();
+        let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
+        for exe in [std::path::Path::new(EXE), &canon] {
+            for args in [
+                &["setup", "--no-downgrade"][..],
+                &["setup", "--no-downgrade", "--no-model"],
+            ] {
+                let o = e.base_cmd(Command::new(exe)).args(args).output().unwrap();
+                assert!(o.status.success(), "{}{}", out(&o), err(&o));
+                assert!(!out(&o).contains("Memory model"), "{}", out(&o));
+                let now = std::fs::read_to_string(&file).unwrap();
+                let kept = now.lines().filter(|l| l.starts_with("memory_model"));
+                assert_eq!(kept.collect::<Vec<_>>(), saved.lines().collect::<Vec<_>>());
+            }
+        }
+        assert!(!e.state.path().join("model").exists());
+    }
+}
+
 /// A person's plain `setup` turns the model back on, and the refresh then follows that.
 #[cfg(target_os = "macos")]
 #[test]
@@ -2131,7 +2157,7 @@ fn a_hung_installed_binary_is_kept_not_overwritten() {
 }
 
 /// A kept newer copy wires the agents itself (its hooks and skill are the new ones): this
-/// older binary runs its `setup`, once, without `--no-downgrade`, and writes no config.
+/// older binary runs its `setup`, once, also with `--no-downgrade`, and writes no config.
 #[test]
 fn a_kept_newer_copy_runs_its_own_setup() {
     let e = Env::new();
@@ -2148,7 +2174,7 @@ fn a_kept_newer_copy_runs_its_own_setup() {
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert_eq!(
         std::fs::read_to_string(&args).unwrap().trim(),
-        "setup --verbose --no-model"
+        "setup --verbose --no-downgrade"
     );
     assert!(!e.home.path().join(".claude/settings.json").exists());
 }

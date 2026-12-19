@@ -219,8 +219,8 @@ fn open(d: &Daemon, req: &Request) -> Result<(i64, Verdict), &'static str> {
     if all >= LIMITS.0 || by_inviter >= LIMITS.1 || by_candidate >= LIMITS.2 {
         return Err(TOO_MANY);
     }
-    // An invite is the approval: nobody is asked. (If an agent minted the link, its person is
-    // told afterwards and may remove the member.)
+    // An invite is the approval: nobody is asked. (If an agent minted the link, its person said
+    // yes to that (`invite_confirmed`), is told afterwards and may remove the member.)
     let by = d
         .agent_invites
         .lock()
@@ -393,17 +393,16 @@ fn known(reason: Option<&str>) -> &'static str {
         .unwrap_or("refused")
 }
 
-/// Routes the person's dialog answers by id: `J<n>` to admission, `H<n>` to holds. `None`
+/// Routes the person's dialog answers by id: a confirm's to who waits for it (`ask_person`),
+/// `H<n>` to holds. `None`
 /// (gave up, no GUI) leaves the request waiting for `approve`/`decline` until its candidate gives up.
 pub async fn route(d: Arc<Daemon>) {
     let Some(mut answers) = d.dialog_answers.lock().unwrap().take() else {
         return;
     };
     while let Some((id, button)) = answers.recv().await {
-        if id == dialog::JOIN_CONFIRM {
-            if let Some(waiter) = d.join_confirm.lock().unwrap().take() {
-                let _ = waiter.send(button);
-            }
+        if let Some(waiter) = d.confirms.lock().unwrap().remove(id.as_str()) {
+            let _ = waiter.send(button);
             continue;
         }
         let Some(b) = button else { continue };
@@ -430,6 +429,26 @@ enum Outcome {
     Next(Option<&'static str>),
 }
 
+/// The button the person on this computer pressed in dialog `id`, put on screen next: `buttons`,
+/// the first (the default) a no. `None` with no answer (no dialog can show, or it timed out).
+/// The caller sees to it that only one `id` waits at a time.
+async fn ask_person(
+    d: &Daemon,
+    id: &'static str,
+    text: &str,
+    buttons: [&str; 2],
+) -> Option<String> {
+    let (waiter, answer) = tokio::sync::oneshot::channel();
+    d.confirms.lock().unwrap().insert(id, waiter);
+    d.dialogs
+        .show_next(id, dialog::args("Lightbulb", text, &buttons));
+    let answer = tokio::time::timeout(CONFIRM_WAIT, answer).await;
+    if answer.is_err() {
+        d.dialogs.withdraw(id);
+    }
+    answer.ok()?.ok()?
+}
+
 /// The person's own answer to an agent's join, before this computer dials anyone. Anything but
 /// Join is no. `t`: the ticket, when the agent gave one (a code's is not fetched until the person
 /// has said yes). A ticket names no team, only its inviter.
@@ -441,19 +460,37 @@ async fn person_confirms(d: &Daemon, t: Option<&Ticket>) -> Result<(), &'static 
         "An agent on this computer asked to join a team{by}. Teammates there will see your \
          sessions' names, folders and status, and their Spark can ask yours to do things."
     );
-    let (waiter, answer) = tokio::sync::oneshot::channel();
-    *d.join_confirm.lock().unwrap() = Some(waiter);
-    let args = dialog::args("Lightbulb", &text, &["Don't join", "Join"]);
-    d.dialogs.show_next(dialog::JOIN_CONFIRM, args);
-    let answer = tokio::time::timeout(CONFIRM_WAIT, answer).await;
-    if answer.is_err() {
-        d.dialogs.withdraw(dialog::JOIN_CONFIRM);
+    let pressed = ask_person(d, dialog::JOIN_CONFIRM, &text, ["Don't join", "Join"]).await;
+    match pressed.as_deref() {
+        Some("Join") => Ok(()),
+        Some(_) => Err(PERSON_SAID_NO),
+        None => Err(NEEDS_A_PERSON),
     }
-    match answer {
-        Ok(Ok(Some(b))) if b == "Join" => Ok(()),
-        Ok(Ok(Some(_))) => Err(PERSON_SAID_NO),
-        _ => Err(NEEDS_A_PERSON),
-    }
+}
+
+/// Whether the person pressed Invite for agent session `by` (`Caller::actor`), before any link is
+/// made or shown to it: the link is the grant. Anything else is no, and so is a second ask while
+/// one is on screen.
+pub async fn invite_confirmed(d: &Daemon, by: &str) -> bool {
+    let one = d.key_lock(dialog::INVITE_CONFIRM);
+    let Ok(_one) = one.try_lock() else {
+        return false;
+    };
+    let who = if by == "agent" {
+        // Not a registered session: nothing names it.
+        "An agent on this computer".to_string()
+    } else {
+        let team = d.team.lock().unwrap();
+        let from = session_of(&d.store.lock().unwrap(), by);
+        crate::label::render(&team.roster, &d.identity.key, &from)
+    };
+    let text = format!(
+        "{who} wants to invite someone to your team.\nWhoever joins can see your sessions and \
+         ask your Spark to do things."
+    );
+    let buttons = ["Don't invite", "Invite"];
+    let pressed = ask_person(d, dialog::INVITE_CONFIRM, &text, buttons).await;
+    pressed.as_deref() == Some("Invite")
 }
 
 /// `team.join {ticket | code, name?}` -> `{state: admitted|waiting|refused, reason?, team,

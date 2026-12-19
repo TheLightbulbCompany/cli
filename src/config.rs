@@ -88,7 +88,7 @@ pub struct Config {
     /// Days a turn is kept.
     pub capture_turns_days: i64,
     /// Whether `setup` downloads the memory model: `setup --no-model` sets it off, a plain
-    /// `setup` on; the automatic setup after an update keeps it.
+    /// `setup` on; the automatic setup after an update and `setup --no-downgrade` keep it.
     pub memory_model: bool,
     /// Network workers (assignments, worker hosts) at all: off, the daemon lists none of the
     /// assignment tools, refuses any kind but `message` as `unsupported`, and hosts nothing.

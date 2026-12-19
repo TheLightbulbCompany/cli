@@ -100,9 +100,9 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
             invite
         };
         let gate = gate(op);
-        // Removal needs a person at the socket, before any authority check; an invite, a join
-        // (on macOS once its person confirms) and an answer also take a resolved agent session
-        // (`Caller::actor`).
+        // Removal needs a person at the socket, before any authority check; an invite (once its
+        // person confirmed, in `ipc::op`), a join (likewise, on macOS) and an answer also take a
+        // resolved agent session (`Caller::actor`).
         if gate.person_only && !caller.is_person() {
             return refused(id, "not_a_person");
         }
@@ -513,8 +513,9 @@ impl TeamOps<'_> {
             })
         };
         Ok(match op {
-            // `team.get {}` -> `{team_id, name, members, heads}`, each member with `online`
-            // (this computer always).
+            // `team.get {}` -> `{team_id, name, members, heads, live_invites}`, each member with
+            // `online` (this computer always); `live_invites`: the `invite_id`s (never a link) of
+            // this computer's invites that still work.
             "team.get" => {
                 let online = self.daemon.peers.online();
                 let members: Vec<Value> = r
@@ -526,9 +527,16 @@ impl TeamOps<'_> {
                         v
                     })
                     .collect();
+                let live_invites: Vec<&String> = r
+                    .links
+                    .values()
+                    .filter(|l| l.signer == me_key && l.expires_at > self.now)
+                    .map(|l| &l.ticket_id)
+                    .collect();
                 Response::ok(
                     id,
                     json!({"team_id": r.team_id, "name": r.team_name, "members": members,
+                        "live_invites": live_invites,
                         "heads": r.heads, "removed": removed_notice(self.daemon)}),
                 )
             }

@@ -31,7 +31,8 @@ not expired.
 An invite is the approval: whoever holds a live link joins with no one asked, and every member of
 the network is trusted. In a flat network any member can mint a link and so add a member that is
 not verified (shown "(not verified)"). Accepted: members are trusted. Removing a member
-(`lightbulb remove`) is how you take that back. When an agent's invite brings someone in, a
+(`lightbulb remove`) is how you take that back. An agent on your computer gets a link only after you
+press Invite in a dialog. When an agent's invite brings someone in, a
 dialog tells the person and offers Remove; an agent's invite is always one-time.
 
 There is one kind of member. Every member is its own person: its person id is its own key, and
@@ -91,11 +92,15 @@ is held and there is no per-person Allow or policy. Membership is the only gate,
 remove <name>` ends it. Messaging and assigning to a session that already exists are gated only by team membership.
 Messages between sessions on this computer always get through.
 
-A join is admitted by its invite, with no dialog on the inviter's side. The signed `admit` records who minted the
+A join is admitted by its invite: no dialog asks the inviter again. The signed `admit` records who minted the
 invite when it was an agent's, down to the session (`<member>/<session>`), shown as "admitted by"
 in `lightbulb team`.
 
-An agent may invite; only a person at a terminal can remove a member, leave a network or change
+An agent may invite once its person allows it: before any link is made or shown to it, a native dialog on
+this computer says `<agent> wants to invite someone to your team.` and `Whoever joins can see your
+sessions and ask your Spark to do things.`, with Don't invite (the default) and Invite. No answer in
+10 minutes is a no. With no dialog (over SSH, on Linux) the invite is refused, and the person runs
+`lightbulb invite` themselves. Only a person at a terminal can remove a member, leave a network or change
 the relay: a command run from an agent's shell or tools is refused. It does not stop a program
 that you run yourself as your own user.
 

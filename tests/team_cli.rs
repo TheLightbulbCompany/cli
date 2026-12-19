@@ -12,7 +12,7 @@ use std::process::Output;
 
 mod common;
 
-use common::{err, out, Env, EXE};
+use common::{dialog, err, out, Env, EXE};
 
 impl Env {
     /// A daemon that takes this test process for an agent.
@@ -198,11 +198,42 @@ fn remove_and_leave_from_an_agent_shell_are_refused() {
 fn an_agent_invite_is_always_one_time() {
     let e = Env::pinned();
     e.seed(false);
-    assert!(e.run(&["team"]).status.success());
+    e.daemon(false, "", &[dialog("Invite")]);
     for mode in ["reusable", "once", "new"] {
         let r = e.ask(json!({"id": 1, "op": "team.invite", "mode": mode}));
         assert_eq!(r["ok"], true, "{mode}: {r}");
         assert_eq!(r["mode"], "once", "{mode}: {r}");
+    }
+}
+
+/// Don't invite, and no dialog at all (`""`: no screen, Linux, a timeout): nothing is made, and
+/// the live link is not shown. The agent is told what its person must do.
+#[test]
+fn an_agent_gets_no_invite_without_its_persons_click() {
+    for button in ["Don't invite", ""] {
+        let e = Env::pinned();
+        e.seed(false);
+        e.daemon(false, "", &[dialog(button)]);
+        common::invite(&e, "reusable");
+        let before = e.entries();
+        for mode in ["reusable", "once", "new"] {
+            let r = e.ask(json!({"id": 1, "op": "team.invite", "mode": mode}));
+            assert_eq!(r["reason"], "not_a_person", "{button:?} {mode}: {r}");
+            assert!(r["ticket"].is_null(), "{r}");
+        }
+        let o = e
+            .base_cmd(std::process::Command::new(EXE))
+            .arg("invite")
+            .output()
+            .unwrap();
+        assert_eq!((o.status.code(), out(&o)), (Some(1), String::new()));
+        let said = err(&o);
+        assert!(
+            said.contains("Run this from your own terminal")
+                && said.contains("Ask your person to run lightbulb invite themselves."),
+            "{said}"
+        );
+        assert_eq!(e.entries(), before, "{button:?}");
     }
 }
 

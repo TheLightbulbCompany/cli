@@ -883,11 +883,19 @@ fn refuse(r: &Value, texts: &[(&str, String)]) -> Result<i32> {
 /// The install line; `install.sh` runs the arguments after `sh -s --` once it is set up.
 const INSTALL: &str = "curl -fsSL https://thelightbulb.company/install.sh | sh -s --";
 
-/// `invite [--new|--once|--open]`: this computer's invite line.
+/// `invite [--new|--once|--open]`: this computer's invite line. An agent's waits for its person's
+/// click, as `join` does.
 pub fn invite(mode: Invite) -> Result<i32> {
-    let r = connect()?.call("team.invite", json!({ "mode": mode }))?;
+    let mut conn = connect()?;
+    conn.wait_up_to(Duration::from_secs(660))?;
+    let r = conn.call("team.invite", json!({ "mode": mode }))?;
     if r["ok"] != true {
-        return refuse(&r, &[]);
+        let ask = format!(
+            "{} Ask your person to run {} invite themselves.",
+            refusal(&r),
+            command()
+        );
+        return refuse(&r, &[("not_a_person", ask)]);
     }
     let line = r["line"].as_str().unwrap_or_default();
     match mode {
@@ -2458,7 +2466,8 @@ pub fn doctor() -> Result<i32> {
 /// the old version's, the job and the running service go. After the hooks it downloads the
 /// memory model once; a failed download is one line, and setup goes on. `model`: the person's
 /// choice (`--no-model` is `Some(false)`), kept in `memory_model`; `None` (the automatic setup
-/// after an update) keeps the choice already made.
+/// after an update) keeps the choice already made. `no_downgrade` (an app, not the person)
+/// leaves the model and the choice alone, whatever `model` says.
 pub fn setup(
     remove: bool,
     executable: Option<PathBuf>,
@@ -2478,8 +2487,8 @@ pub fn setup(
     }
     let home = home()?;
     if !remove && install_running(&home, no_downgrade)? {
-        // The newer copy's hooks and skill are the ones to write: it runs this setup, without
-        // `--no-downgrade` (it is not older than itself, so it cannot come back here).
+        // The newer copy's hooks and skill are the ones to write: it runs this setup. It is not
+        // newer than itself, so it cannot come back here.
         let mut c = Command::new(canonical(&home));
         c.arg("setup");
         if let Some(e) = &executable {
@@ -2489,11 +2498,8 @@ pub fn setup(
             c.args(["--server-name", n]);
         }
         c.args(verbose.then_some("--verbose"));
-        c.args(match model {
-            Some(false) => Some("--no-model"),
-            None => Some("--refresh"),
-            Some(true) => None,
-        });
+        c.args(model.is_none().then_some("--refresh"));
+        c.arg("--no-downgrade");
         return Ok(c.status()?.code().unwrap_or(1));
     }
     // Wired to the canonical copy, never to wherever this binary was built.
@@ -2530,6 +2536,7 @@ pub fn setup(
     let dir = paths::state_dir();
     let refresh = model.is_none();
     let model = match model {
+        _ if no_downgrade => false,
         Some(on) => {
             // A config.toml that will not take the key is a line, not a failed setup.
             if let Err(e) = crate::config::Config::set(&dir, "memory_model", &on.to_string()) {

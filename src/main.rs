@@ -282,6 +282,7 @@ enum Command {
         #[arg(long, hide = true)]
         refresh: bool,
         /// Keep the installed copy when it is newer than this binary (for an app that bundles one).
+        /// Never downloads the memory model or changes that choice.
         #[arg(long)]
         no_downgrade: bool,
     },

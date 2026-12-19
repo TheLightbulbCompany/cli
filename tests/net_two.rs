@@ -80,7 +80,7 @@ async fn two_members_connect_and_converge_rosters() {
     assert_eq!(a.status()["relay"], "none");
     // A writes (a link entry), B follows.
     let before = a.heads();
-    let r = a.ask(json!({"id": 1, "op": "team.invite"}));
+    let r = common::person(&a, json!({"id": 1, "op": "team.invite"}));
     assert_eq!(r["ok"], true, "{r}");
     let after = a.heads();
     assert_ne!(after, before);
@@ -363,7 +363,10 @@ async fn older_protocol_is_reported_not_served() {
     until(5, "A reports B", || a.status()["needs_update"] == notice);
     assert_eq!(a.status()["peers"]["online"], 0);
     // A writes: nothing follows its hello, neither the delta nor the push.
-    assert_eq!(a.ask(json!({"id": 1, "op": "team.invite"}))["ok"], true);
+    assert_eq!(
+        common::person(&a, json!({"id": 1, "op": "team.invite"}))["ok"],
+        true
+    );
     let next = tokio::time::timeout(Duration::from_secs(2), frames::read(&mut p.recv)).await;
     assert!(next.is_err(), "a frame after hello: {next:?}");
 }
