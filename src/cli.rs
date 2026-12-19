@@ -2181,26 +2181,24 @@ pub fn daemon_uninstall() -> Result<i32> {
 
 // ---- doctor -----------------------------------------------------------------------------
 
-/// Whether Windows Firewall has an enabled rule that blocks what comes in to `exe`. No rule, or
-/// no answer from `netsh` (or none off Windows): false, and `doctor` says nothing.
-fn firewall_blocks_us(exe: &Path) -> bool {
-    if !os::WINDOWS {
-        return false;
-    }
-    let mut c = Command::new(os::system_program("netsh"));
-    c.args(["advfirewall", "firewall", "show", "rule", "name=all"]);
-    c.arg(format!("program={}", exe.display()));
-    os::proc::quiet(&mut c)
-        .output()
-        .is_ok_and(|o| os::words::firewall_blocks(&String::from_utf8_lossy(&o.stdout)))
+/// Whether `doctor` calls an agent's state fine. A tool that cannot be connected because of the
+/// program's path is said once, in its own row, with the reason: `setup` cannot change that, so
+/// it is not a failure.
+fn agent_ok(state: &setup::State) -> bool {
+    matches!(
+        state,
+        setup::State::NotInstalled | setup::State::NoHookLine(_) | setup::State::Connected(_)
+    )
 }
 
-/// What `doctor` tells a person to do about an agent that is not connected. `setup` cannot fix
-/// a program path no shell can take: there the reason is the fix.
-fn agent_fix<'a>(state: &'a setup::State, setup: &'a str) -> &'a str {
-    match state {
-        setup::State::NoHookLine(why) => why,
-        _ => setup,
+/// What `doctor` tells a person to do when the service is not running: a key that does not match
+/// the team record, or one this account cannot open (`sealed`, the sentence for it), is not
+/// something `setup` fixes.
+fn service_fix(mismatch: bool, sealed: Option<&str>, setup: &str) -> String {
+    match sealed {
+        _ if mismatch => crate::daemon::KEY_MISMATCH.into(),
+        Some(why) => why.into(),
+        None => setup.into(),
     }
 }
 
@@ -2227,11 +2225,16 @@ pub fn doctor() -> Result<i32> {
     // not setup, which cannot fix it.
     let dir = paths::state_path();
     let mismatch = !up && crate::daemon::key_mismatch(&dir).unwrap_or(false);
-    let fix = if mismatch {
-        crate::daemon::KEY_MISMATCH
-    } else {
-        &setup
-    };
+    // Windows seals the key to the account: another account's copy cannot be opened.
+    let key = os::WINDOWS
+        .then(|| fs::read(dir.join("identity.key")).ok())
+        .flatten()
+        .map(|b| os::unseal(&b));
+    let sealed = key
+        .as_ref()
+        .and_then(|k| k.as_ref().err())
+        .map(|e| e.to_string());
+    let fix = service_fix(mismatch, sealed.as_deref(), &setup);
     // Running, but an older binary than this one (started before an update): it lacks what
     // this version added.
     let old = up
@@ -2247,20 +2250,21 @@ pub fn doctor() -> Result<i32> {
             &format!("running {v}, not {VERSION}"),
             &setup,
         ),
-        None => row("Background service", up, "running", "not running", fix),
+        None => row("Background service", up, "running", "not running", &fix),
     }
     // The daemon refuses to start without its key (`identity::keychain_error`): say why.
     if crate::identity::exists(&dir).is_err() {
         let fix = "Unlock your login keychain (open Keychain Access), then run: lightbulb setup";
         row("Keychain", false, "", "cannot be read", fix);
     }
-    // Windows seals the key to the account: another account's copy cannot be opened.
     if os::WINDOWS {
-        let sealed = fs::read(dir.join("identity.key")).ok();
-        match sealed.map(|b| os::unseal(&b)) {
-            Some(Err(e)) => row("Key", false, "", "cannot be opened", &e.to_string()),
-            Some(Ok(_)) => row("Key", true, "opens", "", ""),
-            None => row("Key", true, "not made yet", "", ""),
+        match (&key, &sealed) {
+            (_, Some(why)) => row("Key", false, "", "cannot be opened", why),
+            (Some(_), None) => row("Key", true, "opens", "", ""),
+            (None, None) if dir.join("identity.key").exists() => {
+                row("Key", false, "", "cannot be read", &setup)
+            }
+            (None, None) => row("Key", true, "not made yet", "", ""),
         }
     }
     if let Some(l) = up.then(|| call("relay.get")).flatten() {
@@ -2280,9 +2284,10 @@ pub fn doctor() -> Result<i32> {
     if os::WINDOWS && up {
         let lan = call("status").and_then(|r| r["lan"].as_str().map(String::from));
         if let Some(lan) = lan {
-            let blocked = lan != "off" && firewall_blocks_us(&canonical(&home));
+            let blocked = !matches!(lan.as_str(), "off" | "no network")
+                && os::firewall_blocks(&canonical(&home));
             let said = if blocked {
-                format!("{lan}. {}", os::words::FIREWALL_BLOCKS)
+                format!("limited. {}", os::words::FIREWALL_BLOCKS)
             } else {
                 lan
             };
@@ -2322,15 +2327,9 @@ pub fn doctor() -> Result<i32> {
             state: setup::status(&home, agent, dot),
             ..Default::default()
         };
-        let ok = matches!(r.state, setup::State::NotInstalled) || r.connected();
+        let ok = agent_ok(&r.state);
         let short = r.short();
-        row(
-            &r.product(),
-            ok,
-            &short,
-            &short,
-            agent_fix(&r.state, &setup),
-        );
+        row(&r.product(), ok, &short, &short, &setup);
     }
     if crate::agents::listing::candidates(&home).is_empty() {
         row(
@@ -2515,12 +2514,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_path_no_shell_can_take_is_not_fixed_by_setup() {
-        let fix = "Run: lightbulb setup";
-        let state = crate::setup::State::NoHookLine("move it to C:\\x".into());
-        assert_eq!(super::agent_fix(&state, fix), "move it to C:\\x");
-        let failed = crate::setup::State::NotInstalled;
-        assert_eq!(super::agent_fix(&failed, fix), fix);
+    fn a_path_no_shell_can_take_is_said_once_and_is_not_a_failure() {
+        use crate::setup::State;
+        assert!(super::agent_ok(&State::NoHookLine("move it".into())));
+        assert!(super::agent_ok(&State::NotInstalled));
+        assert!(!super::agent_ok(&State::Removed));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_opened_is_not_fixed_by_setup() {
+        let setup = "Run: lightbulb setup";
+        assert_eq!(super::service_fix(false, None, setup), setup);
+        assert_eq!(super::service_fix(false, Some("leave"), setup), "leave");
+        assert_eq!(
+            super::service_fix(true, Some("leave"), setup),
+            crate::daemon::KEY_MISMATCH
+        );
     }
 
     #[test]

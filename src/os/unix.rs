@@ -71,6 +71,11 @@ pub fn passwd_home() -> Option<PathBuf> {
     )))
 }
 
+/// No firewall here blocks the program: nothing to say (`doctor`).
+pub fn firewall_blocks(_exe: &Path) -> bool {
+    false
+}
+
 /// The variable that names the home folder.
 pub const HOME_VAR: &str = "HOME";
 

@@ -105,34 +105,13 @@ enum SessionsCommand {
 enum Command {
     /// Print the version.
     Version,
-    #[cfg_attr(
-        not(windows),
-        doc = "Run the per-computer daemon in the foreground, or install/remove its launchd job."
-    )]
-    #[cfg_attr(
-        windows,
-        doc = "Run the per-computer daemon in the foreground, or install/remove its scheduled task."
-    )]
+    #[command(about = lightbulb::os::words::HELP_DAEMON)]
     #[command(hide = true)]
     Daemon {
-        #[cfg_attr(
-            not(windows),
-            doc = "Write the launchd job (and the `lightbulb` alias) and load it."
-        )]
-        #[cfg_attr(
-            windows,
-            doc = "Make the scheduled task that starts the service at sign-in, and start it."
-        )]
+        #[arg(help = lightbulb::os::words::HELP_INSTALL)]
         #[arg(long, conflicts_with = "uninstall")]
         install: bool,
-        #[cfg_attr(
-            not(windows),
-            doc = "Stop the daemon and remove the launchd job; state is kept."
-        )]
-        #[cfg_attr(
-            windows,
-            doc = "Stop the daemon and remove the scheduled task; state is kept."
-        )]
+        #[arg(help = lightbulb::os::words::HELP_UNINSTALL)]
         #[arg(long)]
         uninstall: bool,
     },
@@ -178,14 +157,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    #[cfg_attr(
-        not(windows),
-        doc = "Check the daemon, state permissions, agent wiring, alias and launchd job."
-    )]
-    #[cfg_attr(
-        windows,
-        doc = "Check the daemon, key, state folder, agent wiring, command name and scheduled task."
-    )]
+    #[command(about = lightbulb::os::words::HELP_DOCTOR)]
     Doctor,
     /// Print this computer's join line (the reusable invite, unless a flag says otherwise).
     Invite {
@@ -291,14 +263,7 @@ enum Command {
         /// Take out only what setup wrote; backups are left as they are.
         #[arg(long)]
         remove: bool,
-        #[cfg_attr(
-            not(windows),
-            doc = "The engine binary the hooks, MCP entries and launchd job run (default: the canonical copy, ~/.lightbulb/connect/bin/lightbulb, which setup installs from this one)."
-        )]
-        #[cfg_attr(
-            windows,
-            doc = "The engine binary the hooks, MCP entries and scheduled task run (default: the canonical copy, %USERPROFILE%\\.lightbulb\\connect\\bin\\lightbulb.exe, which setup installs from this one)."
-        )]
+        #[arg(help = lightbulb::os::words::HELP_EXECUTABLE)]
         #[arg(long)]
         executable: Option<std::path::PathBuf>,
         /// The MCP server entry's name, also used in Cursor's and Grok's allow rules (default:

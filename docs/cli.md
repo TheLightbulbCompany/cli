@@ -65,14 +65,15 @@ When you use it: when something does not work.
 lightbulb doctor
 ```
 
-`--help`: Check the daemon, state permissions, agent wiring, alias and launchd job (on Windows: the key, the state folder, agent wiring, command name and scheduled task).
+`--help`: Check the daemon, state permissions, agent wiring, alias and launchd job
 
-Checks the background service, the relay, the local network (macOS only), the login item (macOS
-only), the state folder, each agent, the `lightbulb` command, the memory model, auto-update, and
-prints the fix for the first thing that is wrong.
-On Windows it also shows `Key` (opens, or why not) and `Local network`, and `Starts at login`
-is the scheduled task that starts the service at sign-in. There is no Keychain, login item or
-`chmod` there.
+On Windows `--help` says: Check the daemon, key, state folder, agent wiring, command name and scheduled task
+
+Checks the background service, the key (Windows), the relay, the local network (macOS and
+Windows), whether the service starts at login (macOS and Windows), the state folder, each agent, the
+`lightbulb` command, the memory model, auto-update, and prints the fix for the first thing that is
+wrong. On Windows `Key` says `opens`, `not made yet`, `cannot be read`, or that Windows cannot open
+it (it opens only for the account that made it), and the service is a scheduled task.
 Exits 1 when something is wrong. Every line: [troubleshooting](troubleshooting.md).
 
 ### invite

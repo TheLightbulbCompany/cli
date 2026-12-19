@@ -97,7 +97,7 @@ fn schtasks(args: &[&str], limit: Duration) -> io::Result<Output> {
 }
 
 /// `c.output()`, but `c` is ended, and that is an error, when it takes longer than `limit`.
-fn output_within(c: &mut Command, limit: Duration) -> io::Result<Output> {
+pub(super) fn output_within(c: &mut Command, limit: Duration) -> io::Result<Output> {
     let end = Instant::now() + limit;
     let c = c.stdin(Stdio::null()).stdout(Stdio::piped());
     let mut child = c.stderr(Stdio::piped()).spawn()?;

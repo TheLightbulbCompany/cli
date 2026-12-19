@@ -2,6 +2,7 @@
 //! yet: it says `Unsupported`, or the nearest answer its type allows.
 
 pub mod files;
+mod firewall;
 pub mod ipc;
 pub mod proc;
 mod process;
@@ -9,6 +10,7 @@ mod secret;
 pub mod service;
 mod tools;
 
+pub use firewall::firewall_blocks;
 pub use process::*;
 pub use secret::*;
 pub use service::{add_to_user_path, on_user_path};
