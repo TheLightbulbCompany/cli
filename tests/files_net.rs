@@ -244,6 +244,33 @@ async fn three_wrong_copies_of_a_file_end_its_message() {
     until(10, "the third copy", || stored(&a, b"one").exists());
 }
 
+/// A store that fails as the message is given up is tried again by the same daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_give_up_is_tried_again() {
+    let (a, who) = alone();
+    let (mut p, _ep) = common::played(&who, &a).await;
+    let conn = rusqlite::Connection::open(a.state.path().join("state.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let sql = |s: &str| conn.execute_batch(s).unwrap();
+    sql(
+        "CREATE TRIGGER full BEFORE INSERT ON receipts WHEN NEW.state = 'expired'
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    );
+    let one = file(b"one", 3);
+    let id = request(&mut p, &who.short, &a, &[&one], "stored").await;
+    for _ in 0..3 {
+        answer(&p, head(3), b"two").await;
+    }
+    assert!(no_more(&p).await, "asked a fourth time");
+    sql("DROP TRIGGER full");
+    let db = a.state.path().join("state.db");
+    let expired =
+        format!("SELECT COUNT(*) FROM receipts WHERE request_id = '{id}' AND state = 'expired'");
+    assert_eq!(common::count(&db, &expired), 0);
+    // `RETRY` is 30 s.
+    until(45, "given up", || common::count(&db, &expired) == 1);
+}
+
 /// A result whose file never comes right still brings its text, and the files that did come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_wrong_copies_of_a_results_file_leave_its_text() {

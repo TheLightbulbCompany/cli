@@ -46,8 +46,9 @@ is a convenience; the full line or link is the strongest path. While the inviter
 runs, a second endpoint whose key is derived from the code (Argon2id, 64 MiB, 3 passes, so
 each guess is costly) serves the full invite once. It closes after the first hand-off, after 5
 bad callers, after 10 minutes, or when the invite expires, and nothing listens when no code
-invite is live. The code never serves the printed invite: it serves a fresh one-time invite
-made for it alone, so a code works once. The
+invite is live. A code works once: for a one-time invite (every agent's) it serves that same invite,
+so the code and the link together let in one person; for a reusable one it serves a fresh one-time
+invite made for it alone, never the reusable link. The
 code is never logged, but it appears in shell history and `ps` on the joiner's computer; it
 is dead once used or after 10 minutes. 5 junk connections can close a live code (denial of
 service only; fall back to the full line).
@@ -99,7 +100,8 @@ in `lightbulb team`.
 An agent may invite once its person allows it: before any link is made or shown to it, a native dialog on
 this computer says `<agent> wants to invite someone to your team.` and `Whoever joins can see your
 sessions and ask your Spark to do things.`, with Don't invite (the default) and Invite. No answer in
-10 minutes is a no. With no dialog (over SSH, on Linux) the invite is refused, and the person runs
+10 minutes is a no. A live reusable link can be read from `state.db` by anything running as you, with
+no dialog. With no dialog (over SSH, on Linux) the invite is refused, and the person runs
 `lightbulb invite` themselves. Only a person at a terminal can remove a member, leave a network or change
 the relay: a command run from an agent's shell or tools is refused. It does not stop a program
 that you run yourself as your own user.
@@ -183,8 +185,8 @@ Two limits stop agents from messaging each other forever:
   counts what it sends, and the receiving computer counts what it gets from each person. The first
   result of an assignment, and its asker's first cancel, always pass.
 - **Hops:** each agent reply in a chain counts one hop. A message a person types is hop 0. A
-  message at hop 20 is refused, so 19 agent replies get through. A person must speak to start a
-  new chain.
+  message at hop 20 is refused, so 19 agent replies get through. The asker's first cancel of an
+  assignment always passes. A person must speak to start a new chain.
 
 A refused message's receipt says which limit it hit. A message is at most 64 KiB of text.
 

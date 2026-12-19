@@ -79,7 +79,15 @@ pub fn remove_member(d: &Daemon, key: &str) {
     }
 }
 
-pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) -> Response {
+/// `agent`: the agent session asking for an invite, if it is one (`ipc::op`).
+pub fn handle(
+    id: u64,
+    op: &str,
+    body: &Value,
+    daemon: &Daemon,
+    caller: Caller,
+    agent: Option<String>,
+) -> Response {
     if op.starts_with("team.") {
         let invite = if op == "team.invite" {
             match serde_json::from_value::<Option<Invite>>(body["mode"].clone()) {
@@ -90,23 +98,15 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
             Invite::default()
         };
         // An agent's link is for one join, whatever it asked for; only a person mints the rest.
-        let actor = caller.actor(&daemon.store.lock().unwrap());
-        let agent = actor
-            .clone()
-            .filter(|a| op == "team.invite" && a != "local");
         let invite = if agent.is_some() {
             Invite::Once
         } else {
             invite
         };
         let gate = gate(op);
-        // Removal needs a person at the socket, before any authority check; an invite (once its
-        // person confirmed, in `ipc::op`), a join (likewise, on macOS) and an answer also take a
-        // resolved agent session (`Caller::actor`).
+        // Removal needs a person at the socket, before any authority check; an invite (checked in
+        // `ipc::op`), a join and an answer also take a resolved agent session (`Caller::actor`).
         if gate.person_only && !caller.is_person() {
-            return refused(id, "not_a_person");
-        }
-        if op == "team.invite" && actor.is_none() {
             return refused(id, "not_a_person");
         }
         let mut team = daemon.team.lock().unwrap();
@@ -655,7 +655,8 @@ impl TeamOps<'_> {
     }
 }
 
-/// A fresh once `ask` link for an invite code to serve (`code::offer`): its ticket.
+/// A fresh once link for the code of a person's reusable invite to serve (`code::offer`): its
+/// ticket.
 pub(crate) fn code_link(daemon: &Daemon) -> crate::Result<ticket::Ticket> {
     let mut team = daemon.team.lock().unwrap();
     let store = daemon.store.lock().unwrap();

@@ -85,7 +85,8 @@ Spark does this by itself on every Mac that has a coding tool.
    - It asks nothing and reads no input.
    - It never downloads the memory model and never changes the person's choice about it
      (`memory_model`), also when a newer installed copy does the wiring. A person who wants the
-     model runs `lightbulb setup`.
+     model runs `lightbulb setup`. The service's own setup after an update downloads it only for a
+     person who chose it that way.
    - A newer installed copy is kept, and that copy does the wiring. Otherwise the bundled copy is
      installed first.
    - Exit 0: the agents are wired and the service runs. Exit 1: an agent ended with hooks but
@@ -148,8 +149,10 @@ should be told `no_worker` instead.
   minutes, a second ask while one is on screen, or no dialog (Linux, no screen) is refused
   `not_a_person`: nothing is made, and no live link is shown.
 - `team.get`'s `live_invites` are the `invite_id`s of this computer's invites that still work: not
-  used, ended or expired. Never the links. A four-word code has an invite of its own, so there can be
-  an id you did not get from `team.invite`; look for yours.
+  used, ended or expired. Never the links. The four-word code of a `once` invite is that same invite:
+  whichever is used first, the code or the link, ends both. The code of a `reusable` or `new` invite
+  has a one-time invite of its own, so there can be an id you did not get from `team.invite`; look
+  for yours.
 - `mode: "once"` answers `invite_id` and `expires_at`: a once link lasts 24 hours.
 - `code` and `code_secs` (a four-word code and its seconds left) are added when a code invite
   could be served.
@@ -257,7 +260,8 @@ use a new `request_id`.
   Exempt on both sides: the first `result` to an assign, and the asker's first `cancel` of it, so
   neither an answer nor a stop can be crowded out.
 - Hops: each agent reply in a chain is one hop. A message at hop 20 is refused `loop` with
-  `limit: "hops"`, so 19 agent replies get through. Progress lines do not add a hop. A person's
+  `limit: "hops"`, so 19 agent replies get through. Exempt on both sides: the asker's first
+  `cancel` of an assign. Progress lines do not add a hop. A person's
   message (`terminal`) restarts at 0. A Spark message from the app is not a person's, so a chain
   of Spark answers counts.
 - A message is at most 65 536 bytes. A progress line is at most 500 characters.

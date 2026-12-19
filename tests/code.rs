@@ -175,3 +175,37 @@ async fn a_code_serves_a_single_use_link_of_its_own() {
         "a second join with the code's link: {r}"
     );
 }
+
+/// An agent's invite prints a link and a code: one click, so one person, by either, and the
+/// roster says whose agent invited them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_code_and_link_are_one_invite() {
+    let (_server, url) = relay_server().await;
+    let mut a = Env::new();
+    a.pin = Some(common::this_pin());
+    a.daemon(
+        false,
+        &format!("{}relay = \"{url}\"\n", computer("mac")),
+        &[dialog("Invite"), relay_only()],
+    );
+    let me = std::process::id();
+    let birth = lightbulb::os::process(me).unwrap().birth_micros;
+    a.ask(
+        json!({"id": 1, "op": "register", "session": {"provider": "claude",
+        "conversation": "c1", "pid": me, "birth_micros": birth, "cwd": "/tmp"}}),
+    );
+    let r = a.ask(json!({"id": 1, "op": "team.invite"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let live = || a.ask(json!({"id": 1, "op": "team.get"}))["live_invites"].clone();
+    assert_eq!(live(), json!([r["invite_id"]]));
+    let joined = join(&joiner(&url, "mbp"), r["code"].as_str().unwrap());
+    assert_eq!(joined["state"], "admitted", "{joined}");
+    assert_eq!(live(), json!([]));
+    let by = |m: &Value| m["by"].as_str().is_some_and(|b| b.ends_with("/claude-1"));
+    assert!(members(&a).iter().any(by), "{:?}", members(&a));
+    let second = person(
+        &joiner(&url, "air"),
+        json!({"id": 1, "op": "team.join", "ticket": r["ticket"], "name": "carol"}),
+    );
+    assert_eq!(second["reason"], "bad_ticket", "{second}");
+}

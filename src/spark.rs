@@ -158,10 +158,12 @@ async fn fetch_files(d: &Arc<Daemon>, m: &Message) {
     let mut said = String::new();
     loop {
         for i in 0..refs.len() {
-            while refs[i].1 < MAX_MISMATCHES {
+            loop {
                 let f = &refs[i].0;
                 let member = d.team.lock().unwrap().roster.by_short(from).cloned();
                 let fetched = match &member {
+                    // Given up: not asked for, but `m` is still to be placed.
+                    _ if refs[i].1 >= MAX_MISMATCHES => Ok(()),
                     Some(member) => files::fetch(d, &member.key, f).await,
                     None => Err("its sender is no member".into()),
                 };

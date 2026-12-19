@@ -613,11 +613,11 @@ fn answers_assign(m: &Message, to: &str) -> bool {
     m.kind == "assign" && (m.to_key == to || Some(&m.to_key) == new_key_of(to).as_ref())
 }
 
-/// Whether `kind` from `from` to `to`, answering `parent`, is exempt from the rate limit: the
-/// first result of an assign (progress lines could crowd it out; a plain message answering one is
-/// its result before this is asked, a peer's never is), and its asker's first cancel (a stop must
-/// get through, however much was said). One of each, so neither can loop; later ones count.
-fn rate_exempt(
+/// Whether `kind` from `from` to `to`, answering `parent`, is exempt from the rate limit (and a
+/// cancel from the hop limit): the first result of an assign (progress lines could crowd it out;
+/// a plain message answering one is its result before this is asked, a peer's never is), and its
+/// asker's first cancel (a stop must get through, however much was said). One of each, so neither can loop; later ones count.
+fn loop_exempt(
     store: &Store,
     kind: &str,
     parent: Option<&Message>,
@@ -864,8 +864,8 @@ pub fn prepare(
         params![from.0, to.0, since],
         |r| r.get(0),
     )?;
-    if loop_refused(recent as usize) && !rate_exempt(store, kind, parent.as_ref(), &from.0, &to.0)?
-    {
+    let exempt = loop_exempt(store, kind, parent.as_ref(), &from.0, &to.0)?;
+    if loop_refused(recent as usize) && !exempt {
         return looped(RATE);
     }
 
@@ -914,7 +914,7 @@ pub fn prepare(
     };
     let person = is_person(&from.0);
     let hops = if person { 0 } else { hops };
-    if kind != "progress" && !hops_ok(hops, None, person) {
+    if kind != "progress" && !(kind == "cancel" && exempt) && !hops_ok(hops, None, person) {
         return looped(HOPS);
     }
     Ok(Prep::Go(Prepared {
@@ -1171,16 +1171,16 @@ pub fn receive(
     // sending daemon) starts again at 0.
     let floor = store.hop_floor([reply_to.as_deref(), thread.as_deref()])?;
     let hops = i64::from(*hops);
-    if kind != "progress" && !hops_ok(hops, floor, is_person(from)) {
+    let exempt = loop_exempt(store, kind, parent.as_ref(), from, to)?;
+    if kind != "progress" && !(kind == "cancel" && exempt) && !hops_ok(hops, floor, is_person(from))
+    {
         return looped(HOPS);
     }
     let since = now.saturating_sub(LOOP_WINDOW_S) as i64;
     let same_member =
         |(_, origin): &(String, String)| origin.strip_prefix("net:") == Some(peer.short.as_str());
     let recent = store.net_mail_to(to, since)?;
-    if loop_refused(recent.iter().filter(|r| same_member(r)).count())
-        && !rate_exempt(store, kind, parent.as_ref(), from, to)?
-    {
+    if loop_refused(recent.iter().filter(|r| same_member(r)).count()) && !exempt {
         return looped(RATE);
     }
     if !refs.is_empty() {
@@ -3133,6 +3133,45 @@ mod tests {
         assert_eq!((state, limit.as_deref()), (State::Refused, Some(RATE)));
         // Another ask has its own.
         assert_eq!(send("c3", "cancel", Some(&ids[1])).1, State::Stored);
+    }
+
+    /// An ask at the last hop can still be stopped, once, on the asker's side and on ours.
+    #[test]
+    fn the_first_cancel_of_an_ask_passes_the_hop_limit() {
+        let (_d, s) = setup();
+        let ask = spark_assign(&s, MAX_HOPS - 1);
+        let cancel = |rid: &str| {
+            let (from, to) = ("a/spark", Some("b/spark"));
+            let meta = Meta::default();
+            prep(&s, from, to, rid, Some(&ask.id), "cancel", meta, 2)
+        };
+        store_local(&s, &go(cancel("c1"))).unwrap();
+        let Prep::Done(r) = cancel("c2") else {
+            panic!("a second cancel went")
+        };
+        assert_eq!(r.limit.as_deref(), Some(HOPS));
+
+        let (_d, s) = setup();
+        let (peer, roster, _) = peer_mail("m/claude:2", "x");
+        let send = |rid: &str, kind: &str, at: i64, parent: Option<String>, meta: Meta| {
+            let mut env = peer_env("p/codex:a", "m/claude:2", rid, kind, meta);
+            let Frame::Envelope {
+                id, reply_to, hops, ..
+            } = &mut env
+            else {
+                unreachable!()
+            };
+            (*reply_to, *hops) = (parent, at as u32);
+            let id = id.clone();
+            let got = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (id, got.state, got.limit)
+        };
+        let (ask, state, _) = send("r1", "assign", MAX_HOPS - 1, None, terms("y", 1060));
+        assert_eq!(state, State::Stored);
+        let cancel = |rid: &str| send(rid, "cancel", MAX_HOPS, Some(ask.clone()), Meta::default());
+        assert_eq!(cancel("c1").1, State::Stored);
+        let (_, state, limit) = cancel("c2");
+        assert_eq!((state, limit.as_deref()), (State::Refused, Some(HOPS)));
     }
 
     /// A cancel must target the session its assignment targeted.

@@ -972,6 +972,23 @@ fn no_downgrade_leaves_the_model_choice_alone() {
     }
 }
 
+/// The daemon's own `setup --refresh` after an update downloads no model for someone who never
+/// chose it; a saved choice is followed.
+#[test]
+fn a_refresh_downloads_the_model_only_when_it_was_chosen() {
+    for (saved, downloads) in [
+        ("", false),
+        ("memory_model = false\n", false),
+        ("memory_model = true\n", true),
+    ] {
+        let e = Env::new();
+        std::fs::write(e.state.path().join("config.toml"), saved).unwrap();
+        let o = e.run(&["setup", "--refresh"]);
+        assert!(o.status.success(), "{}{}", out(&o), err(&o));
+        assert_eq!(out(&o).contains("Memory model"), downloads, "{saved:?}");
+    }
+}
+
 /// A person's plain `setup` turns the model back on, and the refresh then follows that.
 #[cfg(target_os = "macos")]
 #[test]

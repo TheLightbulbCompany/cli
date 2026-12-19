@@ -2466,7 +2466,7 @@ pub fn doctor() -> Result<i32> {
 /// the old version's, the job and the running service go. After the hooks it downloads the
 /// memory model once; a failed download is one line, and setup goes on. `model`: the person's
 /// choice (`--no-model` is `Some(false)`), kept in `memory_model`; `None` (the automatic setup
-/// after an update) keeps the choice already made. `no_downgrade` (an app, not the person)
+/// after an update) follows the choice already made, off if none was. `no_downgrade` (an app, not the person)
 /// leaves the model and the choice alone, whatever `model` says.
 pub fn setup(
     remove: bool,
@@ -2544,7 +2544,7 @@ pub fn setup(
             }
             on
         }
-        None => crate::config::Config::load(&dir).map_or(true, |c| c.memory_model),
+        None => crate::config::Config::load(&dir).is_ok_and(|c| c.memory_model),
     };
     if model {
         match crate::embed_model::install(&dir) {

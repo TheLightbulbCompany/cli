@@ -87,8 +87,8 @@ pub struct Config {
     pub capture_turns: bool,
     /// Days a turn is kept.
     pub capture_turns_days: i64,
-    /// Whether `setup` downloads the memory model: `setup --no-model` sets it off, a plain
-    /// `setup` on; the automatic setup after an update and `setup --no-downgrade` keep it.
+    /// Whether the automatic setup after an update downloads the memory model: the person's own
+    /// `setup` saves it on, `setup --no-model` off; never saved (an app did the setup) is off.
     pub memory_model: bool,
     /// Network workers (assignments, worker hosts) at all: off, the daemon lists none of the
     /// assignment tools, refuses any kind but `message` as `unsupported`, and hosts nothing.
@@ -120,7 +120,7 @@ impl Default for Config {
             memory_sync: true,
             capture_turns: true,
             capture_turns_days: 90,
-            memory_model: true,
+            memory_model: false,
             network_workers: false,
             workers_offer: String::new(),
             workers_folder: "~/lightbulb-work".into(),

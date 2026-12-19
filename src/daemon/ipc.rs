@@ -425,22 +425,25 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             crate::workers::op(id, op, body, daemon, caller)
         }
         // A link lets whoever holds it in, so an agent gets one only once its person pressed
-        // Invite (`admission::invite_confirmed`); with no dialog, no. A caller that cannot be
-        // traced is refused in `net_ops`.
+        // Invite (`admission::invite_confirmed`); with no dialog, no.
         "team.invite" => {
             let actor = caller.actor(&daemon.store.lock().unwrap());
-            if let Some(agent) = actor.filter(|a| a != "local") {
-                if !crate::admission::invite_confirmed(daemon, &agent).await {
+            let Some(actor) = actor else {
+                return refused(id, "not_a_person"); // it cannot be traced
+            };
+            let agent = Some(actor).filter(|a| a != "local");
+            if let Some(agent) = &agent {
+                if !crate::admission::invite_confirmed(daemon, agent).await {
                     return refused(id, "not_a_person");
                 }
             }
-            let mut r = super::net_ops::handle(id, op, body, daemon, caller);
+            let mut r = super::net_ops::handle(id, op, body, daemon, caller, agent);
             if r.ok {
                 crate::code::offer(daemon, &mut r.body).await;
             }
             r
         }
-        op => super::net_ops::handle(id, op, body, daemon, caller),
+        op => super::net_ops::handle(id, op, body, daemon, caller, None),
     }
 }
 

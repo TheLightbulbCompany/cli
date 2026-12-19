@@ -38,7 +38,7 @@ Setup then downloads the memory model (about 31 MB, once, into the state folder)
 | `--server-name <name>` | The tool server's name, also used in Cursor's and Grok's allow rules. Default: `lightbulb`. |
 | `--verbose` | Also list the files each agent's setup changed. |
 | `--no-downgrade` | Keep the installed copy (`~/.lightbulb/connect/bin/lightbulb`) when it is newer than this binary, and let it do the wiring. For an app that bundles a copy, such as Spark. It asks nothing and reads no input. It never downloads the memory model and never changes the saved choice (`memory_model`), so `--no-model` has no effect with it. Exit 0: wired and the service runs. Exit 1: an agent ended with hooks but no tools, or the service that answers is not the installed version. Replacing a running older service is a person's step: from an agent that step refuses (the agent files are already written by then). A bundled copy never updates itself; only the installed copy does. |
-| `--no-model` | Do not download the memory model. Memory search is keyword-only. The choice is kept (`memory_model` in `config.toml`), also through the automatic setup after an update, until you run `lightbulb setup` again without it. |
+| `--no-model` | Do not download the memory model. Memory search is keyword-only. The choice is kept (`memory_model` in `config.toml`), also through the automatic setup after an update, until you run `lightbulb setup` again without it. If you never ran `setup` yourself (an app did), that automatic setup does not download it either. |
 
 ### service start
 

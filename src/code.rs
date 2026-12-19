@@ -98,22 +98,28 @@ async fn secret_async(code: &str, window: i64) -> Option<SecretKey> {
         .ok()
 }
 
-/// Adds `code` to a successful `team.invite` answer `body` and serves, for it, a fresh once
-/// `ask` link of its own (never the printed link, which may be reusable or `open`): nothing
-/// when the invite has none, or when no link is minted
-/// or no endpoint binds (the printed line still works).
+/// Adds `code` to a successful `team.invite` answer `body` and serves, for it, the printed link
+/// when that is for one join (so the two admit one person), else a fresh once link: nothing when
+/// the invite has none, or when no link is minted or no endpoint binds (the printed line still
+/// works).
 pub async fn offer(d: &Daemon, body: &mut Value) {
-    if body["ticket"].is_null() {
+    let Some(printed) = body["ticket"].as_str() else {
         return;
-    }
-    let t = match crate::daemon::net_ops::code_link(d) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("invite: no code link: {e}");
-            return;
+    };
+    let (ticket, expires_at) = if body["mode"] == "once" {
+        (
+            printed.to_string(),
+            body["expires_at"].as_i64().unwrap_or_default(),
+        )
+    } else {
+        match crate::daemon::net_ops::code_link(d) {
+            Ok(t) => (crate::ticket::encode(&t), t.expires_at),
+            Err(e) => {
+                eprintln!("invite: no code link: {e}");
+                return;
+            }
         }
     };
-    let (ticket, expires_at) = (crate::ticket::encode(&t), t.expires_at);
     let now = crate::daemon::ipc::now() as i64;
     let code = generate();
     let Some(key) = secret_async(&code, window(now)).await else {
