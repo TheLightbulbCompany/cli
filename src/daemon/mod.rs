@@ -658,6 +658,7 @@ fn spawn_daemon(exe: &Path, dir: &Path) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    os::proc::keep_stdio();
     os::proc::detach(&mut cmd);
     Ok(cmd.spawn()?)
 }

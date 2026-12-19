@@ -1,15 +1,21 @@
 //! Starting, holding and ending processes.
 
+use super::files::rename;
 use super::unsupported;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Notify;
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{
+    SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -254,20 +260,86 @@ pub fn running_in(_folder: &Path) -> Vec<i32> {
 /// Nothing to send: there are no signals here.
 pub fn signal_each(_pids: &[i32], _signal: i32) {}
 
-/// Puts `new` at `dest`, which may be running.
-// windows: task 16
-pub fn replace_exe(_new: &Path, _dest: &Path) -> io::Result<()> {
-    unsupported()
+/// Nothing this process starts from here on holds its stdin, stdout or stderr unless it is given
+/// them. Windows hands a child every handle marked so, whatever its own three are: a daemon that
+/// held a caller's pipe would keep that caller waiting for as long as it runs.
+pub fn keep_stdio() {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: no pointers; a missing handle is refused and changes nothing. std marks its own
+        // copy for a child that is given one.
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
-/// Removes what `replace_exe` left beside `dest`.
-// windows: task 16
-pub fn sweep_replaced(_dest: &Path) {}
+/// The copies `replace_exe` put aside for `dest`, the newest last.
+fn aside(dest: &Path) -> Vec<(u32, PathBuf)> {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let start = format!("{name}.old-");
+    let dir = dest.parent().and_then(|d| std::fs::read_dir(d).ok());
+    let mut all: Vec<_> = (dir.into_iter().flatten().flatten())
+        .filter_map(|e| {
+            let n = e.file_name().to_str()?.strip_prefix(&start)?.parse().ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    all.sort();
+    all
+}
 
-/// Runs `c` and exits with its code; returns only when it did not start.
-// windows: task 16
-pub fn hand_over(_c: Command) -> io::Error {
-    io::ErrorKind::Unsupported.into()
+/// Puts each `new` at its `dest`, which may be running: all of them, or none. A running program
+/// can be renamed but not written over or deleted, so the old one is put aside, as
+/// `<name>.old-<n>`, until the next start (`sweep_replaced`).
+pub fn replace_exe(new: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    let mut done: Vec<(&Path, Option<PathBuf>)> = vec![];
+    let swapped = new.iter().try_for_each(|(new, dest)| {
+        let old = dest.exists().then(|| {
+            let n = aside(dest).last().map_or(1, |(n, _)| n + 1);
+            let mut old = dest.clone().into_os_string();
+            old.push(format!(".old-{n}"));
+            PathBuf::from(old)
+        });
+        if let Some(old) = &old {
+            rename(dest, old)?;
+        }
+        done.push((dest, old));
+        rename(new, dest)
+    });
+    if swapped.is_err() {
+        for (dest, old) in done.iter().rev() {
+            let back = match old {
+                Some(old) => rename(old, dest),
+                None => std::fs::remove_file(dest),
+            };
+            if let Err(e) = back.or_else(|e| match e.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            }) {
+                eprintln!("{} was not put back: {e}", dest.display());
+            }
+        }
+    }
+    swapped
+}
+
+/// Removes what `replace_exe` left beside `dest`, but for a copy that still runs. With no `dest`
+/// at all, as when the power went between its two renames, the newest copy goes back first.
+pub fn sweep_replaced(dest: &Path) {
+    let old = aside(dest);
+    if let (false, Some((_, newest))) = (dest.exists(), old.last()) {
+        let _ = rename(newest, dest);
+    }
+    for (_, old) in old {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// Runs `c` and exits with its code; returns only when it did not start. It shares this
+/// terminal, so it is not `quiet`.
+pub fn hand_over(mut c: Command) -> io::Error {
+    match c.status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) => e,
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +347,99 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
+
+    /// A folder with the programs `names`, each holding `old <name>`, and the swaps that put a
+    /// `new <name>` in their place.
+    fn programs(names: &[&str]) -> (tempfile::TempDir, Vec<(PathBuf, PathBuf)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let swaps = names.iter().map(|n| {
+            let (new, dest) = (dir.path().join(format!("{n}.tmp")), dir.path().join(n));
+            std::fs::write(&new, format!("new {n}")).unwrap();
+            std::fs::write(&dest, format!("old {n}")).unwrap();
+            (new, dest)
+        });
+        let swaps = swaps.collect();
+        (dir, swaps)
+    }
+
+    fn text(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn a_failed_swap_puts_the_old_one_back() {
+        let (dir, swaps) = programs(&["w.exe", "l.exe"]);
+        std::fs::remove_file(&swaps[1].0).unwrap(); // the second has nothing to put in place
+        assert!(replace_exe(&swaps).is_err());
+        assert_eq!(text(&swaps[0].1), "old w.exe");
+        assert_eq!(text(&swaps[1].1), "old l.exe");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        // One that was not there before is not there after.
+        let (_dir, swaps) = programs(&["w.exe", "l.exe"]);
+        std::fs::remove_file(&swaps[0].1).unwrap();
+        std::fs::remove_file(&swaps[1].0).unwrap();
+        assert!(replace_exe(&swaps).is_err());
+        assert!(!swaps[0].1.exists());
+        assert_eq!(text(&swaps[1].1), "old l.exe");
+    }
+
+    #[test]
+    fn leftovers_go_at_the_next_start() {
+        let (dir, swaps) = programs(&["l.exe"]);
+        replace_exe(&swaps).unwrap();
+        let dest = &swaps[0].1;
+        assert_eq!(text(dest), "new l.exe");
+        assert_eq!(text(&dir.path().join("l.exe.old-1")), "old l.exe");
+        std::fs::write(dir.path().join("l.exe.old-x"), "not ours").unwrap();
+        sweep_replaced(dest);
+        assert_eq!(text(dest), "new l.exe");
+        assert!(!dir.path().join("l.exe.old-1").exists());
+        assert!(dir.path().join("l.exe.old-x").exists());
+    }
+
+    #[test]
+    fn a_swap_cut_short_is_undone_at_the_next_start() {
+        let (dir, swaps) = programs(&["l.exe"]);
+        let dest = &swaps[0].1;
+        std::fs::write(dir.path().join("l.exe.old-9"), "older").unwrap();
+        std::fs::rename(dest, dir.path().join("l.exe.old-10")).unwrap();
+        sweep_replaced(dest);
+        assert_eq!(text(dest), "old l.exe");
+        assert!(aside(dest).is_empty());
+    }
+
+    const HOLDER: &str = "os::windows::proc::tests::starts_one_that_stays";
+
+    #[test]
+    #[ignore = "a helper the test below runs"]
+    #[allow(clippy::zombie_processes)] // it is to outlive us
+    fn starts_one_that_stays() {
+        keep_stdio();
+        Command::new(crate::os::system_program("ping"))
+            .args(["-n", "20", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+    }
+
+    #[test]
+    fn what_outlives_us_does_not_hold_our_output() {
+        let began = Instant::now();
+        // `output` returns when nobody holds the pipes any more.
+        let o = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", HOLDER, "--ignored"])
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,

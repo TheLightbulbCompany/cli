@@ -1896,7 +1896,7 @@ fn relink(path: &Path, target: &Path) -> Result<()> {
 /// Whether HOME is the account's own home directory (the passwd entry) and no
 /// `LIGHTBULB_CONNECT_HOME` moves the state: anywhere else is a test or a sandbox, and the
 /// service has one name per user, so touching it there would replace the real one.
-pub(crate) fn real_home() -> bool {
+pub fn real_home() -> bool {
     real_home_given(
         std::env::var_os(paths::HOME_ENV).is_some(),
         std::env::var_os(os::HOME_VAR).map(PathBuf::from),
@@ -1904,7 +1904,7 @@ pub(crate) fn real_home() -> bool {
 }
 
 /// `real_home`, given whether `LIGHTBULB_CONNECT_HOME` is set and what `HOME` says.
-pub(crate) fn real_home_given(state_moved: bool, home: Option<PathBuf>) -> bool {
+pub fn real_home_given(state_moved: bool, home: Option<PathBuf>) -> bool {
     let (false, Some(home), Some(passwd)) = (state_moved, home, passwd_home()) else {
         return false;
     };
@@ -2483,7 +2483,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)] // windows: task 14
     #[test]
     fn a_home_is_real_only_if_it_is_the_accounts() {
         let account = super::passwd_home().unwrap();
