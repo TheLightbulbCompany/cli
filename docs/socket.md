@@ -159,6 +159,12 @@ should be told `no_worker` instead.
   may be missing: show the invite without a name. It is not signed and anyone can write any name
   there, so only show it, as plain text, and clean and cut it again yourself. A four-word code holds
   no name: the ticket it stands for does, but `team.join {code}` does not return it.
+- `team.invite {name}` (optional, a person only) is the name you go by in the team, and so the
+  `inviter_name`. It takes the same names as `team.join`: trimmed, 1 to 64 characters, all of them
+  ones a dialog can show; anything else is refused `bad_name` and no invite is made. It is used while
+  you are alone in your team, and invites you already sent keep working. Once someone else is in the
+  team your name stays as it is, and `name` changes nothing. Without `name` you go by your account
+  name on this computer. An agent's `name` is ignored.
 - `mode: "once"` answers `invite_id` and `expires_at`: a once link lasts 24 hours.
 - `code` and `code_secs` (a four-word code and its seconds left) are added when a code invite
   could be served.

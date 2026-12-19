@@ -502,6 +502,23 @@ impl TeamOps<'_> {
         if member && !r.members.contains_key(&me_key) {
             return Ok(Response::err(id, NOT_MEMBER));
         }
+        // Only a person names itself: an agent's dialog says nothing of a name.
+        let name = body["name"].as_str().filter(|_| self.agent.is_none());
+        if let (Some(name), "team.invite") = (name.map(str::trim), op) {
+            if !crate::admission::fits(name) {
+                return Ok(refused(id, crate::admission::BAD_NAME));
+            }
+            let old = &r.members[&me_key].name;
+            if r.is_solo(&me_key) && old != name {
+                let mut meta = json!({"name": name});
+                // A network starts out called after its founder.
+                if r.team_name == *old {
+                    meta["team_name"] = name.into();
+                }
+                self.write(Kind::Meta, meta)?;
+            }
+        }
+        let r = &self.team.roster;
         let target = || {
             let who = body["member"].as_str()?;
             r.members.get(who).cloned().or_else(|| {
@@ -540,7 +557,7 @@ impl TeamOps<'_> {
                         "heads": r.heads, "removed": removed_notice(self.daemon)}),
                 )
             }
-            // `team.invite {mode}` -> `{ticket, line, app_link, expires_at, replaced}`. `reusable`
+            // `team.invite {mode, name?}` -> `{ticket, line, app_link, expires_at, replaced}`. `reusable`
             // (and `open`) reprint this member's live link of that mode, minting one if none.
             "team.invite" => {
                 let mode = LINK_MODE;

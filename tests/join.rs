@@ -492,6 +492,48 @@ fn bad_ticket_at_the_first_member_tries_the_next() {
     assert_eq!(rows(&x), ["admitted"]);
 }
 
+/// `team.invite {name}` names the inviter while it is alone in its team, and no later.
+#[test]
+fn an_invite_names_its_inviter_while_it_is_alone() {
+    let (a, b) = (Env::new(), Env::new());
+    a.daemon(false, "", &[dialog("Allow")]);
+    b.daemon(false, "", &[peers(&[&a])]);
+    let first = ticket::decode(&invite(&a, "reusable")).unwrap();
+    let named = |name: &str| {
+        person(
+            &a,
+            json!({"id": 1, "op": "team.invite", "mode": "reusable", "name": name}),
+        )
+    };
+    for bad in ["", "  ", "ri\u{202e}ley"] {
+        assert_eq!(named(bad)["reason"], "bad_name", "{bad:?}");
+    }
+    let link = named(" Riley ")["ticket"].as_str().unwrap().to_string();
+    let t = ticket::decode(&link).unwrap();
+    assert_eq!(t.inviter_name.as_deref(), Some("Riley"));
+    assert_eq!(
+        t.ticket_id, first.ticket_id,
+        "an invite already sent still works"
+    );
+    refused(&join(&b, &link, "riley"), admission::NAME_TAKEN);
+    let r = join(&b, &link, "bob");
+    assert_eq!(
+        (&r["state"], &r["team"]),
+        (&json!("admitted"), &json!("Riley")),
+        "{r}"
+    );
+    // With someone else in the team, the name stays.
+    let t = ticket::decode(named("Zed")["ticket"].as_str().unwrap()).unwrap();
+    assert_eq!(t.inviter_name.as_deref(), Some("Riley"));
+    for e in [&a, &b] {
+        let names: Vec<_> = members(e).iter().map(|m| m["name"].clone()).collect();
+        assert!(
+            names.contains(&json!("Riley")) && names.contains(&json!("bob")),
+            "{names:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unprintable_name_is_refused_as_bad_name() {
     let (a, b) = (Env::new(), Env::new());

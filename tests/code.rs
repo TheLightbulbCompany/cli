@@ -199,8 +199,10 @@ async fn an_agents_code_and_link_are_one_invite() {
         json!({"id": 1, "op": "register", "session": {"provider": "claude",
         "conversation": "c1", "pid": me, "birth_micros": birth, "cwd": "/tmp"}}),
     );
-    let r = a.ask(json!({"id": 1, "op": "team.invite"}));
+    let name = members(&a)[0]["name"].clone();
+    let r = a.ask(json!({"id": 1, "op": "team.invite", "name": "Riley"}));
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(members(&a)[0]["name"], name, "an agent names nobody");
     let live = || a.ask(json!({"id": 1, "op": "team.get"}))["live_invites"].clone();
     assert_eq!(live(), json!([r["invite_id"]]));
     let joined = join(&joiner(&url, "mbp"), r["code"].as_str().unwrap());
