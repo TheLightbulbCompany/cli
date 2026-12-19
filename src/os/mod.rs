@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+mod hook_line;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -13,6 +14,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub use hook_line::*;
 #[cfg(unix)]
 pub use imp::{service, verify_signature, ASSET, CODESIGNED};
 #[cfg(target_os = "linux")]

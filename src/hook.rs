@@ -12,6 +12,7 @@ use crate::os::{self, Process};
 use crate::{daemon, paths, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Debug builds only: `<pid>:<birth_micros>` stands in for the calling agent (tests).
@@ -159,11 +160,12 @@ pub fn output(h: &Hook, text: &str) -> Value {
 
 /// Runs one hook; `Ok(Some(stdout))` when there is something for the agent.
 pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
-    let payload: Value = serde_json::from_str(stdin)?;
+    // PowerShell puts a byte-order mark, sometimes two, before what it pipes into a program.
+    let payload: Value = serde_json::from_str(stdin.trim_start_matches('\u{feff}'))?;
     if agent == "opencode" && event == "ack" {
         return ack_opencode(&payload).map(|()| None);
     }
-    let Some(h) = normalize(agent, event, &payload) else {
+    let Some(mut h) = normalize(agent, event, &payload) else {
         return Ok(None);
     };
     // Cursor runs Claude's hooks too, and ours are installed for both: its own hooks own the
@@ -221,6 +223,10 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
         Event::UserPromptSubmit | Event::PostToolUse => ("busy", None),
         _ => ("idle", None),
     };
+    if os::WINDOWS {
+        // Never recorded under a folder we cannot name: it could be one the person turned off.
+        h.cwd = on_disk(&h.cwd).ok_or_else(|| format!("cannot tell which folder {} is", h.cwd))?;
+    }
     daemon::ensure_running()?;
     let mut conn = Conn::open()?;
     // Read here, in the agent's process, which has the folder access the person gave it: the
@@ -336,6 +342,52 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
         out["ids"] = messages.iter().map(|m| m["id"].clone()).collect();
     }
     Ok(Some(out.to_string()))
+}
+
+/// The folder a Windows agent's `cwd` means. Cursor writes a root as `/c:/x`, and PowerShell,
+/// which hands it our input, can turn the accents of `María` into `?` or misread them (`MarÃ­a`):
+/// then it is the folder on disk that differs in nothing but those. `None` when there is none, or
+/// more than one.
+fn on_disk(cwd: &str) -> Option<String> {
+    let cwd = match cwd.as_bytes() {
+        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => &cwd[1..],
+        _ => cwd,
+    };
+    if loose(cwd) == cwd || Path::new(cwd).exists() {
+        return Some(cwd.into());
+    }
+    let mut at = PathBuf::new();
+    for part in Path::new(cwd).components() {
+        let next = at.join(part);
+        if !matches!(part, Component::Normal(_)) || next.exists() {
+            at = next;
+            continue;
+        }
+        let want = loose(&part.as_os_str().to_string_lossy());
+        let mut fits = std::fs::read_dir(&at).ok()?.flatten().filter(|e| {
+            let name = loose(&e.file_name().to_string_lossy());
+            name == want && e.path().is_dir()
+        });
+        let one = fits.next()?;
+        if fits.next().is_some() {
+            return None;
+        }
+        at = one.path();
+    }
+    Some(at.to_string_lossy().into_owned())
+}
+
+/// `name` with each run of `?` and characters outside ASCII as one `*`, which no Windows name holds.
+fn loose(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii() && c != '?' {
+            out.push(c);
+        } else if !out.ends_with('*') {
+            out.push('*');
+        }
+    }
+    out
 }
 
 /// How long the hook waits for each capture write's answer: capture never slows the agent.
@@ -735,6 +787,32 @@ mod tests {
         let took = t.elapsed();
         assert!(took < Duration::from_millis(100), "{took:?}");
         assert!(held.join().unwrap().contains("capture.session_start"));
+    }
+
+    #[test]
+    fn a_folder_whose_accents_were_lost_is_found_again() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_str().unwrap();
+        for dir in ["Ana María/código", "Ana Mario", "Zoë", "Zoé"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+        }
+        let found = |p: &str| on_disk(&format!("{root}/{p}")).map(PathBuf::from);
+        let want = Some(d.path().join("Ana María").join("código"));
+        for lost in [
+            "Ana María/código",
+            "Ana Mar?a/c?digo",
+            "Ana Mar??a/c??digo",
+            "Ana MarÃ\u{ad}a/cÃ³digo",
+        ] {
+            assert_eq!(found(lost), want, "{lost}");
+        }
+        // Two fit, or none: no guess.
+        assert_eq!(found("Zo?"), None);
+        assert_eq!(found("Ana Mar?a/n?"), None);
+        // With nothing lost the folder need not be there.
+        assert_eq!(found("gone"), Some(d.path().join("gone")));
+        assert_eq!(on_disk("/c:/Users/a b").as_deref(), Some("c:/Users/a b"));
+        assert_eq!(on_disk("").as_deref(), Some(""));
     }
 
     fn hook(provider: &'static str, event: Event) -> Hook {
