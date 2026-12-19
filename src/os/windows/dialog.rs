@@ -228,8 +228,8 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongW, GetWindowTextW, PostMessageW, GWL_EXSTYLE, WM_CLOSE,
-        WM_KEYDOWN, WS_EX_TOPMOST,
+        FindWindowW, GetWindowLongW, GetWindowTextW, PostMessageW, ShowWindowAsync, GWL_EXSTYLE,
+        SW_HIDE, WM_CLOSE, WM_KEYDOWN, WS_EX_TOPMOST,
     };
 
     const TAB: usize = 0x09;
@@ -296,6 +296,10 @@ mod tests {
             let (mut name, front) = ([0u16; 80], GetForegroundWindow());
             let len = GetWindowTextW(front, name.as_mut_ptr(), name.len() as i32);
             let name = String::from_utf16_lossy(&name[..len as usize]);
+            // GitHub's arm computer keeps a "Microsoft account" window in front of everything.
+            if front != w && std::env::var_os("GITHUB_ACTIONS").is_some() {
+                ShowWindowAsync(front, SW_HIDE);
+            }
             let given = SetForegroundWindow(w);
             println!("in front: {name:?}, ours: {}, given: {given}", front == w);
             PostMessageW(w, TDM_CLICK_BUTTON as u32, JOIN, 0) != 0

@@ -315,14 +315,18 @@ fn an_update_replaces_a_running_program() {
         for p in PROGRAMS {
             os::proc::sweep_replaced(&bin.join(p));
         }
-        let all = fs::read_dir(&bin).unwrap();
-        left = all.map(|e| e.unwrap().file_name()).collect();
-        if left.len() == PROGRAMS.len() {
+        // Only those kept aside: the compiler leaves its own files beside a stand-in program.
+        left = fs::read_dir(&bin)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".old-"))
+            .collect();
+        if left.is_empty() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert_eq!(left.len(), PROGRAMS.len(), "{left:?}");
+    assert!(left.is_empty(), "{left:?}");
     assert_eq!(installed(&env), "lightbulb 9.9.9");
 }
 
