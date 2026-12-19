@@ -29,6 +29,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       # `Windows-Test: <cargo test args>` in the commit message limits the run.
       - name: Test
+        id: test
         shell: bash
         env:
           MSG: ${{ github.event.head_commit.message }}
@@ -38,10 +39,12 @@ jobs:
             echo "Windows-Test trailer may hold only letters, digits, _ : . - and spaces"
             exit 1
           fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2086
           cargo test $args
-      # The real memory model (one download), as in ci.yml.
-      - run: cargo test --test embed_model --test memory_store -- --include-ignored
+      # The real memory model (one download), as in ci.yml; not on a limited run.
+      - if: steps.test.outputs.args == ''
+        run: cargo test --test embed_model --test memory_store -- --include-ignored
         env:
           LIGHTBULB_TEST_MODEL: "1"
       # The release script builds with crt-static and checks its own zips; no trial v* tag is ever pushed.
