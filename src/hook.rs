@@ -225,7 +225,7 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
     };
     if os::WINDOWS {
         // Never recorded under a folder we cannot name: it could be one the person turned off.
-        h.cwd = on_disk(&h.cwd).ok_or_else(|| format!("no one folder here can be {:?}", h.cwd))?;
+        h.cwd = on_disk(&h.cwd).ok_or_else(|| format!("cannot tell which folder {} is", h.cwd))?;
     }
     daemon::ensure_running()?;
     let mut conn = Conn::open()?;
