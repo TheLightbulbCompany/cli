@@ -32,12 +32,7 @@ fn run() -> std::io::Result<i32> {
     use lightbulb::os;
     use std::process::{Command, Stdio};
     let program = std::env::current_exe()?.with_file_name(os::PROGRAM);
-    if !program.exists() {
-        // An update is between its two renames, or was cut short there and left only the copy it
-        // had put aside.
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        os::proc::sweep_replaced(&program);
-    }
+    os::proc::restore_missing(&program);
     let (out, err) = match log().and_then(|l| Ok((l.try_clone()?, l))) {
         Ok((out, err)) => (out.into(), err.into()),
         Err(_) => (Stdio::null(), Stdio::null()),

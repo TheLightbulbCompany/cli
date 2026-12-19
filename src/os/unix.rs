@@ -583,6 +583,9 @@ pub mod proc {
     /// Removes what `replace_exe` left beside `dest`: nothing, here.
     pub fn sweep_replaced(_dest: &Path) {}
 
+    /// Puts back a `dest` that a cut short `replace_exe` left only aside: never so, here.
+    pub fn restore_missing(_dest: &Path) {}
+
     /// Becomes `c`; returns only when that failed.
     pub fn hand_over(mut c: Command) -> io::Error {
         c.exec()

@@ -345,12 +345,34 @@ pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
     Ok(lock)
 }
 
+/// Set for a daemon that `ensure_running` started itself, on Windows: it waits `DIRECT_WAIT` for
+/// the lock, not for ever. Whoever started it may be gone (an agent ends its hook after 5 s) and
+/// cannot stop it; it would take over much later, perhaps after an update, as the old program.
+const DIRECT_ENV: &str = "LIGHTBULB_CONNECT_DIRECT";
+const DIRECT_WAIT: Duration = Duration::from_secs(3);
+
+/// `lock_dir`, waiting up to `limit` for the holder to go.
+fn lock_dir_within(dir: &Path, limit: Duration) -> Result<File> {
+    let until = Instant::now() + limit;
+    loop {
+        match lock_dir(dir, false) {
+            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            r => return r,
+        }
+    }
+}
+
 /// Runs the daemon for `dir` until a `shutdown` op. While another daemon holds `daemon.lock`
 /// it waits, touching nothing, and takes over when that one exits: so launchd's copy, started
-/// while a spawned daemon serves, neither exits into a respawn loop nor serves twice.
+/// while a spawned daemon serves, neither exits into a respawn loop nor serves twice. One started
+/// directly on Windows gives up instead (`DIRECT_ENV`).
 pub async fn run(dir: &Path) -> Result<()> {
     // Blocks this (otherwise idle) thread; nothing else runs until the lock is ours.
-    let _lock = lock_dir(dir, true)?;
+    let _lock = if os::WINDOWS && std::env::var_os(DIRECT_ENV).is_some() {
+        lock_dir_within(dir, DIRECT_WAIT)?
+    } else {
+        lock_dir(dir, true)?
+    };
     let config = Config::load(dir)?;
     let (daemon, net) = boot(dir, config).await?;
     // Workers whose process went with the last daemon end; live ones are re-adopted.
@@ -585,7 +607,10 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
         && os::home_dir().is_some_and(|h| os::service::installed(&h));
     let began = Instant::now();
     if let (true, Some(h)) = (installed, os::home_dir()) {
-        cli::sweep_programs(&h); // the task cannot run a program an update left aside
+        // The task cannot run a program that an update cut short left only aside.
+        for p in cli::programs(&h) {
+            os::proc::restore_missing(&p);
+        }
     }
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
     if installed && os::service::kick() {
@@ -685,8 +710,16 @@ fn spawn_daemon(exe: &Path, dir: &Path) -> Result<Child> {
         .append(true)
         .open(dir.join("daemon.log"))?;
     let mut cmd = Command::new(exe);
+    if os::WINDOWS {
+        cmd.env(DIRECT_ENV, "1");
+    }
+    // The default folder needs no naming, and a daemon told its folder is not the installed one
+    // (`cli::refresh_setup`, `cli::auto_update`).
+    let default = std::env::var_os(paths::HOME_ENV).is_none() && dir == paths::state_path();
+    if !(os::WINDOWS && default) {
+        cmd.env(paths::HOME_ENV, dir);
+    }
     cmd.arg("daemon")
-        .env(paths::HOME_ENV, dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -724,6 +757,18 @@ mod tests {
         };
         let (d, net) = boot(dir.path(), config).await.unwrap();
         (dir, d, net)
+    }
+
+    #[test]
+    fn a_wait_for_the_lock_can_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_dir(dir.path(), false).unwrap();
+        let began = Instant::now();
+        let limit = Duration::from_millis(300);
+        assert!(lock_dir_within(dir.path(), limit).is_err());
+        assert!(began.elapsed() >= limit);
+        drop(held);
+        lock_dir_within(dir.path(), limit).unwrap();
     }
 
     #[tokio::test]

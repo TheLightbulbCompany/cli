@@ -240,3 +240,54 @@ fn stopping_removes_the_sock_file() {
     );
     assert!(!sock.exists());
 }
+
+/// Codex ends a hook after 5 s, before the hook could stop the daemon it started.
+#[test]
+fn a_caller_ended_halfway_leaves_no_waiting_daemon() {
+    let state = tempfile::tempdir().unwrap();
+    // Another process holds the lock, and answers nobody.
+    let lock = std::fs::File::create(state.path().join("daemon.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut caller = Command::new(EXE)
+        .arg("who")
+        .env(paths::HOME_ENV, state.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut started = HashSet::new();
+    until("the caller starts a daemon", || {
+        started = children(caller.id());
+        !started.is_empty()
+    });
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    until("the daemon gives up", || {
+        !started.iter().any(|pid| exists(*pid))
+    });
+    let log = std::fs::read_to_string(state.path().join("daemon.log")).unwrap();
+    assert!(log.contains("another engine holds this state dir"), "{log}");
+}
+
+#[test]
+fn a_directly_started_daemon_in_the_default_folder_is_the_installed_one() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join(".lightbulb").join("connect");
+    let program = lightbulb::cli::canonical(home.path());
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(EXE, &program).unwrap();
+    // Only an installed daemon clears what an update left; with no setup before it, that is all
+    // it does.
+    let left = program.with_file_name("lightbulb.exe.old-1");
+    std::fs::copy(EXE, &left).unwrap();
+    let o = Command::new(&program)
+        .arg("who")
+        .env_remove(paths::HOME_ENV)
+        .env("USERPROFILE", home.path())
+        .env("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    until("the leftover goes", || !left.exists());
+    shutdown(&state);
+}

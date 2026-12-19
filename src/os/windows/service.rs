@@ -49,8 +49,9 @@ fn definition(home: &Path) -> PathBuf {
 }
 
 /// The task that keeps `exe daemon` running: from sign-in, and every minute, which does nothing
-/// while it runs (Task Scheduler has no shorter way back after a crash). A trigger without a time
-/// limit of its own has one of 72 hours, and the usual priority, 7, is below normal.
+/// while it runs (Task Scheduler has no shorter way back after a crash). Without a time limit in its
+/// settings a task has one of 72 hours; the limits on the triggers are a precaution. The usual
+/// priority, 7, is below normal.
 fn task(exe: &Path, sid: &str) -> String {
     // The starter beside it: started by a task, `lightbulb.exe` itself would open a window.
     let starter = xml(&exe.with_file_name(super::HELPERS[0]).to_string_lossy());
@@ -83,13 +84,15 @@ fn bytes(exe: &Path) -> Result<Vec<u8>> {
     Ok(units.flat_map(u16::to_le_bytes).collect())
 }
 
-/// How long one call of `schtasks` may take: a hook waits for it.
-const SCHTASKS_LIMIT: Duration = Duration::from_secs(3);
+/// How long one call of `schtasks` may take when a person waits for it (`setup`, `doctor`), and
+/// when a hook does, which its agent ends after 5 s.
+const LIMIT: Duration = Duration::from_secs(15);
+const HOOK_LIMIT: Duration = Duration::from_secs(3);
 
-fn schtasks(args: &[&str]) -> io::Result<Output> {
+fn schtasks(args: &[&str], limit: Duration) -> io::Result<Output> {
     output_within(
         quiet(Command::new(system_program("schtasks")).args(args)),
-        SCHTASKS_LIMIT,
+        limit,
     )
 }
 
@@ -132,15 +135,19 @@ fn read(from: Option<impl io::Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
 /// `schtasks verb /TN <our task> more`; what it printed, or why it did not: `NotFound` (there is
 /// no such task) and `PermissionDenied` are told apart.
 fn ask(verb: &str, more: &[&str]) -> io::Result<String> {
+    ask_within(LIMIT, verb, more)
+}
+
+fn ask_within(limit: Duration, verb: &str, more: &[&str]) -> io::Result<String> {
     let name = name()?;
     let args = [&[verb, "/TN", name.as_str()], more].concat();
-    let o = schtasks(&args)?;
+    let o = schtasks(&args, limit)?;
     if o.status.success() {
         return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
     }
     // Its words are in this computer's language and its exit code is 1 for everything; asked
     // again this way it exits with the number.
-    let again = schtasks(&[&args[..], &["/HRESULT"]].concat())?;
+    let again = schtasks(&[&args[..], &["/HRESULT"]].concat(), limit)?;
     if again.status.success() {
         return Ok(String::from_utf8_lossy(&again.stdout).into_owned());
     }
@@ -158,8 +165,9 @@ fn ask(verb: &str, more: &[&str]) -> io::Result<String> {
 /// `ERROR_FILE_NOT_FOUND` as an HRESULT.
 const NO_SUCH_TASK: i32 = 0x8007_0002_u32 as i32;
 
-fn exists() -> bool {
-    ask("/Query", &[]).is_ok()
+/// Whether `query`, an answer to `/Query`, says there is no task. No answer in time says nothing.
+fn gone(query: &io::Result<String>) -> bool {
+    (query.as_ref()).is_err_and(|e| e.kind() != io::ErrorKind::TimedOut)
 }
 
 fn create(definition: &Path) -> io::Result<()> {
@@ -242,7 +250,7 @@ pub fn refresh(home: &Path, exe: &Path) -> Result<()> {
 
 /// Asks Task Scheduler to start the task if it is not running; whether it agreed.
 pub fn kick() -> bool {
-    real_home() && ask("/Run", &[]).is_ok()
+    real_home() && ask_within(HOOK_LIMIT, "/Run", &[]).is_ok()
 }
 
 /// Deletes the task; the daemon may still run. Nothing to delete is fine.
@@ -253,8 +261,8 @@ pub fn uninstall(home: &Path) -> Result<()> {
             match e.kind() {
                 io::ErrorKind::NotFound => {}
                 io::ErrorKind::PermissionDenied => return Err(e.into()),
-                _ if exists() => return Err(e.into()),
-                _ => {}
+                _ if gone(&ask("/Query", &[])) => {}
+                _ => return Err(e.into()),
             }
         }
     }
@@ -495,6 +503,14 @@ mod tests {
         // Text of the plain type is not expanded.
         key.put(REG_SZ, had);
         assert!(add_in(&key.0, &dir).unwrap());
+    }
+
+    #[test]
+    fn a_task_is_gone_only_when_task_scheduler_says_so() {
+        let says = |kind| gone(&Err(io::Error::from(kind)));
+        assert!(says(io::ErrorKind::NotFound) && says(io::ErrorKind::Other));
+        assert!(!says(io::ErrorKind::TimedOut));
+        assert!(!gone(&Ok(String::new())));
     }
 
     #[test]

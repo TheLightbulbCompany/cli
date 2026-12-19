@@ -1490,13 +1490,11 @@ fn relay_host(url: &str) -> String {
 
 // ---- alias and launchd ------------------------------------------------------------------
 
-/// Puts back an installed program that an interrupted update left only aside, and removes what
-/// finished ones did (`os::proc::sweep_replaced`).
-pub fn sweep_programs(home: &Path) {
+/// The installed programs: the canonical one and what belongs beside it.
+pub fn programs(home: &Path) -> Vec<PathBuf> {
     let canon = canonical(home);
-    for p in os::HELPERS.iter().chain([&os::PROGRAM]) {
-        os::proc::sweep_replaced(&canon.with_file_name(p));
-    }
+    let names = os::HELPERS.iter().chain([&os::PROGRAM]);
+    names.map(|p| canon.with_file_name(p)).collect()
 }
 
 /// Puts this executable at the canonical path (unless it is already there with the same
@@ -1505,7 +1503,9 @@ pub fn sweep_programs(home: &Path) {
 /// a person's own run (`person`) edits their shell profile (`command_lines`). On Windows there is
 /// no link: the folder goes on the user's PATH, whoever runs it.
 pub fn install_alias(home: &Path, exe: &Path, person: bool) -> Result<String> {
-    sweep_programs(home);
+    for p in programs(home) {
+        os::proc::sweep_replaced(&p);
+    }
     let canon = canonical(home);
     if exe != canon {
         let mut new = vec![];
@@ -1745,7 +1745,9 @@ pub fn refresh_setup(dir: &Path) {
     if !is_installed_exe(&home) {
         return;
     }
-    sweep_programs(&home);
+    for p in programs(&home) {
+        os::proc::sweep_replaced(&p);
+    }
     let last = fs::read_to_string(dir.join(SETUP_VERSION)).ok();
     if !setup_due(last.as_deref(), VERSION) || fs::write(dir.join(SETUP_VERSION), VERSION).is_err()
     {
