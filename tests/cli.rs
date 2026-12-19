@@ -2162,18 +2162,94 @@ fn service_start_replaces_a_daemon_of_another_version() {
     assert!(err(&o).contains("99.0.0"), "{}", err(&o));
 }
 
-/// An installed binary that fails or hangs on `--version` has no version: it is replaced.
+/// An installed binary that fails on `--version` has no version: it is replaced.
 #[test]
-fn a_failing_or_hung_installed_binary_has_no_version() {
-    for body in [
-        "#!/bin/sh\necho 'lightbulb 99.0.0'\nexit 1\n",
-        "#!/bin/sh\nexec sleep 60\n",
-    ] {
-        let e = Env::new();
-        let canon = fake_installed(&e, body);
-        let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
-        assert!(o.status.success(), "{}{}", out(&o), err(&o));
-        assert!(!out(&o).contains("Kept"), "{}", out(&o));
-        assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
-    }
+fn a_failing_installed_binary_has_no_version() {
+    let e = Env::new();
+    let canon = fake_installed(&e, "#!/bin/sh\necho 'lightbulb 99.0.0'\nexit 1\n");
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains("Kept"), "{}", out(&o));
+    assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
+}
+
+/// One that does not answer in time may be a newer one on a slow first start: it is left as it
+/// is, and the run fails so the app tries again.
+#[test]
+fn a_hung_installed_binary_is_kept_not_overwritten() {
+    let e = Env::new();
+    let body = "#!/bin/sh\nexec sleep 60\n";
+    let canon = fake_installed(&e, body);
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(!o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(std::fs::read_to_string(&canon).unwrap(), body);
+}
+
+/// A kept newer copy wires the agents itself (its hooks and skill are the new ones): this
+/// older binary runs its `setup`, once, without `--no-downgrade`, and writes no config.
+#[test]
+fn a_kept_newer_copy_runs_its_own_setup() {
+    let e = Env::new();
+    std::fs::create_dir(e.home.path().join(".claude")).unwrap();
+    let args = e.home.path().join("args");
+    fake_installed(
+        &e,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'lightbulb 99.0.0'; else echo \"$@\" >> '{}'; fi\n",
+            args.display()
+        ),
+    );
+    let o = e.run(&["setup", "--no-model", "--no-downgrade", "--verbose"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(
+        std::fs::read_to_string(&args).unwrap().trim(),
+        "setup --verbose --no-model"
+    );
+    assert!(!e.home.path().join(".claude/settings.json").exists());
+}
+
+/// `setup` after `service start` finds the right daemon running and leaves it alone.
+#[test]
+fn setup_leaves_a_daemon_of_the_installed_version_running() {
+    let e = Env::new();
+    assert!(e.person(&["service", "start"]).status.success());
+    let lock = e.state.path().join("daemon.lock");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    let o = e.person(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(before, std::fs::read_to_string(&lock).unwrap());
+    assert!(e.run(&["who"]).status.success());
+}
+
+/// launchd refusing the job after the old daemon was stopped still leaves a daemon running.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_starts_a_daemon_when_launchd_refuses_the_job() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    let shim = tempfile::tempdir().unwrap();
+    let bin = shim.path().join("launchctl");
+    std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("PATH={}:/usr/bin:/bin", shim.path().display());
+    let run = "exit(system(@ARGV) >> 8)";
+    let o = e.detached(
+        &[
+            "/usr/bin/perl",
+            "-e",
+            run,
+            "/usr/bin/env",
+            "-u",
+            "LIGHTBULB_CONNECT_NO_LAUNCHCTL",
+            "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE=1",
+            &path,
+            common::EXE,
+            "service",
+            "start",
+        ],
+        "",
+    );
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(e.run(&["who"]).status.success());
+    assert!(e.state.path().join("sock").exists());
 }
