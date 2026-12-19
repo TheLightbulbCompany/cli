@@ -173,7 +173,6 @@ fn s8_what_powershell_pipes() {
                 format!("$OutputEncoding = [Text.Encoding]::UTF8; '{JSON}' | {cmd}"),
             ),
         ] {
-            // No quote or accent may be lost on the way in: the string is shown by its length.
             let (said, code, rest) = run(way, &line, JSON.as_bytes());
             println!(
                 "S8: {way} | {label} | exit {code} | {said} {}",
@@ -221,12 +220,14 @@ fn s8_a_line_without_quotes() {
     ] {
         let exe = echo_in(dir).display().to_string();
         let short = short_path(&exe);
+        let mut right = false;
         for (label, path) in [("long", exe.clone()), ("8.3", short.clone())] {
             let line = format!("{} hook x y", path.replace('\\', "/"));
             let broken: Vec<_> = WAYS
                 .into_iter()
                 .filter(|w| run(w, &line, JSON.as_bytes()).0 != want())
                 .collect();
+            right = broken.is_empty();
             println!(
                 "S8: no quotes, {label}: `{line}`: {}",
                 if broken.is_empty() {
@@ -236,6 +237,7 @@ fn s8_a_line_without_quotes() {
                 }
             );
         }
+        assert!(right, "{dir}: the 8.3 form with forward slashes");
         std::fs::copy(env!("CARGO_BIN_EXE_spike"), format!("{dir}\\me.exe")).unwrap();
         let me = short_path(&format!("{dir}\\me.exe"));
         let o = Command::new(&me).arg("exe").output().unwrap();
@@ -250,7 +252,7 @@ fn s8_a_line_without_quotes() {
 fn s8_where_the_hook_input_goes_in_plain_git_bash() {
     let exe = echo_in(r"C:\tmp\Ana O'Neil");
     let line = format!("cmd /d /c \"{}\" hook x y", exe.display());
-    let json = r#"{"prompt":"say \"hi\" & echo RAN-%OS% & rem \""}"#.to_string() + "\n";
+    let json = r#"{"prompt":"say \"hi & echo RAN-%OS% & rem \""}"#.to_string() + "\n";
     for way in ["Git Bash, plain", "Git Bash, both switches (Grok)"] {
         let mut c = start(way, &line);
         c.stdin(Stdio::piped())
@@ -264,5 +266,6 @@ fn s8_where_the_hook_input_goes_in_plain_git_bash() {
             "S8: {way}: words of the hook input ran as a command: {} :: {out:?}",
             out.contains("RAN-Windows_NT")
         );
+        assert_eq!(out.contains("RAN-Windows_NT"), way == "Git Bash, plain");
     }
 }

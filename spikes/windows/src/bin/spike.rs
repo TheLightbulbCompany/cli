@@ -215,7 +215,7 @@ fn sessions_seen() {
         names.dedup();
         println!("{what}: {n} e.g. {:?}", &names[..names.len().min(12)]);
     }
-    println!("processes={} sessions wrong or unknown={wrong}", all.len());
+    println!("processes={} WTSEnumerateProcesses: does not know {unknown}, differs from ProcessIdToSessionId {wrong}", all.len());
     println!(
         "no such process: open={} session={}",
         code(&open_limited(0xFFFF_FFF0)),
