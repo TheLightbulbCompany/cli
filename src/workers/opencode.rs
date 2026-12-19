@@ -1272,6 +1272,50 @@ mod tests {
         assert_eq!(r, Ok(Err("the worker's OpenCode exited before it served")));
     }
 
+    /// Stopped in the middle of a turn, with a prompt up: the turn ends at once with what the
+    /// worker said, and its server is gone.
+    #[tokio::test]
+    async fn a_stop_in_the_middle_of_a_turn_ends_it_with_what_was_said() {
+        let d = tempfile::tempdir().unwrap();
+        let ext = if cfg!(windows) { "cmd" } else { "py" };
+        let fake = format!("tests/fixtures/workers/fake-opencode.{ext}");
+        let driver = OpenCode::new(Path::new(env!("CARGO_MANIFEST_DIR")).join(fake));
+        let steps = json!([{"say": "so far"},
+            {"ask": {"type": "bash", "pattern": "ls", "title": "ls"}}, {"result": "late"}]);
+        let mut env = driver.env();
+        env.push(("FAKE_OPENCODE_SCRIPT", Some(steps.to_string())));
+        let argv = driver.argv(d.path(), "s1");
+        let log = d.path().join("log");
+        let (child, group) = crate::workers::driver::spawn(&argv, &env, d.path(), &log).unwrap();
+        let (permission, mut asks) = mpsc::channel(8);
+        let relay = Relay {
+            permission,
+            session: oneshot::channel().0,
+        };
+        let run = Box::new(driver).run(child, group.clone(), "do it".into(), relay);
+        let run = tokio::spawn(run);
+        let ask = tokio::time::timeout(Duration::from_secs(30), asks.recv()).await;
+        let _unanswered = ask.unwrap().expect("the turn's prompt");
+        let asked = std::time::Instant::now();
+        group.ask();
+        let o = tokio::time::timeout(Duration::from_secs(20), run).await;
+        let o = o.unwrap().unwrap();
+        assert_eq!((o.status, o.body.as_str()), ("failed", "so far"));
+        // Not after the 5 s that a server which heeds nothing is given.
+        assert!(
+            asked.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            asked.elapsed()
+        );
+        for _ in 0..100 {
+            if !group.alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the server outlived its turn");
+    }
+
     /// A one-connection server on a free port: it reads the request, then writes `pieces` with
     /// a pause between them and closes. The request comes back on the handle.
     async fn canned(pieces: Vec<Vec<u8>>) -> (u16, tokio::task::JoinHandle<String>) {

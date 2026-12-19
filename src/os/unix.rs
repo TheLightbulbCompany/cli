@@ -2,6 +2,7 @@
 
 use super::{imp, short_name, Process};
 use crate::Result;
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -79,6 +80,11 @@ pub fn tool_dirs() -> Vec<PathBuf> {
 /// The files a coding tool's installers make for its `program` that no other lookup finds.
 pub fn tool_paths(_home: &Path, program: &str) -> Vec<PathBuf> {
     tool_dirs().into_iter().map(|d| d.join(program)).collect()
+}
+
+/// The folders of a `PATH` value to look for programs in: all of them.
+pub fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path).collect()
 }
 
 /// The files that run as the program `p`, in order: itself.
@@ -331,6 +337,12 @@ pub mod proc {
     /// `c` opens no console window: there are none here.
     pub fn quiet(c: &mut Command) -> &mut Command {
         c
+    }
+
+    /// Whether `c`'s command line is short enough to start. Never too long as far as this system
+    /// says before it tries: the spawn fails then.
+    pub fn fits(_c: &Command) -> bool {
+        true
     }
 
     /// `c` outlives the caller, and what ends the caller.

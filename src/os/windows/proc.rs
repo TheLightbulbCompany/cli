@@ -1,8 +1,10 @@
 //! Starting, holding and ending processes.
 
 use super::unsupported;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -31,6 +33,38 @@ pub const KILL: i32 = 9;
 // windows: task 9
 pub fn quiet(c: &mut Command) -> &mut Command {
     c
+}
+
+/// The most a command line may hold (`CreateProcessW`: 32,767 with its closing NUL).
+const MAX_LINE: usize = 32_766;
+
+/// Whether `c`'s command line is short enough to start. For an `.exe`: a batch file's line is
+/// quoted another way, and shorter.
+pub fn fits(c: &Command) -> bool {
+    line_len(c) <= MAX_LINE
+}
+
+/// The length of the command line std makes for `c`, in UTF-16 units: the program in quotes,
+/// then each argument, in quotes when it is empty or holds a space or a tab; a `"` is escaped,
+/// and so is each backslash before one or before a closing quote.
+fn line_len(c: &Command) -> usize {
+    let arg = |a: &OsStr| {
+        let (mut len, mut slashes, mut quote) = (1, 0, a.is_empty());
+        for u in a.encode_wide() {
+            len += 1;
+            quote |= u == u16::from(b' ') || u == u16::from(b'\t');
+            if u == u16::from(b'"') {
+                len += slashes + 1;
+            }
+            slashes = if u == u16::from(b'\\') {
+                slashes + 1
+            } else {
+                0
+            };
+        }
+        len + if quote { 2 + slashes } else { 0 }
+    };
+    c.get_program().encode_wide().count() + 2 + c.get_args().map(arg).sum::<usize>()
 }
 
 /// `c` outlives the caller, and what ends the caller.
@@ -78,6 +112,9 @@ impl Group {
     /// Starts `c` in a job of its own.
     pub fn spawn(c: &mut tokio::process::Command) -> io::Result<(tokio::process::Child, Group)> {
         let group = Group::new()?;
+        // ponytail: a daemon that dies between the spawn and `take` leaves one suspended process
+        // that does nothing, forever. Starting it inside the job (PROC_THREAD_ATTRIBUTE_JOB_LIST)
+        // closes that, once std's `raw_attribute` is stable.
         held(c.as_std_mut())?;
         let mut child = c.spawn()?;
         let put = match (child.raw_handle(), child.id()) {
@@ -190,13 +227,15 @@ fn held(c: &mut Command) -> io::Result<&mut Command> {
                 "cmd.exe cannot run a batch file whose path holds a %",
             ));
         }
+        // Inherited: the tool's own `cmd /c build.bat` fails too, and needs `.\build.bat`.
         c.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     Ok(c.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW))
 }
 
 /// Lets the suspended process `pid` run: std keeps no handle to its one thread, so it is found
-/// among the system's.
+/// among the system's. The first thread that was suspended is it: what another program added
+/// (an antivirus) runs, or may be gone by now.
 fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: no pointers; the answer is checked before it is owned.
     let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -209,7 +248,7 @@ fn resume(pid: u32) -> io::Result<()> {
         dwSize: size_of::<THREADENTRY32>() as u32,
         ..Default::default()
     };
-    let mut resumed = false;
+    let mut why = io::Error::other("its first thread was not found");
     // SAFETY: `t` is the struct both calls fill, its size set.
     let mut more = unsafe { Thread32First(list.as_raw_handle(), &mut t) } != 0;
     while more {
@@ -217,23 +256,22 @@ fn resume(pid: u32) -> io::Result<()> {
             // SAFETY: no pointers; the answer is checked before it is owned.
             let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) };
             if thread.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: just opened, and nobody else's.
-            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-            // SAFETY: an open thread handle with the right to resume.
-            match unsafe { ResumeThread(thread.as_raw_handle()) } {
-                u32::MAX => return Err(io::Error::last_os_error()),
-                before => resumed |= before > 0,
+                why = io::Error::last_os_error();
+            } else {
+                // SAFETY: just opened, and nobody else's.
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+                // SAFETY: an open thread handle with the right to resume.
+                match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                    u32::MAX => why = io::Error::last_os_error(),
+                    0 => {}
+                    _ => return Ok(()),
+                }
             }
         }
         // SAFETY: as `Thread32First`.
         more = unsafe { Thread32Next(list.as_raw_handle(), &mut t) } != 0;
     }
-    match resumed {
-        true => Ok(()),
-        false => Err(io::Error::other("its first thread was not found")),
-    }
+    Err(why)
 }
 
 /// Whether process `pid` exists.
@@ -401,6 +439,36 @@ mod tests {
             worker.ends(1_000) && ping.ends(1_000),
             "a worker outlived its daemon"
         );
+    }
+
+    #[test]
+    fn a_command_line_is_counted_as_it_is_quoted() {
+        let len = |args: &[&str]| line_len(Command::new("a").args(args));
+        for (args, line) in [
+            (&[][..], r#""a""#),
+            (&["b", "", "c d"], r#""a" b "" "c d""#),
+            (&[r#"say "hi""#], r#""a" "say \"hi\"""#),
+            (
+                &[r#"x\"y"#, r"c:\e f\", r"c:\g\"],
+                r#""a" x\\\"y "c:\e f\\" c:\g\"#,
+            ),
+            (&["é😀"], r#""a" é😀"#),
+        ] {
+            assert_eq!(len(args), line.encode_utf16().count(), "{line}");
+        }
+        // The longest line that fits does start; quotes alone can double a message.
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--list", "--exact"]).stdout(Stdio::null());
+        let left = MAX_LINE - line_len(&c) - 1;
+        let start = |pad: String| {
+            let mut c = Command::new(c.get_program());
+            c.args(["--list", "--exact"]).arg(pad).stdout(Stdio::null());
+            (fits(&c), c.status().is_ok())
+        };
+        assert_eq!(start("x".repeat(left)), (true, true));
+        assert_eq!(start("\"".repeat(left / 2)), (true, true));
+        assert_eq!(start("x".repeat(left + 100)), (false, false));
+        assert_eq!(start("\"".repeat(left / 2 + 100)), (false, false));
     }
 
     #[test]
