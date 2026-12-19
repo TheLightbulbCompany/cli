@@ -102,6 +102,13 @@ impl Env {
         }
         c.stdout(log.try_clone().unwrap()).stderr(log);
         let mut child = c.spawn().unwrap();
+        // Stops the daemon when this test process is gone (killed, so no `Env` was dropped): the
+        // pipe's end it reads closes then.
+        let mut watch = Command::new("/bin/sh")
+            .args(["-c", "read _; kill $0", &child.id().to_string()])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let ping = || {
             UnixStream::connect(self.state.path().join("sock")).is_ok_and(|mut s| {
                 let mut line = String::new();
@@ -115,7 +122,12 @@ impl Env {
             assert!(child.try_wait().unwrap().is_none(), "the daemon exited");
             ping()
         });
-        std::thread::spawn(move || child.wait());
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            // Not `wait`: that closes the pipe, and the pid may name another process by now.
+            let _ = watch.kill();
+            watch.wait()
+        });
     }
 
     /// This computer's member prefix.
