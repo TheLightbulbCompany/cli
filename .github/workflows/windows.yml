@@ -40,6 +40,10 @@ jobs:
           fi
           # shellcheck disable=SC2086
           cargo test $args
+      # The real memory model (one download), as in ci.yml.
+      - run: cargo test --test embed_model --test memory_store -- --include-ignored
+        env:
+          LIGHTBULB_TEST_MODEL: "1"
       # The release script builds with crt-static and checks its own zips; no trial v* tag is ever pushed.
       - name: Package
         run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}

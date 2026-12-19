@@ -272,9 +272,9 @@ fn hand_over(
 /// Message `m`'s files for its reader, with no store (run it off the async threads):
 /// `[{sha256, name, size, path}]`, and whether every one was delivered into `files_to`. With
 /// `files_to` (an existing directory), each is written to `<files_to>/<name>` (`<stem>
-/// (n).<ext>` while that is taken; never through a symlink) and quarantined on macOS; one that
-/// fails keeps the store path. Without it, `path` is the store copy. A file not here (yet) has
-/// `path` null.
+/// (n).<ext>` while that is taken; never through a symlink), under a name this system can hold,
+/// and marked as downloaded; one that fails keeps the store path. `name` stays the sender's.
+/// Without it, `path` is the store copy. A file not here (yet) has `path` null.
 pub fn deliver_all(state: &Path, m: &Message, files_to: Option<&Path>) -> (Vec<Value>, bool) {
     let d = dir(state);
     let mut all = files_to.is_some();
@@ -287,7 +287,7 @@ pub fn deliver_all(state: &Path, m: &Message, files_to: Option<&Path>) -> (Vec<V
                 None
             }
             None => Some(stored),
-            Some(to) => match deliver(&stored, to, &f.name) {
+            Some(to) => match deliver(&stored, to, &f.name, os::files::mark_downloaded) {
                 Ok(dest) => Some(dest),
                 Err(e) => {
                     eprintln!("files: deliver {} of {}: {e}", f.sha256, m.id);
@@ -327,10 +327,17 @@ pub fn drop_copies(
     Ok(())
 }
 
-/// Copies `stored` to a new file `name` in `to` (`<stem> (2).<ext>`, `(3)` … while taken, the
-/// stem cut to stay within 255 bytes): created fresh, so an existing file or symlink there is
-/// never written; removed again if the copy fails.
-fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
+/// Copies `stored` to a new file `name` (as `local_name` has it) in `to` (`<stem> (2).<ext>`,
+/// `(3)` … while taken, the stem cut to stay within the system's 255): created fresh, so an
+/// existing file or symlink there is never written; removed again if the copy fails. Then `mark`s
+/// it; a disk that cannot hold the mark still gets the file.
+fn deliver(
+    stored: &Path,
+    to: &Path,
+    name: &str,
+    mark: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let name = &*os::files::local_name(name);
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() && e.len() <= 32 => (s, format!(".{e}")),
         _ => (name, String::new()),
@@ -344,11 +351,7 @@ fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
             1 => to.join(name),
             n => {
                 let tail = format!(" ({n}){ext}");
-                let mut cut = stem.len().min(255 - tail.len());
-                while !stem.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                to.join(format!("{}{tail}", &stem[..cut]))
+                to.join(format!("{}{tail}", cut(stem, 255 - units(&tail))))
             }
         };
         let out = os::files::private(OpenOptions::new().write(true).create_new(true)).open(&dest);
@@ -360,10 +363,29 @@ fn deliver(stored: &Path, to: &Path, name: &str) -> Result<PathBuf> {
             let _ = std::fs::remove_file(&dest);
             return Err(e.into());
         }
-        let _ = os::files::mark_downloaded(&dest);
+        if let Err(e) = mark(&dest) {
+            eprintln!("files: {dest:?} is not marked as downloaded: {e}");
+        }
         return Ok(dest);
     }
     Err("no free name".into())
+}
+
+/// `s`'s length as a file name's is counted here: UTF-16 units on Windows, else bytes.
+fn units(s: &str) -> usize {
+    match os::WINDOWS {
+        true => s.encode_utf16().count(),
+        false => s.len(),
+    }
+}
+
+/// As much of the start of `s` as is within `max` `units`.
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len();
+    while units(&s[..end]) > max {
+        end = s.floor_char_boundary(end - 1);
+    }
+    &s[..end]
 }
 
 /// Whether a message other than `id` still needs `sha`: one in a mailbox, a teammate's not yet
@@ -640,9 +662,9 @@ pub fn resume(d: &Arc<Daemon>) {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::fs::Permissions;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    #[cfg(windows)] // its runners may make links
+    use std::os::windows::fs::symlink_file as symlink;
 
     fn setup() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
@@ -734,7 +756,6 @@ mod tests {
         assert_eq!(FileRef::parse(&format!("{}::x", "a".repeat(64))), None);
     }
 
-    #[cfg(unix)] // windows: task 13
     #[test]
     fn stage_copies_hashes_and_refuses_big_or_non_regular_files() {
         let (d, _s) = setup();
@@ -748,16 +769,22 @@ mod tests {
         assert_eq!((f.size, f.name.as_str()), (5, "notes.txt"));
         let stored = dir(state).join(&f.sha256);
         assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&stored), 0o600);
-        assert_eq!(mode(&dir(state)), 0o700);
+        #[cfg(unix)]
+        {
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&stored), 0o600);
+            assert_eq!(mode(&dir(state)), 0o700);
+        }
+        for p in [&stored, &dir(state)] {
+            assert!(os::files::is_private(p).unwrap(), "{p:?}");
+        }
         assert_eq!(
             stage(state, &src, Some("shown.md")).unwrap().name,
             "shown.md"
         );
         assert!(stage(state, &src, Some("../up")).is_err());
         let link = state.join("link");
-        std::os::unix::fs::symlink(&src, &link).unwrap();
+        symlink(&src, &link).unwrap();
         assert!(stage(state, &link, None).is_err());
         assert!(stage(state, state, None).is_err(), "a directory");
         assert!(stage(state, &state.join("missing"), None).is_err());
@@ -920,7 +947,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)] // windows: task 13
     #[test]
     fn a_failed_file_keeps_its_store_path_and_every_store_copy() {
         let (d, s) = setup();
@@ -929,7 +955,15 @@ mod tests {
         let ok = stage(state, &src_with(state, "ok.txt", b"ok"), None).unwrap();
         let bad = stage(state, &src_with(state, "bad.txt", b"bad"), None).unwrap();
         let unreadable = dir(state).join(&bad.sha256);
-        std::fs::set_permissions(&unreadable, Permissions::from_mode(0o000)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Held by a program that shares it with nobody.
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut o = OpenOptions::new();
+            o.read(true).share_mode(0).open(&unreadable).unwrap()
+        };
         let m = put(&s, "m1", "aaaaaaaaaaaa/spark", &[&ok, &bad], 1);
         let v = hand_over(&s, state, &m, Some(out.path())).unwrap();
         assert_eq!(v[0]["path"], out.path().join("ok.txt").to_str().unwrap());
@@ -957,7 +991,7 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"x");
     }
 
-    #[cfg(unix)] // windows: task 13
+    #[cfg(unix)] // unix only: there are no FIFOs on Windows
     #[test]
     fn opening_a_fifo_never_hangs() {
         let d = tempfile::tempdir().unwrap();
@@ -973,7 +1007,6 @@ mod tests {
         assert_eq!(got, Ok(Some(false)), "opened at once, and not a file");
     }
 
-    #[cfg(unix)] // windows: task 13
     #[test]
     fn hand_over_never_writes_through_a_symlink() {
         let (d, s) = setup();
@@ -981,7 +1014,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let victim = state.join("victim");
         std::fs::write(&victim, b"keep").unwrap();
-        std::os::unix::fs::symlink(&victim, out.path().join("x.txt")).unwrap();
+        symlink(&victim, out.path().join("x.txt")).unwrap();
         let f = stage(state, &src_with(state, "x.txt", b"x"), None).unwrap();
         let m = put(&s, "m1", "aaaaaaaaaaaa/spark", &[&f], 1);
         let v = hand_over(&s, state, &m, Some(out.path())).unwrap();
@@ -989,7 +1022,154 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 
-    #[cfg(unix)] // windows: task 13
+    /// A message whose files are called `names`, each of them holding its own name, handed over
+    /// into `out`: the names they got there.
+    fn handed(out: &Path, names: &[&str]) -> Vec<String> {
+        let (d, s) = setup();
+        let state = d.path();
+        let staged = |n: &&str| {
+            let src = src_with(state, "src", n.as_bytes());
+            stage(state, &src, Some(n)).unwrap()
+        };
+        let files: Vec<FileRef> = names.iter().map(staged).collect();
+        let refs: Vec<&FileRef> = files.iter().collect();
+        let m = put(&s, "m1", "aaaaaaaaaaaa/spark", &refs, 1);
+        let v = hand_over(&s, state, &m, Some(out)).unwrap();
+        let written = |(v, sent): (&Value, &&str)| {
+            assert_eq!(v["name"], *sent, "the sender's name is shown");
+            let p = Path::new(v["path"].as_str().unwrap());
+            assert_eq!(p.parent(), Some(out), "{v}");
+            assert_eq!(std::fs::read(p).unwrap(), sent.as_bytes(), "{v}");
+            p.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        let got: Vec<String> = v.iter().zip(names).map(written).collect();
+        // Those files and no others: nothing went to a stream, a device or another folder.
+        let there = std::fs::read_dir(out).unwrap();
+        let mut there: Vec<String> = there
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let mut sorted = got.clone();
+        there.sort();
+        sorted.sort();
+        assert_eq!(there, sorted);
+        got
+    }
+
+    /// Also on a disk that keeps no extended attributes or streams (FAT).
+    #[test]
+    fn a_disk_without_streams_still_gets_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let stored = src_with(d.path(), "stored", b"x");
+        let cannot = |_: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        let dest = deliver(&stored, d.path(), "x.txt", cannot).unwrap();
+        assert_eq!(dest, d.path().join("x.txt"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_only_windows_refuses_is_kept() {
+        let out = tempfile::tempdir().unwrap();
+        let names = ["a:b.txt", "NUL", r"a\b", "x. .", "q?"];
+        assert_eq!(handed(out.path(), &names), names);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_message_still_shows_the_senders_name() {
+        let out = tempfile::tempdir().unwrap();
+        let sent = [
+            "x.txt:evil.exe",
+            "NUL.txt",
+            r"a\..\x.bat",
+            "run.exe. .",
+            "é🎉",
+        ];
+        let got = handed(out.path(), &sent);
+        assert_eq!(
+            got,
+            ["x.txt_evil.exe", "_NUL.txt", "a_.._x.bat", "run.exe", "é🎉"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_names_that_clean_to_one_do_not_collide() {
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(handed(out.path(), &["a:b", "a?b"]), ["a_b", "a_b (2)"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_alone_is_a_collision() {
+        let out = tempfile::tempdir().unwrap();
+        let got = handed(out.path(), &["A.txt", "a.txt", "É.txt", "é.txt"]);
+        assert_eq!(got, ["A.txt", "a (2).txt", "É.txt", "é (2).txt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_name_is_cut_by_its_characters() {
+        let out = tempfile::tempdir().unwrap();
+        // 252 bytes, 84 characters: far from full.
+        let name = format!("{}.txt", "語".repeat(82));
+        let numbered = format!("{} (2).txt", "語".repeat(82));
+        std::fs::write(out.path().join(&name), "mine").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let stored = src_with(d.path(), "stored", b"x");
+        let dest = deliver(&stored, out.path(), &name, |_| Ok(())).unwrap();
+        assert_eq!(dest, out.path().join(numbered));
+        // A device's name as long as a name may be.
+        let name = format!("NUL.{}.txt", "a".repeat(247));
+        for _ in 0..2 {
+            let dest = deliver(&stored, out.path(), &name, os::files::mark_downloaded).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"x");
+            let got = dest.file_name().unwrap().to_str().unwrap();
+            assert!(got.len() == 255 && got.ends_with(".txt"), "{got}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_received_file_is_marked_downloaded() {
+        let out = tempfile::tempdir().unwrap();
+        handed(out.path(), &["run.exe"]);
+        let p = out.path().join("run.exe");
+        let mark = format!("{}:Zone.Identifier", p.display());
+        assert_eq!(
+            std::fs::read(mark).unwrap(),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            b"run.exe",
+            "its bytes are its own"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delivery_never_goes_through_a_junction_or_link() {
+        let (d, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (folder, gone) = (d.path().join("folder"), d.path().join("gone"));
+        std::fs::create_dir(&folder).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&out.path().join("j.txt"), &folder])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        // A link to nothing yet: writing through it would make its target.
+        symlink(&gone, out.path().join("l.txt")).unwrap();
+        let stored = src_with(d.path(), "stored", b"x");
+        for (name, got) in [("j.txt", "j (2).txt"), ("l.txt", "l (2).txt")] {
+            let dest = deliver(&stored, out.path(), name, os::files::mark_downloaded).unwrap();
+            assert_eq!(dest, out.path().join(got));
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert!(!gone.exists());
+    }
+
     #[test]
     fn gc_keeps_referenced_and_young_files() {
         let (d, s) = setup();
@@ -1005,12 +1185,9 @@ mod tests {
         let tmp = dir(state).join("x.tmp");
         std::fs::write(&tmp, b"t").unwrap();
         let two_hours_ago = |p: &Path| {
-            let t = libc::timeval {
-                tv_sec: (now - 7_200) as libc::time_t,
-                tv_usec: 0,
-            };
-            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
-            assert_eq!(unsafe { libc::utimes(c.as_ptr(), [t, t].as_ptr()) }, 0);
+            let t = std::time::UNIX_EPOCH + Duration::from_secs(now as u64 - 7_200);
+            let f = OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(t).unwrap();
         };
         for f in [&kept, &old, &waiting] {
             two_hours_ago(&dir(state).join(&f.sha256));
@@ -1083,7 +1260,6 @@ mod tests {
 
     const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
-    #[cfg(unix)] // windows: task 13
     #[tokio::test]
     async fn receive_into_resumes_from_the_part_and_checks_the_hash() {
         let (d, _s) = setup();
@@ -1093,8 +1269,12 @@ mod tests {
         receive_into(&b"lo"[..], &part, 5, HELLO_SHA).await.unwrap();
         let stored = dir(state).join(HELLO_SHA);
         assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
-        let mode = std::fs::metadata(&stored).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&stored).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(os::files::is_private(&stored).unwrap());
         assert!(!part.exists());
         std::fs::remove_file(&stored).unwrap();
         std::fs::write(&part2, b"hel").unwrap();
@@ -1104,7 +1284,6 @@ mod tests {
         assert!(!part2.exists() && !stored.exists());
     }
 
-    #[cfg(unix)] // windows: task 13
     #[tokio::test]
     async fn receive_into_keeps_a_cut_part_and_reads_no_more_than_the_size() {
         let (d, _s) = setup();
@@ -1122,7 +1301,7 @@ mod tests {
         // Never through a symlink.
         let victim = d.path().join("victim");
         std::fs::write(&victim, b"").unwrap();
-        std::os::unix::fs::symlink(&victim, &part).unwrap();
+        symlink(&victim, &part).unwrap();
         assert!(receive_into(&b"hello"[..], &part, 5, HELLO_SHA)
             .await
             .is_err());

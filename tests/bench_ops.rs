@@ -1,5 +1,4 @@
 //! The benchmark-only daemon ops (`--features bench`): dated turns, and recall as of a moment.
-#![cfg(unix)] // windows: task 12
 #![cfg(feature = "bench")]
 
 use serde_json::{json, Value};

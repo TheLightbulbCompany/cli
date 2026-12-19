@@ -1,5 +1,4 @@
 //! Local capture: sessions and tool calls the hooks send to the daemon, which writes them.
-#![cfg(unix)] // windows: task 12
 
 mod common;
 
@@ -43,7 +42,7 @@ fn row() -> capture::SessionRow {
 impl Env {
     /// A folder under this env's HOME (resolved, as a hook reports it).
     fn folder(&self, rel: &str) -> PathBuf {
-        let p = self.home.path().canonicalize().unwrap().join(rel);
+        let p = os::resolve(self.home.path()).unwrap().join(rel);
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -270,7 +269,8 @@ fn hidden_folder_is_not_captured() {
     let (_d, s) = store();
     // Only the first folder below HOME counts: `~/.config` is skipped, a repo's own dot
     // folders (Claude Code's worktrees) are captured.
-    let home = std::env::var("HOME").unwrap();
+    let home = os::home_dir().unwrap();
+    let home = home.to_str().unwrap();
     assert!(capture::hidden_folder(&format!("{home}/.config/x")));
     assert!(capture::hidden_folder(&format!("{home}/.cache")));
     assert!(!capture::hidden_folder(&format!(
@@ -381,7 +381,12 @@ fn test_capture_write_failure_is_silent() {
     // A hook run where not even the daemon can start still exits 0 with nothing on stdout.
     let e = Env::new();
     let long = e.home.path().join("a".repeat(120));
-    std::fs::create_dir_all(&long).unwrap();
+    // Too long for a Unix socket; on Windows, where a daemon would start there, a file.
+    if cfg!(windows) {
+        std::fs::write(&long, "").unwrap();
+    } else {
+        std::fs::create_dir_all(&long).unwrap();
+    }
     let me = os::process(std::process::id()).unwrap();
     for (arg, event) in [
         ("post-tool-use", "PostToolUse"),
@@ -524,7 +529,8 @@ fn an_oversized_transcript_yields_null_tokens() {
     std::fs::write(&bad, bytes).unwrap();
     assert_eq!(capture::transcript_tokens(bad.to_str().unwrap()), None);
     // Not a regular file.
-    assert_eq!(capture::transcript_tokens("/dev/null"), None);
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    assert_eq!(capture::transcript_tokens(null), None);
 }
 
 #[test]

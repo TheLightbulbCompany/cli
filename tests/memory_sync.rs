@@ -1,7 +1,6 @@
 //! Memory entries replicate between members behind a `hello` capability: heads, paged frames,
 //! the `me` scope and a removed member. Real daemons; a member played by the test where it
 //! needs to see frames.
-#![cfg(unix)] // windows: task 12
 
 use lightbulb::daemon::net_ops;
 use lightbulb::memory::{self, Entry, Kind, Op, Scope, Source};
@@ -410,7 +409,7 @@ async fn instance_sync_off_blocks_memory_but_keeps_mail() {
     });
     a.ask(json!({"id": 1, "op": "shutdown"}));
     until(10, "A stops before profile switch", || {
-        std::os::unix::net::UnixStream::connect(a.state.path().join("sock")).is_err()
+        common::connect(&a).is_err()
     });
     a.daemon(false, "memory_sync = false", &[common::peers(&[&b])]);
     until(10, "off instance reconnects", || {

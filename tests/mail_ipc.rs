@@ -1,20 +1,17 @@
-#![cfg(unix)] // windows: task 12
-
+use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{daemon, os, paths};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 
 /// `dir`'s `config.toml`: network workers on (assignments are `unsupported` without).
 fn workers_on(dir: &tempfile::TempDir) {
     std::fs::write(dir.path().join("config.toml"), "network_workers = true\n").unwrap();
 }
 
-async fn connect(sock: &std::path::Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
+async fn connect(sock: &std::path::Path) -> (Lines<BufReader<ReadHalf>>, WriteHalf) {
     for _ in 0..50 {
-        if let Ok(s) = UnixStream::connect(sock).await {
-            let (r, w) = s.into_split();
+        if let Ok(s) = ipc::connect(sock).await {
+            let (r, w) = ipc::split(s);
             return (BufReader::new(r).lines(), w);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -22,11 +19,7 @@ async fn connect(sock: &std::path::Path) -> (Lines<BufReader<OwnedReadHalf>>, Ow
     panic!("daemon socket never came up");
 }
 
-async fn call(
-    l: &mut Lines<BufReader<OwnedReadHalf>>,
-    w: &mut OwnedWriteHalf,
-    req: Value,
-) -> Value {
+async fn call(l: &mut Lines<BufReader<ReadHalf>>, w: &mut WriteHalf, req: Value) -> Value {
     w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     serde_json::from_str(&l.next_line().await.unwrap().unwrap()).unwrap()
 }
@@ -467,8 +460,8 @@ async fn an_assignment_is_delivered_with_its_fields_and_its_reply_is_its_result(
 async fn lapsed_assignment(
     dir: &tempfile::TempDir,
 ) -> (
-    Lines<BufReader<OwnedReadHalf>>,
-    OwnedWriteHalf,
+    Lines<BufReader<ReadHalf>>,
+    WriteHalf,
     String,
     String,
     String,
@@ -585,8 +578,8 @@ async fn an_assign_to_my_own_new_claude_is_stored_and_a_cancel_reaches_the_worke
     std::fs::write(
         dir.path().join("config.toml"),
         format!(
-            "lan = false\nnetwork_workers = true\nworkers_offer = \"claude\"\nworkers_folder = \"{}\"\n",
-            work.display()
+            "lan = false\nnetwork_workers = true\nworkers_offer = \"claude\"\nworkers_folder = {:?}\n",
+            work
         ),
     )
     .unwrap();

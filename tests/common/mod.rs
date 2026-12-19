@@ -289,14 +289,71 @@ pub fn kill_9(pid: u32) {
     assert!(c.status().unwrap().success());
 }
 
-/// A program that does nothing for 30 s.
+/// A program that does nothing for 100 s.
 pub fn sleeper() -> Command {
     let mut c = Command::new(if cfg!(windows) { "ping" } else { "/bin/sleep" });
     match cfg!(windows) {
-        true => c.args(["-n", "31", "127.0.0.1"]),
-        false => c.arg("30"),
+        true => c.args(["-n", "101", "127.0.0.1"]),
+        false => c.arg("100"),
     };
     c
+}
+
+/// A stand-in `claude` in `dir`, in place of the one there: a script whose lines `sh` and `cmd`
+/// read alike (`PRINT` names the one program that differs).
+pub fn fake_claude(dir: &std::path::Path, lines: &str) {
+    let tmp = dir.join("claude.new");
+    if cfg!(windows) {
+        let lines = lines.replace('\n', "\r\n");
+        std::fs::write(&tmp, format!("@echo off\r\n{lines}\r\n")).unwrap();
+    } else {
+        std::fs::write(&tmp, format!("#!/bin/sh\n{lines}\n")).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let name = if cfg!(windows) {
+        "claude.cmd"
+    } else {
+        "claude"
+    };
+    // Waits for a `cmd` that still reads the old one.
+    lightbulb::os::files::rename(&tmp, &dir.join(name)).unwrap();
+}
+
+/// Prints a file, in a `fake_claude`.
+pub const PRINT: &str = if cfg!(windows) { "type" } else { "cat" };
+
+/// `PATH` with `dir` first and only the system's own programs after it.
+pub fn path_with(dir: &std::path::Path) -> String {
+    match std::env::var("SystemRoot") {
+        Ok(root) if cfg!(windows) => format!("{};{root}\\System32", dir.display()),
+        _ => format!("{}:/usr/bin:/bin", dir.display()),
+    }
+}
+
+/// `link` as another name for the folder `target`: a junction on Windows, where a symbolic link
+/// needs a privilege.
+pub fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "mklink", "/J"]).arg(link).arg(target);
+        assert!(c.stdout(Stdio::null()).status().unwrap().success());
+    }
+}
+
+/// The line a person pastes to run `command` in `cwd`, in the shell of this system.
+pub fn in_folder(cwd: &str, command: &str) -> String {
+    if cfg!(windows) {
+        format!("Set-Location -LiteralPath '{cwd}'; {command}")
+    } else {
+        format!("cd '{cwd}' && {command}")
+    }
 }
 
 /// Windows' `detached`: these helpers are the test binary itself, run as another process. `run`
