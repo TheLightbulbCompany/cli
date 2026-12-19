@@ -3,7 +3,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use windows_spike::{short_path, unique};
+use windows_spike::unique;
 
 const JSON: &str = r#"{"a":"é"}"#;
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
@@ -186,31 +186,6 @@ fn s8_what_powershell_pipes() {
     }
 }
 
-#[test]
-fn s8_characters_in_the_path() {
-    // Prints only; Task 17's list of refused characters comes from here.
-    let root = format!(r"C:\tmp\{}", unique());
-    for c in "&^%$()`!,;=[]{}+~#@'é’”".chars() {
-        for dir in [format!(r"{root}\a{c}b"), format!(r"{root}\a {c}b")] {
-            let exe = echo_in(&dir);
-            let line = format!("cmd /d /c \"{}\" hook x y", exe.display());
-            let broken: Vec<&str> = [WAYS[0], WAYS[1], WAYS[3], WAYS[5], WAYS[8]]
-                .into_iter()
-                .filter(|w| run(w, &line, JSON.as_bytes()).0 != want())
-                .collect();
-            println!(
-                "S8: path {:?}: {}",
-                &dir[root.len()..],
-                if broken.is_empty() {
-                    "right everywhere".into()
-                } else {
-                    format!("broken in {broken:?}")
-                }
-            );
-        }
-    }
-}
-
 /// Forward slashes, and quotes only around a folder that needs them: `C:/Users/"Ana O'Neil"/x.exe`.
 fn parts_quoted(path: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || ".-_~:".contains(c);
@@ -239,20 +214,10 @@ fn s8_a_line_every_shell_takes() {
         r"C:\tmp\two words\and more",
     ] {
         let exe = echo_in(dir).display().to_string();
-        let short = short_path(&exe).replace('\\', "/");
         let line = format!("{} hook x y", parts_quoted(&exe));
         let bad = broken(&line);
         println!("S8: `{line}`: broken in {bad:?}");
-        println!(
-            "S8: `{short} hook x y`: broken in {:?}",
-            broken(&format!("{short} hook x y"))
-        );
-        // Grok's GROK_SHELL=cmd escapes every quote, so there only a line without any works.
-        assert!(
-            bad.iter()
-                .all(|w| line.contains('"') && w.contains("GROK_SHELL")),
-            "{bad:?}"
-        );
+        assert!(bad.is_empty());
     }
 }
 
@@ -260,17 +225,16 @@ fn s8_a_line_every_shell_takes() {
 fn s8_characters_in_the_line_every_shell_takes() {
     // Prints only; Task 17's list of refused characters comes from here.
     let root = format!(r"C:\tmp\{}", unique());
-    for c in "&^%$()`!,;=[]{}+~#@'\u{2018}\u{2019}\u{201c}\u{201d}".chars() {
+    for c in "&^%$()`!,;=[]{}+~#@'\u{2018}\u{2019}\u{201c}\u{201d}\u{201e}".chars() {
         for dir in [format!(r"{root}\a{c}b"), format!(r"{root}\a {c}b")] {
             let line = format!(
                 "{} hook x y",
                 parts_quoted(&echo_in(&dir).display().to_string())
             );
-            let mut bad = broken(&line);
-            bad.retain(|w| !w.contains("GROK_SHELL"));
             println!(
-                "S8: parts quoted, path {:?}: broken in {bad:?}",
-                &dir[root.len()..]
+                "S8: parts quoted, path {:?}: broken in {:?}",
+                &dir[root.len()..],
+                broken(&line)
             );
         }
     }

@@ -205,16 +205,6 @@ pub fn desktop() -> String {
     }
 }
 
-/// The 8.3 form of a path, or the path itself where the disk keeps none.
-pub fn short_path(p: &str) -> String {
-    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
-    let mut buf = [0u16; 1024];
-    // SAFETY: a NUL-terminated string and a buffer with its length.
-    let n = unsafe { GetShortPathNameW(wide(p).as_ptr(), buf.as_mut_ptr(), 1024) };
-    assert!(n > 0, "{}", io::Error::last_os_error());
-    unwide(&buf)
-}
-
 /// Makes one more instance of a pipe, to see whether somebody else can join the name.
 pub fn add_instance(name: &str) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;

@@ -26,7 +26,6 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a[..] {
         ["sleep", secs] => std::thread::sleep(Duration::from_secs(secs.parse().unwrap())),
-        ["exe"] => println!("{}", exe.display()),
         ["version"] => println!("{}", exe.file_name().unwrap().display()),
         ["desktop", file] => std::fs::write(file, desktop()).unwrap(),
         ["read", file] => {
