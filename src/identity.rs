@@ -2,7 +2,7 @@
 //! carries. On macOS the key is a Keychain item (`KEYCHAIN_SERVICE`); on Linux it is the 0600
 //! file `identity.key`.
 
-use crate::Result;
+use crate::{os, Result};
 use data_encoding::{Encoding, Specification, BASE64URL_NOPAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 #[cfg(target_os = "macos")]
@@ -127,15 +127,15 @@ fn file_key(dir: &Path, create: bool) -> Result<Option<SigningKey>> {
     let path = dir.join("identity.key");
     match fs::read(&path) {
         Ok(bytes) => Ok(Some(SigningKey::from_bytes(
-            &bytes
+            &os::unseal(&bytes)?
                 .try_into()
                 .map_err(|_| "identity.key is not 32 bytes")?,
         ))),
         Err(e) if e.kind() == ErrorKind::NotFound && create => {
             let tmp = dir.join("identity.key.tmp");
             let key = SigningKey::generate(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng));
-            crate::setup::create_with(&tmp, &key.to_bytes(), 0o600)?;
-            fs::rename(&tmp, &path)?;
+            crate::setup::create_with(&tmp, &os::seal(&key.to_bytes())?, 0o600)?;
+            os::files::rename(&tmp, &path)?;
             Ok(Some(key))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),

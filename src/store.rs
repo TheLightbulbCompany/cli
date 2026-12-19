@@ -437,7 +437,7 @@ impl Store {
         self.conn.execute("VACUUM INTO ?1", [to])?;
         // Mail bodies: the person's own, like the state dir.
         crate::os::files::make_private(&tmp)?;
-        std::fs::rename(&tmp, path)?;
+        crate::os::files::rename(&tmp, path)?;
         Ok(())
     }
 

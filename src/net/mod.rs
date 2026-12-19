@@ -1661,7 +1661,10 @@ fn lan_probe() -> &'static str {
 /// mDNS cannot. A wrong or stale address costs one failed path, nothing more: iroh checks the
 /// member key on every connection.
 mod local {
-    use crate::os::{files::private, same_computer_dir as dir};
+    use crate::os::{
+        files::{private, rename},
+        same_computer_dir as dir,
+    };
     use std::net::SocketAddr;
 
     /// `127.0.0.1:<port> <pid>`, mode 0600, written beside it and renamed into place, so a
@@ -1677,7 +1680,7 @@ mod local {
         options.write(true).create(true).truncate(true);
         let f = private(&mut options).open(&tmp);
         let written = f.and_then(|mut f| write!(f, "127.0.0.1:{port} {pid}"));
-        if written.is_err() || std::fs::rename(&tmp, d.join(key)).is_err() {
+        if written.is_err() || rename(&tmp, &d.join(key)).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }

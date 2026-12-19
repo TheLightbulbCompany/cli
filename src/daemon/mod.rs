@@ -171,7 +171,7 @@ pub(crate) fn current(daemon: &Daemon) -> Option<Vec<Listed>> {
 
 /// `current`, with the unix second that read began.
 pub(crate) fn current_at(daemon: &Daemon) -> Option<(Vec<Listed>, i64)> {
-    if dirs::home_dir().as_ref() != Some(&daemon.claude_home) {
+    if os::home_dir().as_ref() != Some(&daemon.claude_home) {
         return None;
     }
     // A debug build (a test) never runs a `claude` it was not told to: never the person's real one.
@@ -459,7 +459,7 @@ async fn boot(dir: &Path, config: Config) -> Result<(Arc<Daemon>, net::Net)> {
         .then(|| std::env::var_os("LIGHTBULB_CONNECT_CLAUDE_HOME"))
         .flatten())
     .map(PathBuf::from)
-    .or_else(dirs::home_dir)
+    .or_else(os::home_dir)
     .ok_or("no home directory")?;
     let daemon = Arc::new(Daemon {
         dir: dir.to_path_buf(),
@@ -571,7 +571,7 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
     let launchd = cfg!(target_os = "macos")
         && cli::use_launchctl()
         && std::env::var_os(paths::HOME_ENV).is_none()
-        && dirs::home_dir().is_some_and(|h| cli::plist_path(&h).exists());
+        && os::home_dir().is_some_and(|h| cli::plist_path(&h).exists());
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
     if launchd && cli::kickstart() {
         let deadline = Instant::now() + wait;
@@ -595,7 +595,7 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
 /// during an upgrade would otherwise start an old daemon, which then holds the lock against
 /// the new one. A side-by-side state dir (`LIGHTBULB_CONNECT_HOME`) runs the caller's.
 fn daemon_exe() -> Result<PathBuf> {
-    let canonical = dirs::home_dir()
+    let canonical = os::home_dir()
         .filter(|_| std::env::var_os(paths::HOME_ENV).is_none())
         .map(|h| cli::canonical(&h))
         .filter(|p| p.exists());

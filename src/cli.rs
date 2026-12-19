@@ -35,7 +35,7 @@ pub(crate) fn test_env(name: &str) -> Option<std::ffi::OsString> {
 }
 
 pub fn home() -> Result<PathBuf> {
-    dirs::home_dir().ok_or_else(|| "no home directory".into())
+    os::home_dir().ok_or_else(|| "no home directory".into())
 }
 
 pub fn canonical(home: &Path) -> PathBuf {
@@ -1761,9 +1761,9 @@ pub fn refresh_setup(dir: &Path) {
 fn is_installed_exe(home: &Path) -> bool {
     std::env::var_os(paths::HOME_ENV).is_none()
         && std::env::current_exe()
-            .and_then(|e| e.canonicalize())
+            .and_then(|e| os::resolve(&e))
             .ok()
-            .zip(canonical(home).canonicalize().ok())
+            .zip(os::resolve(&canonical(home)).ok())
             .is_some_and(|(a, b)| a == b)
 }
 
@@ -1909,7 +1909,7 @@ fn relink(path: &Path, target: &Path) -> Result<()> {
     let tmp = path.with_extension("lightbulb-tmp");
     let _ = fs::remove_file(&tmp);
     os::files::symlink(target, &tmp)?;
-    Ok(fs::rename(&tmp, path)?)
+    Ok(os::files::rename(&tmp, path)?)
 }
 
 fn launchctl(args: &[&str]) -> bool {
@@ -1990,7 +1990,7 @@ fn plist(exe: &Path, log: &Path) -> String {
 /// `true`: a newer installed copy was kept (no_downgrade), so it, not this binary, should wire.
 pub fn install_running(home: &Path, no_downgrade: bool) -> Result<bool> {
     use std::io::IsTerminal;
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = os::resolve(&std::env::current_exe()?)?;
     let kept = if no_downgrade {
         installed_version(&canonical(home))?
     } else {

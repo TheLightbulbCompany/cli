@@ -339,7 +339,7 @@ fn child_path(program: &str) -> std::ffi::OsString {
     let dirs = own
         .into_iter()
         .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
-        .chain(dirs::home_dir().map(|h| h.join(".local/bin")))
+        .chain(crate::os::home_dir().map(|h| h.join(".local/bin")))
         .chain(std::env::split_paths(&inherited))
         .filter(|d| !d.as_os_str().is_empty());
     std::env::join_paths(dirs).unwrap_or_default()

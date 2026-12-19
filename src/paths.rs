@@ -11,9 +11,10 @@ pub const MODEL: &str = "model";
 pub fn state_path() -> PathBuf {
     match std::env::var_os(HOME_ENV) {
         Some(d) => PathBuf::from(d),
-        None => dirs::home_dir()
+        None => os::home_dir()
             .expect("no home directory")
-            .join(".lightbulb/connect"),
+            .join(".lightbulb")
+            .join("connect"),
     }
 }
 

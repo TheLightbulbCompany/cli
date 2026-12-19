@@ -2,39 +2,101 @@
 
 use super::unsupported;
 use std::borrow::Cow;
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Path, Prefix};
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    LocalFree, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+    GetTokenInformation, SetTokenInformation, TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACL,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, GetFileInformationByHandle, GetFileType, ReOpenFile,
+    BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// The computer's own account (the services that index, back up and scan files).
+const SYSTEM: &str = "S-1-5-18";
 
 /// Creates `p` (and its parents) for this user only; one that exists is narrowed.
-// windows: task 6
-pub fn private_dir(_p: &Path) -> io::Result<()> {
-    unsupported()
+pub fn private_dir(p: &Path) -> io::Result<()> {
+    let p = std::path::absolute(p)?;
+    let missing: Vec<&Path> = p.ancestors().take_while(|a| !a.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        match new_private_dir(dir) {
+            // Another process made it meanwhile: `p` itself is narrowed below.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            r => r?,
+        }
+    }
+    if !p.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    own_what_we_create();
+    make_private(&p)
 }
 
 /// Creates the folder `p` for this user only; one that exists is an error, and its parent must
 /// be there.
-// windows: task 6
-pub fn new_private_dir(_p: &Path) -> io::Result<()> {
-    unsupported()
+pub fn new_private_dir(p: &Path) -> io::Result<()> {
+    own_what_we_create();
+    let sd = private_to_us(true)?;
+    let attributes = sd.attributes();
+    let name = wide(p)?;
+    // SAFETY: a NUL-terminated path, and a descriptor that lives across the call.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A disk that keeps no access list (FAT) ignores the one above: that is found here.
+    make_private(p)
 }
 
-/// Makes `p` (a folder or a file) this user's only.
-// windows: task 6
-pub fn make_private(_p: &Path) -> io::Result<()> {
-    unsupported()
+/// Makes `p` (a folder or a file) this user's only. A folder's files inherit that from it, also
+/// the ones already there.
+// ponytail: a file already there with entries of its own, not inherited, keeps them; only the
+// folder being open to others before could have made one.
+pub fn make_private(p: &Path) -> io::Result<()> {
+    narrow(|access| open_acl(p, access))
 }
 
 /// `make_private` for an open file.
-// windows: task 6
-pub fn make_private_open(_f: &File) -> io::Result<()> {
-    unsupported()
+pub fn make_private_open(f: &File) -> io::Result<()> {
+    narrow(|access| {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // SAFETY: a live file handle; the result is checked before it is owned.
+        let h = unsafe { ReOpenFile(f.as_raw_handle(), access, share, 0) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid handle that nothing else closes.
+        Ok(unsafe { OwnedHandle::from_raw_handle(h) }.into())
+    })
 }
 
 /// Whether `p` is this user's only, as `make_private` leaves it.
-// windows: task 6
-pub fn is_private(_p: &Path) -> io::Result<bool> {
-    unsupported()
+pub fn is_private(p: &Path) -> io::Result<bool> {
+    only_ours(&open_acl(p, READ_CONTROL)?)
 }
 
 /// A file `o` creates is this user's only: it inherits that from its folder (`private_dir`).
@@ -42,35 +104,341 @@ pub fn private(o: &mut OpenOptions) -> &mut OpenOptions {
     o
 }
 
-/// `o` follows no link at the path itself and never waits on a pipe or a device (the caller
-/// checks what it opened: `is_plain`).
-// windows: task 6
+/// `o` follows no link at the path itself (the caller checks what it opened: `is_plain`).
+/// Opening a pipe or a device never waits here.
 pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
-    o
+    o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
-/// `o` never waits on a pipe or a device; a link is followed.
-// windows: task 6
+/// `o` never waits on a pipe or a device, as no open here does; a link is followed.
 pub fn no_wait(o: &mut OpenOptions) -> &mut OpenOptions {
     o
 }
 
-/// Whether `f` is a regular file.
-// windows: task 6
-pub fn is_plain(_f: &File) -> io::Result<bool> {
-    unsupported()
+/// Whether `f` is a regular file: on a disk, and neither a folder nor a link.
+pub fn is_plain(f: &File) -> io::Result<bool> {
+    // SAFETY: a live file handle.
+    if unsafe { GetFileType(f.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Ok(false);
+    }
+    let m = f.metadata()?;
+    Ok(m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
 
-/// Moves `from` over `to`, waiting up to 2 s for another program to let go of either.
-// windows: task 6
-pub fn rename(_from: &Path, _to: &Path) -> io::Result<()> {
-    unsupported()
+/// Moves `from` over `to`, waiting up to 2 s for another program (an antivirus, an editor, a
+/// sync client) to let go of either.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let r = std::fs::rename(from, to);
+        let held = r.as_ref().is_err_and(|e| {
+            let code = e.raw_os_error().map(|c| c as u32);
+            matches!(code, Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED))
+        });
+        if !held || Instant::now() >= until {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
-/// An id of the file at `p`: another file there has another id.
-// windows: task 6
-pub fn file_id(_p: &Path) -> io::Result<(u64, u64)> {
-    unsupported()
+/// The (volume, index) of the file at `p`: another file there has another id.
+pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
+    let f = open_acl(p, 0)?;
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a live file handle and one out pointer.
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow);
+    Ok((i.dwVolumeSerialNumber.into(), index))
+}
+
+/// Opens `p` (a file or a folder) for `access` to the object itself, not to what it holds.
+fn open_acl(p: &Path, access: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)
+}
+
+/// `p` for a call that takes a wide string, in the form that may be longer than 260 characters.
+fn wide(p: &Path) -> io::Result<Vec<u16>> {
+    let p = std::path::absolute(p)?;
+    let kind = match p.components().next() {
+        Some(Component::Prefix(x)) => Some(x.kind()),
+        _ => None,
+    };
+    let (prefix, skip) = match kind {
+        Some(Prefix::Disk(_)) => (r"\?\", 0),
+        Some(Prefix::UNC(..)) => (r"\?\UNC\", 2),
+        _ => ("", 0),
+    };
+    let path = p.as_os_str().encode_wide().skip(skip);
+    Ok(prefix.encode_utf16().chain(path).chain([0]).collect())
+}
+
+/// A security descriptor Windows allocated.
+pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Descriptor {
+    pub(super) fn parse(sddl: &str) -> io::Result<Descriptor> {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut sd = null_mut();
+        // SAFETY: a NUL-terminated string and one out pointer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Descriptor(sd))
+    }
+
+    /// For a call that creates something; valid while `self` lives.
+    pub(super) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+
+    /// Its owner and access list, inside `self`.
+    fn parts(&self) -> io::Result<(PSID, *mut ACL)> {
+        let (mut owner, mut acl, mut present, mut defaulted) = (null_mut(), null_mut(), 0, 0);
+        // SAFETY: a valid descriptor and out pointers.
+        let ok = unsafe {
+            GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) != 0
+                && GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted) != 0
+        };
+        match ok {
+            true => Ok((owner, acl)),
+            false => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: Windows allocated it for us to free, once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Full control for this user and the computer's own account, nothing inherited, this user the
+/// owner; what is made inside a `folder` inherits it.
+fn private_to_us(folder: bool) -> io::Result<Descriptor> {
+    let (me, inherit) = (user_sid()?, if folder { "OICI" } else { "" });
+    Descriptor::parse(&format!(
+        "O:{me}D:P(A;{inherit};FA;;;{me})(A;{inherit};FA;;;SY)"
+    ))
+}
+
+/// Makes what `open` opens (for the access it is given) this user's only. Checked after: a disk
+/// that cannot keep an access list is an error, never taken for private.
+fn narrow(open: impl Fn(u32) -> io::Result<File>) -> io::Result<()> {
+    let f = open(READ_CONTROL)?;
+    if only_ours(&f)? {
+        return Ok(());
+    }
+    let sd = private_to_us(f.metadata()?.is_dir())?;
+    let (owner, acl) = sd.parts()?;
+    // The access list first: it gives this user the right to take the ownership.
+    for (access, what, owner, acl) in [
+        (
+            READ_CONTROL | WRITE_DAC,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            acl.cast_const(),
+        ),
+        (WRITE_OWNER, OWNER_SECURITY_INFORMATION, owner, null()),
+    ] {
+        let f = open(access)?;
+        // SAFETY: a live file handle; `owner` and `acl` are null or inside `sd`, which lives
+        // across the call.
+        let e = unsafe {
+            SetSecurityInfo(
+                f.as_raw_handle(),
+                SE_FILE_OBJECT,
+                what,
+                owner,
+                null_mut(),
+                acl,
+                null(),
+            )
+        };
+        if e != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(e as i32));
+        }
+    }
+    match only_ours(&f)? {
+        true => Ok(()),
+        false => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "this disk cannot keep a file private to one user",
+        )),
+    }
+}
+
+/// Whether `f`, opened with `READ_CONTROL`, belongs to this user, and gives this user all and
+/// nobody else but the computer's own account anything. A folder must also pass that on to what
+/// is made inside it, and take nothing from the folder it is in.
+fn only_ours(f: &File) -> io::Result<bool> {
+    let (mut owner, mut acl, mut sd) = (null_mut(), null_mut::<ACL>(), null_mut());
+    // SAFETY: a live file handle and out pointers.
+    let e = unsafe {
+        GetSecurityInfo(
+            f.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if e != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(e as i32));
+    }
+    // `owner` and `acl` point into it.
+    let sd = Descriptor(sd);
+    let me = user_sid()?;
+    // No access list at all lets everyone in.
+    if owner.is_null() || acl.is_null() || sid_text(owner)? != me {
+        return Ok(false);
+    }
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: a valid descriptor and out pointers.
+    if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let folder = f.metadata()?.is_dir();
+    if folder && control & SE_DACL_PROTECTED == 0 {
+        return Ok(false);
+    }
+    let mut mine = false;
+    // SAFETY: not null (above), and inside `sd`.
+    for i in 0..unsafe { (*acl).AceCount } {
+        let mut ace: *mut c_void = null_mut();
+        // SAFETY: a valid access list, an index within it, and one out pointer.
+        if unsafe { GetAce(acl, i.into(), &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ace: *const ACCESS_ALLOWED_ACE = ace.cast();
+        // SAFETY: every entry starts with this header.
+        let header = unsafe { (*ace).Header };
+        // 0 is "allow". Any other kind is not ours.
+        if header.AceType != 0 {
+            return Ok(false);
+        }
+        // SAFETY: an "allow" entry is this struct, its SID starting at `SidStart`.
+        let (mask, sid) = unsafe { ((*ace).Mask, &raw const (*ace).SidStart) };
+        let who = sid_text(sid.cast_mut().cast())?;
+        if who != me && who != SYSTEM {
+            return Ok(false);
+        }
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let flags = u32::from(header.AceFlags) & (inherit | INHERIT_ONLY_ACE);
+        mine |= who == me
+            && mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS
+            && if folder {
+                flags == inherit
+            } else {
+                flags & INHERIT_ONLY_ACE == 0
+            };
+    }
+    Ok(mine)
+}
+
+fn sid_text(sid: PSID) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: a valid SID and one out pointer.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut len = 0;
+    // SAFETY: NUL-terminated, so every read is at or before its end.
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len` characters were just read there.
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    // SAFETY: Windows allocated it for us to free, once.
+    unsafe { LocalFree(text.cast()) };
+    Ok(s)
+}
+
+/// This user's SID (`S-1-5-21-…`): the same in an administrator terminal.
+pub(super) fn user_sid() -> io::Result<&'static str> {
+    static SID: OnceLock<String> = OnceLock::new();
+    if let Some(s) = SID.get() {
+        return Ok(s);
+    }
+    let s = with_user(|_, sid| sid_text(sid))?;
+    Ok(SID.get_or_init(|| s))
+}
+
+/// What this process and the ones it starts create belongs to this user from here on. In an
+/// administrator terminal it would belong to the Administrators group.
+fn own_what_we_create() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Refused: files there belong to the group, and the folder still gives this user all.
+        let _ = with_user(|token, sid| {
+            let owner = TOKEN_OWNER { Owner: sid };
+            // SAFETY: a live token handle, and a struct of the size given.
+            let ok = unsafe {
+                SetTokenInformation(
+                    token,
+                    TokenOwner,
+                    (&raw const owner).cast(),
+                    size_of::<TOKEN_OWNER>() as u32,
+                )
+            };
+            match ok {
+                0 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+    });
+}
+
+/// `f` of this process's token and the SID of the user it is for.
+fn with_user<T>(f: impl FnOnce(HANDLE, PSID) -> io::Result<T>) -> io::Result<T> {
+    let mut token = null_mut();
+    let access = TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
+    // SAFETY: the current process's own pseudo handle, and one out pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a valid handle that nothing else closes.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // Aligned for the struct, with room for it and the longest SID (68 bytes).
+    let mut buf = [0u64; 16];
+    let mut len = 0;
+    // SAFETY: a live token handle; the buffer's size is passed alongside the pointer.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call above filled a TOKEN_USER, whose SID is in `buf` too.
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    f(token.as_raw_handle(), sid)
 }
 
 /// The name a received file called `wire` gets here: one Windows can hold.
@@ -115,4 +483,249 @@ pub fn is_ours(_p: &Path) -> io::Result<bool> {
 // windows: task 14
 pub fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
     unsupported()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os::resolve;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    /// What PowerShell says of `p`: its owner, whether it takes nothing from its folder, and
+    /// its entries.
+    fn acl(p: &Path) -> (String, bool, Vec<String>) {
+        const ASK: &str = "$ErrorActionPreference = 'Stop'; \
+            $sid = [Security.Principal.SecurityIdentifier]; \
+            $a = Get-Acl -LiteralPath $env:LB_PATH; \
+            $a.GetOwner($sid).Value; $a.AreAccessRulesProtected; \
+            $a.GetAccessRules($true, $true, $sid) | % { \
+            \"$($_.IdentityReference.Value) $($_.AccessControlType) $($_.FileSystemRights)\" }";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", ASK])
+            .env("LB_PATH", p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut lines = text.lines().map(|l| l.trim().to_string());
+        let (owner, protected) = (lines.next().unwrap(), lines.next().unwrap());
+        let mut entries: Vec<String> = lines.collect();
+        entries.sort();
+        (owner, protected == "True", entries)
+    }
+
+    /// This user's SID, as Windows' own program says it.
+    fn me() -> String {
+        let out = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.trim().rsplit('"').nth(1).unwrap().into()
+    }
+
+    fn ours() -> Vec<String> {
+        let mut v = vec![
+            format!("{} Allow FullControl", me()),
+            format!("{SYSTEM} Allow FullControl"),
+        ];
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_private_folder_is_only_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("parent").join("state");
+        private_dir(&p).unwrap();
+        for d in [&p, &dir.path().join("parent")] {
+            assert_eq!(acl(d), (me(), true, ours()));
+            assert!(is_private(d).unwrap());
+        }
+        let f = p.join("file");
+        std::fs::write(&f, "x").unwrap();
+        assert!(is_private(&f).unwrap());
+        assert_eq!(acl(&f), (me(), false, ours()));
+        let open = OpenOptions::new().append(true).open(&f).unwrap();
+        make_private_open(&open).unwrap();
+        // Once more, as every start does.
+        private_dir(&p).unwrap();
+        // A file where the folder should be.
+        assert!(private_dir(&f).is_err());
+    }
+
+    /// The runner is an administrator with a full token: what it makes would belong to
+    /// `BUILTIN\Administrators`.
+    #[test]
+    fn an_admin_terminal_leaves_files_owned_by_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state");
+        private_dir(&p).unwrap();
+        let f = p.join("file");
+        std::fs::write(&f, "x").unwrap();
+        for p in [&p, &f] {
+            assert_eq!(acl(p).0, me());
+        }
+    }
+
+    #[test]
+    fn a_folder_others_can_read_is_not_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state");
+        private_dir(&p).unwrap();
+        let grant = |p: &Path| {
+            let out = Command::new("icacls")
+                .arg(p)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        grant(&p);
+        let f = p.join("file");
+        std::fs::write(&f, "x").unwrap();
+        assert!(!is_private(&p).unwrap());
+        assert!(!is_private(&f).unwrap());
+        make_private(&p).unwrap();
+        assert!(is_private(&p).unwrap());
+        // What was inside is repaired with it.
+        assert!(is_private(&f).unwrap());
+        assert_eq!(acl(&f).2, ours());
+        // A file of its own, by path and opened.
+        let out = dir.path().join("out");
+        std::fs::write(&out, "x").unwrap();
+        let everyone = |p: &Path| {
+            let out = Command::new("icacls")
+                .arg(p)
+                .args(["/grant", "*S-1-1-0:R"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(!is_private(p).unwrap());
+        };
+        everyone(&out);
+        make_private(&out).unwrap();
+        assert!(is_private(&out).unwrap());
+        everyone(&out);
+        make_private_open(&File::open(&out).unwrap()).unwrap();
+        assert!(is_private(&out).unwrap());
+    }
+
+    #[test]
+    fn a_rename_waits_for_a_file_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        // Held as a program does that lets nobody delete it.
+        let hold = || {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&to)
+                .unwrap()
+        };
+        let held = hold();
+        let started = Instant::now();
+        assert!(rename(&from, &to).is_err());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(2) && took < Duration::from_secs(4),
+            "{took:?}"
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"new", "nothing is lost");
+        drop(held);
+        let held = hold();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        rename(&from, &to).unwrap();
+        letting_go.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // What is not there is no reason to wait.
+        let started = Instant::now();
+        assert!(rename(&from, &to).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A junction at `link` to the folder `target`; unlike a link it needs no privilege.
+    fn junction(link: &Path, target: &Path) {
+        let out = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    fn resolve_gives_no_verbatim_prefix() {
+        assert_eq!(
+            resolve(Path::new(r"C:\Windows\..\Windows")).unwrap(),
+            PathBuf::from(r"C:\Windows")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::create_dir(&target).unwrap();
+        junction(&link, &target);
+        let resolved = resolve(&link).unwrap();
+        assert_eq!(resolved, resolve(&target).unwrap());
+        assert!(!resolved.to_string_lossy().starts_with(r"\\"));
+    }
+
+    #[test]
+    fn no_follow_refuses_a_link_and_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("file"), "x").unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        std::os::windows::fs::symlink_file(at("file"), at("link")).unwrap();
+        junction(&at("junction"), &at("folder"));
+        let plain = |p: &Path| {
+            no_follow(OpenOptions::new().read(true))
+                .open(p)
+                .and_then(|f| is_plain(&f))
+                .unwrap_or(false)
+        };
+        assert!(plain(&at("file")));
+        for p in ["link", "junction", "folder"] {
+            assert!(!plain(&at(p)), "{p}");
+        }
+        assert!(!plain(Path::new(r"\\.\NUL")));
+        // Followed, the link is the file.
+        let f = no_wait(OpenOptions::new().read(true)).open(at("link"));
+        assert!(is_plain(&f.unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_long_path_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir
+            .path()
+            .join("x".repeat(100))
+            .join("y".repeat(100))
+            .join("z".repeat(100));
+        private_dir(&p).unwrap();
+        assert!(is_private(&p).unwrap());
+        let (f, g) = (p.join("f"), p.join("g"));
+        std::fs::write(&f, "x").unwrap();
+        rename(&f, &g).unwrap();
+        assert_eq!(std::fs::read(&g).unwrap(), b"x");
+        assert!(resolve(&g).unwrap().ends_with("g"));
+    }
+
+    #[test]
+    fn a_replaced_file_has_another_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        let id = file_id(&a).unwrap();
+        assert_eq!(file_id(&a).unwrap(), id);
+        assert_ne!(file_id(&b).unwrap(), id);
+        rename(&b, &a).unwrap();
+        assert_ne!(file_id(&a).unwrap(), id);
+    }
 }

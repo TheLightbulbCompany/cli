@@ -473,13 +473,13 @@ pub(crate) fn write(path: &Path, text: &str, backup: bool, r: &mut AgentReport) 
     if backup && path.exists() {
         backup_once(path)?;
     }
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = crate::os::resolve(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
     let tmp = tmp_path(&target);
     create_with(&tmp, text.as_bytes(), mode_of(&target).unwrap_or(0o600))?;
-    if let Err(e) = fs::rename(&tmp, &target) {
+    if let Err(e) = crate::os::files::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }

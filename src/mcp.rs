@@ -708,8 +708,11 @@ const INSTRUCTIONS: &str = "These tools message the other coding sessions (Claud
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)] // windows: task 6
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
 
     #[test]
     fn always_on_keeps_online_name_rows_only() {
@@ -744,7 +747,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)] // windows: task 6
     #[test]
     fn git_reads_origin_repo_and_branch_also_from_a_linked_worktree() {
         let d = tempfile::tempdir().unwrap();
@@ -775,7 +777,7 @@ mod tests {
         // A symlinked .git is not followed.
         let linked = d.path().join("linked");
         fs::create_dir_all(&linked).unwrap();
-        std::os::unix::fs::symlink(main.join(".git"), linked.join(".git")).unwrap();
+        symlink(main.join(".git"), linked.join(".git")).unwrap();
         assert_eq!(git(linked.to_str().unwrap()), (None, None));
     }
 
@@ -796,7 +798,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // windows: task 6
+    #[cfg(unix)] // there are no FIFOs on Windows
     #[test]
     fn a_fifo_named_head_does_not_block() {
         let d = tempfile::tempdir().unwrap();

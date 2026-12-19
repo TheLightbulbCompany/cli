@@ -148,7 +148,7 @@ pub fn stage(state: &Path, path: &Path, name: Option<&str>) -> Result<FileRef> {
         }
         out.sync_all()?;
         let sha256 = HEXLOWER.encode(&hash.finalize());
-        std::fs::rename(&tmp, d.join(&sha256))?;
+        os::files::rename(&tmp, &d.join(&sha256))?;
         Ok(FileRef { sha256, size, name })
     })();
     if copied.is_err() {
@@ -556,7 +556,7 @@ pub async fn receive_into(
         std::fs::remove_file(part)?;
         return Err(MISMATCH.into());
     }
-    Ok(std::fs::rename(part, part.with_file_name(sha256))?)
+    Ok(os::files::rename(part, &part.with_file_name(sha256))?)
 }
 
 /// Fetches `f` from member `member_key` into the store, going on from the part an earlier try

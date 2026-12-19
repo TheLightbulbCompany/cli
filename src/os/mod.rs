@@ -26,6 +26,8 @@ pub use windows::*;
 compile_error!("Lightbulb builds for macOS, Linux and Windows only");
 
 pub const WINDOWS: bool = cfg!(windows);
+/// Whether this system's disks ignore the case of file names.
+pub const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Process {
