@@ -170,8 +170,8 @@ fn wide(p: &Path) -> io::Result<Vec<u16>> {
         _ => None,
     };
     let (prefix, skip) = match kind {
-        Some(Prefix::Disk(_)) => (r"\?\", 0),
-        Some(Prefix::UNC(..)) => (r"\?\UNC\", 2),
+        Some(Prefix::Disk(_)) => (r"\\?\", 0),
+        Some(Prefix::UNC(..)) => (r"\\?\UNC\", 2),
         _ => ("", 0),
     };
     let path = p.as_os_str().encode_wide().skip(skip);
@@ -532,6 +532,26 @@ mod tests {
         ];
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_wide_path_has_the_long_form() {
+        for (from, to) in [
+            (r"C:\a\b", r"\\?\C:\a\b"),
+            (r"C:/a/../b", r"\\?\C:\b"),
+            (r"\\host\share\a", r"\\?\UNC\host\share\a"),
+            (r"\\?\C:\a", r"\\?\C:\a"),
+            (r"\\?\UNC\host\share\a", r"\\?\UNC\host\share\a"),
+        ] {
+            let got = wide(Path::new(from)).unwrap();
+            assert_eq!(String::from_utf16(&got).unwrap(), format!("{to}\0"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("made");
+        let name = wide(&p).unwrap();
+        // SAFETY: a NUL-terminated path and no attributes.
+        assert_ne!(unsafe { CreateDirectoryW(name.as_ptr(), null()) }, 0);
+        assert!(p.is_dir());
     }
 
     #[test]

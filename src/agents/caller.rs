@@ -446,3 +446,141 @@ mod tests {
         assert_eq!(classify(Path::new(npm)), Some("claude"));
     }
 }
+
+/// Git Bash, which Claude Code uses on Windows: its programs replace each other without `exec`,
+/// so a Windows parent can be gone while the agent above it still runs.
+#[cfg(all(test, windows))]
+mod git_bash {
+    use super::*;
+    use crate::daemon::net_ops::person_only;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const GIT: &str = r"C:\Program Files\Git";
+
+    #[test]
+    #[ignore = "a helper the tests below run as an agent: runs LB_BASH in Git Bash"]
+    fn runs_bash() {
+        let _ = Command::new(format!(r"{GIT}\bin\bash.exe"))
+            .args(["-c", &std::env::var("LB_BASH").unwrap()])
+            .status();
+    }
+
+    #[test]
+    #[ignore = "a helper the tests below run: writes its pid to LB_PID, sleeps"]
+    fn sleeper() {
+        let to = PathBuf::from(std::env::var("LB_PID").unwrap());
+        std::fs::write(to.with_extension("new"), std::process::id().to_string()).unwrap();
+        std::fs::rename(to.with_extension("new"), &to).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// The command line of the ignored test `name` of this binary, for bash.
+    fn helper(name: &str) -> String {
+        let me = std::env::current_exe().unwrap();
+        let me = me.display().to_string().replace('\\', "/");
+        format!("'{me}' --exact agents::caller::git_bash::{name} --ignored --nocapture")
+    }
+
+    /// Starts `c`, which somewhere starts `sleeper`; whether that passes as a person, and its
+    /// whole chain with Git's own table of its processes.
+    fn asked(c: &mut Command, dir: &Path) -> (bool, String) {
+        let file = dir.join("pid");
+        let _ = std::fs::remove_file(&file);
+        let mut top = c.env("LB_PID", &file).spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let pid: u32 = loop {
+            if let Ok(t) = std::fs::read_to_string(&file) {
+                break t.parse().unwrap();
+            }
+            assert!(Instant::now() < until, "{c:?} started no sleeper");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let person = person_only(pid);
+        let mut said = String::new();
+        for step in ancestors_from(pid) {
+            said += &match step {
+                Ok((p, agent)) => format!(
+                    "  {} {} {} agent={agent}\n",
+                    p.pid,
+                    p.executable.display(),
+                    p.birth_micros
+                ),
+                Err(e) => format!("  {e:?}\n"),
+            };
+        }
+        let ps = Command::new(format!(r"{GIT}\usr\bin\ps.exe"))
+            .arg("-a")
+            .output();
+        said += &String::from_utf8_lossy(&ps.unwrap().stdout);
+        for pid in [pid, top.id()] {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
+        top.wait().unwrap();
+        (person, said)
+    }
+
+    /// `asked` of the bash command `line`, run by a program called `name`.
+    fn under(name: &str, line: &str) -> (bool, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(name);
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        std::fs::write(dir.path().join("x.sh"), helper("sleeper") + "\necho end\n").unwrap();
+        let mut c = Command::new(&exe);
+        c.args(["--exact", "agents::caller::git_bash::runs_bash"])
+            .args(["--ignored", "--nocapture"])
+            .env("LB_BASH", line)
+            .current_dir(dir.path());
+        asked(&mut c, dir.path())
+    }
+
+    fn forms() -> Vec<String> {
+        let s = helper("sleeper");
+        vec![
+            s.clone(),
+            format!("eval \"{s}\" < /dev/null && pwd -P"),
+            "bash x.sh".into(),
+            "bash x.sh; echo end".into(),
+            format!("env A=1 {s}"),
+            format!("timeout 10 {s}"),
+            format!("env A=1 timeout 10 bash -c \"{s}; echo end\""),
+            format!("({s}) | cat"),
+            format!("nohup {s}"),
+            format!("exec {s}"),
+        ]
+    }
+
+    #[test]
+    fn an_agent_in_git_bash_is_no_person() {
+        let mut passed = vec![];
+        for line in forms() {
+            let (person, chain) = under("claude.exe", &line);
+            println!("claude.exe: {line}\n person={person}\n{chain}");
+            if person {
+                passed.push(line);
+            }
+        }
+        assert!(passed.is_empty(), "these pass as a person: {passed:#?}");
+    }
+
+    /// The same without an agent above: what the rule costs a person.
+    #[test]
+    fn a_person_in_git_bash() {
+        for line in forms() {
+            let (person, chain) = under("terminal.exe", &line);
+            println!("terminal.exe: {line}\n person={person}\n{chain}");
+        }
+        // Git Bash's own window.
+        let dir = tempfile::tempdir().unwrap();
+        for line in [helper("sleeper"), helper("sleeper") + "; echo end"] {
+            let mut c = Command::new(format!(r"{GIT}\usr\bin\mintty.exe"));
+            c.args(["-e", "/usr/bin/bash", "-l", "-c", &line]);
+            let (person, chain) = asked(&mut c, dir.path());
+            println!("mintty: {line}\n person={person}\n{chain}");
+        }
+        assert!(under("terminal.exe", &helper("sleeper")).0);
+    }
+}

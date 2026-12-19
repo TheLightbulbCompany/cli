@@ -1,7 +1,7 @@
 name: windows
 on:
   push:
-    branches: [prasiddha/windows, prasiddha/windows-release]
+    branches: [prasiddha/windows, prasiddha/windows-release, prasiddha/windows-core]
 permissions:
   contents: read
 jobs:
