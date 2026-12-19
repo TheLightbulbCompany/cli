@@ -268,8 +268,8 @@ fn hand_over(
 /// `[{sha256, name, size, path}]`, and whether every one was delivered into `files_to`. With
 /// `files_to` (an existing directory), each is written to `<files_to>/<name>` (`<stem>
 /// (n).<ext>` while that is taken; never through a symlink), under a name this system can hold,
-/// and marked as downloaded; one that fails keeps the store path. `name` stays the sender's. Without it, `path` is the store copy. A file not here (yet) has
-/// `path` null.
+/// and marked as downloaded; one that fails keeps the store path. `name` stays the sender's.
+/// Without it, `path` is the store copy. A file not here (yet) has `path` null.
 pub fn deliver_all(state: &Path, m: &Message, files_to: Option<&Path>) -> (Vec<Value>, bool) {
     let d = dir(state);
     let mut all = files_to.is_some();
