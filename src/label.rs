@@ -36,6 +36,7 @@ pub fn render_as(roster: &Roster, viewer: &str, from: &str, declared: Option<&st
     };
     let label = match Sender::of(prefix, from) {
         Sender::Terminal => format!("{who}, at the terminal"),
+        Sender::Name(crate::spark::ADDRESS) => format!("{possessive} Spark"),
         Sender::Name(n) => match declared {
             // The presence's text, so it is cut.
             Some(a) => format!("{possessive} {}", shown(a, 64, "agent")),
@@ -163,6 +164,8 @@ mod tests {
             render(&r, a, "ashort/claude-app"),
             "Your claude-app mailbox"
         );
+        assert_eq!(render(&r, a, "bshort/spark"), "aden's Spark (not verified)");
+        assert_eq!(render(&r, a, "ashort/spark"), "Your Spark");
         assert_eq!(
             render(&r, a, "zshort/codex:1"),
             "an unknown member (not verified)"

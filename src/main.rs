@@ -281,7 +281,23 @@ enum Command {
         /// (The automatic setup after an update: keeps the person's model choice.)
         #[arg(long, hide = true)]
         refresh: bool,
+        /// Keep the installed copy when it is newer than this binary (for an app that bundles one).
+        /// Never downloads the memory model or changes that choice.
+        #[arg(long)]
+        no_downgrade: bool,
     },
+    /// The background service: start.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Install this binary (never over a newer one) and run the background service, without
+    /// touching any agent's config. Exit 0 when it runs.
+    Start,
 }
 
 /// Exits with `code` unless it is 0.
@@ -402,13 +418,18 @@ fn run() -> lightbulb::Result<()> {
             verbose,
             no_model,
             refresh,
+            no_downgrade,
         } => exit(cli::setup(
             remove,
             executable,
             server_name,
             verbose,
             (!refresh).then_some(!no_model),
+            no_downgrade,
         )?),
+        Command::Service {
+            command: ServiceCommand::Start,
+        } => exit(cli::service_start()?),
         Command::Hook { agent, event } => {
             let mut stdin = String::new();
             let ran = std::io::stdin()

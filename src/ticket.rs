@@ -2,7 +2,7 @@
 
 use crate::identity::{self, canonical, Identity};
 use crate::roster::{Role, Roster};
-use crate::Result;
+use crate::{label, Result};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,6 +17,8 @@ const COMMAND: &str = "lightbulb join '";
 const REUSABLE_S: i64 = 7 * 86_400;
 const ONCE_S: i64 = 86_400;
 const MAX_MEMBERS: usize = 6;
+/// The longest `inviter_name`, in characters.
+const MAX_NAME: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ticket {
@@ -27,6 +29,10 @@ pub struct Ticket {
     /// `ask` or `open`.
     pub mode: String,
     pub inviter: String,
+    /// The name the inviter goes by in its roster, for a joiner to show (`shown_name`). Not
+    /// signed and never checked: an older build, which drops it, still finds the ticket genuine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inviter_name: Option<String>,
     pub relay_hint: String,
     /// The inviter's direct addresses when it signed (`ip:port`, at most `net::MAX_ADDRS`):
     /// what a joiner dials with no relay and no mDNS. Absent from older tickets.
@@ -95,6 +101,7 @@ pub fn sign(
         secret,
         mode: mode.into(),
         inviter: id.key.clone(),
+        inviter_name: None,
         relay_hint,
         addrs,
         members,
@@ -102,7 +109,18 @@ pub fn sign(
         sig: String::new(),
     };
     t.sig = id.sign(&value(&t));
+    t.inviter_name = roster
+        .members
+        .get(&id.key)
+        .and_then(|m| shown_name(&m.name));
     t
+}
+
+/// `name` as a ticket shows it: no character a dialog cannot show, cut to `MAX_NAME`.
+fn shown_name(name: &str) -> Option<String> {
+    let clean: String = name.chars().filter(|c| label::printable(*c)).collect();
+    let cut: String = clean.trim().chars().take(MAX_NAME).collect();
+    Some(cut.trim_end().to_string()).filter(|n| !n.is_empty())
 }
 
 /// The `link` entry body for `t`; `hashed` is `mint`'s second value.
@@ -140,7 +158,11 @@ pub fn decode(s: &str) -> Result<Ticket> {
 /// Whether `t` is signed by the key it names as its inviter: all a joiner, which has no
 /// roster yet, can check.
 pub fn signed_by_inviter(t: &Ticket) -> bool {
-    identity::verify(&t.inviter, &value(t), &t.sig)
+    let unnamed = Ticket {
+        inviter_name: None,
+        ..t.clone()
+    };
+    identity::verify(&t.inviter, &value(&unnamed), &t.sig)
 }
 
 /// `Ok` when `t` is signed by its inviter, names this team, and names a live link of the
@@ -259,8 +281,53 @@ mod tests {
         let (_, _, r, t) = team("ask", false);
         let mut open = decode(&encode(&t)).unwrap();
         open.mode = "open".into();
-        assert!(!identity::verify(&open.inviter, &value(&open), &open.sig));
+        assert!(!signed_by_inviter(&open));
         assert!(verify(&open, &r).is_err());
+    }
+
+    #[test]
+    fn a_ticket_says_its_inviters_name_and_nothing_trusts_it() {
+        let (_, x, mut r, t) = team("ask", false);
+        assert_eq!(t.inviter_name.as_deref(), Some("x"));
+        // Changed, or gone as an older build's decode leaves it: the ticket is still genuine.
+        for name in [None, Some("Aden".to_string())] {
+            let mut other = t.clone();
+            other.inviter_name = name;
+            let other = decode(&encode(&other)).unwrap();
+            verify(&other, &r).unwrap();
+        }
+        assert!(identity::verify(
+            &x.key,
+            &value(&Ticket {
+                inviter_name: None,
+                ..t.clone()
+            }),
+            &t.sig
+        ));
+
+        let mut named = |name: &str, hints| {
+            r.members.get_mut(&x.key).unwrap().name = name.into();
+            let (id, secret) = (t.ticket_id.clone(), t.secret.clone());
+            sign(&x, &r, id, secret, "ask", t.expires_at, hints)
+        };
+        let none = || (String::new(), vec![]);
+        let got = |t: Ticket| t.inviter_name;
+        assert_eq!(
+            got(named(" A\u{202e}de\nn ", none())).as_deref(),
+            Some("Aden")
+        );
+        assert_eq!(got(named("\u{202e}", none())), None);
+        assert_eq!(got(named(&"é".repeat(64), none())), Some("é".repeat(40)));
+        // The longest one still fits a QR code (2,953 bytes) and the code's answer.
+        let addr = "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:65535".to_string();
+        let hints = (
+            "https://relay.thelightbulb.company/".into(),
+            vec![addr; crate::net::MAX_ADDRS],
+        );
+        let mut long = named(&"\u{1f600}".repeat(64), hints);
+        long.members = vec![x.key.clone(); MAX_MEMBERS];
+        let link = web_link(&encode(&long));
+        assert!(link.len() < 2_953, "{}", link.len());
     }
 
     #[test]

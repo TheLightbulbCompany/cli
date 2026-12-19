@@ -161,7 +161,7 @@ async fn team_relay_from_meta_replaces_the_default() {
     assert_eq!(config.relay.as_deref(), Some(team_relay.as_str()));
     // In effect at once: `relay.get` and a ticket minted right away.
     assert_eq!(got(&a)["source"], "config");
-    let t = a.ask(json!({"id": 1, "op": "team.invite"}));
+    let t = person(&a, json!({"id": 1, "op": "team.invite"}));
     let ticket = lightbulb::ticket::decode(t["ticket"].as_str().unwrap()).unwrap();
     assert_eq!(ticket.relay_hint, canon(&team_relay));
     until(10, "B adopts the team's relay", || {
@@ -172,7 +172,7 @@ async fn team_relay_from_meta_replaces_the_default() {
         b.status()["relay"] == "ok"
     });
     // A teammate's ticket carries the relay in effect.
-    let t = b.ask(json!({"id": 1, "op": "team.invite"}));
+    let t = person(&b, json!({"id": 1, "op": "team.invite"}));
     let ticket = lightbulb::ticket::decode(t["ticket"].as_str().unwrap()).unwrap();
     assert_eq!(ticket.relay_hint, canon(&team_relay));
     // `--local`: the founder's own relay only; the team keeps its relay.
@@ -215,7 +215,7 @@ async fn a_joiner_reaches_the_inviter_through_the_relay_hint_alone() {
         &[("LIGHTBULB_CONNECT_DIALOG", "Allow".into())],
     );
     until(30, "A's relay is up", || a.status()["relay"] == "ok");
-    let r = a.ask(json!({"id": 1, "op": "team.invite"}));
+    let r = person(&a, json!({"id": 1, "op": "team.invite"}));
     let t = r["ticket"].as_str().unwrap().to_string();
     assert_eq!(
         lightbulb::ticket::decode(&t).unwrap().relay_hint,

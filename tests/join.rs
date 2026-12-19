@@ -436,7 +436,8 @@ fn the_dialog_says_what_happens_and_giving_up_is_no() {
     assert!(
         shown.contains(&format!(
             "An agent on this computer asked to join a team, invited by computer {}. Teammates \
-             there will see your sessions' names, folders and status.\nDon't join\nJoin\n",
+             there will see your sessions' names, folders and status, and their Spark can ask \
+             yours to do things.\nDon't join\nJoin\n",
             &inviter[..12]
         )),
         "{shown}"
@@ -481,6 +482,7 @@ fn bad_ticket_at_the_first_member_tries_the_next() {
     let mut t = ticket::decode(&invite(&x, "new")).unwrap();
     // X lists F first.
     t.members = vec![f.identity().key, x.identity().key];
+    t.inviter_name = None; // never part of what is signed
     t.sig = x.identity().sign(&serde_json::to_value(&t).unwrap());
     c.daemon(false, "", &[peers(&[&f, &x])]);
     let r = join(&c, &ticket::encode(&t), "carol");
@@ -488,6 +490,48 @@ fn bad_ticket_at_the_first_member_tries_the_next() {
     assert_eq!(r["team"], "acme");
     assert!(rows(&f).is_empty(), "F refused before storing a request");
     assert_eq!(rows(&x), ["admitted"]);
+}
+
+/// `team.invite {name}` names the inviter while it is alone in its team, and no later.
+#[test]
+fn an_invite_names_its_inviter_while_it_is_alone() {
+    let (a, b) = (Env::new(), Env::new());
+    a.daemon(false, "", &[dialog("Allow")]);
+    b.daemon(false, "", &[peers(&[&a])]);
+    let first = ticket::decode(&invite(&a, "reusable")).unwrap();
+    let named = |name: &str| {
+        person(
+            &a,
+            json!({"id": 1, "op": "team.invite", "mode": "reusable", "name": name}),
+        )
+    };
+    for bad in ["", "  ", "ri\u{202e}ley"] {
+        assert_eq!(named(bad)["reason"], "bad_name", "{bad:?}");
+    }
+    let link = named(" Riley ")["ticket"].as_str().unwrap().to_string();
+    let t = ticket::decode(&link).unwrap();
+    assert_eq!(t.inviter_name.as_deref(), Some("Riley"));
+    assert_eq!(
+        t.ticket_id, first.ticket_id,
+        "an invite already sent still works"
+    );
+    refused(&join(&b, &link, "riley"), admission::NAME_TAKEN);
+    let r = join(&b, &link, "bob");
+    assert_eq!(
+        (&r["state"], &r["team"]),
+        (&json!("admitted"), &json!("Riley")),
+        "{r}"
+    );
+    // With someone else in the team, the name stays.
+    let t = ticket::decode(named("Zed")["ticket"].as_str().unwrap()).unwrap();
+    assert_eq!(t.inviter_name.as_deref(), Some("Riley"));
+    for e in [&a, &b] {
+        let names: Vec<_> = members(e).iter().map(|m| m["name"].clone()).collect();
+        assert!(
+            names.contains(&json!("Riley")) && names.contains(&json!("bob")),
+            "{names:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -637,14 +681,16 @@ fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
 }
 
 /// A fake `osascript` in `dir` that logs every dialog's argv to `log` and answers `Remove` to the
-/// notice that has `marker` in its text; any other dialog waits to be withdrawn.
+/// notice that has `marker` in its text and Invite to an agent's ask to invite; any other
+/// dialog waits to be withdrawn.
 fn notice_osascript(dir: &std::path::Path, marker: &str) -> (&'static str, String) {
     let d = dir.display();
     let p = common::script(
         dir,
         &format!(
             "printf '%s\\n' \"$@\" >>{d}/log\ncase \"$*\" in *'{marker}'*) \
-             echo 'button returned:Remove, gave up:false';; *) exec sleep 600;; esac"
+             echo 'button returned:Remove, gave up:false';; *'wants to invite'*) \
+             echo 'button returned:Invite, gave up:false';; *) exec sleep 600;; esac"
         ),
     );
     ("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT", p.display().to_string())
@@ -684,6 +730,10 @@ async fn an_agents_invite_is_one_time_and_its_use_raises_a_notice_and_remove_rem
     let cand = identity();
     let _p = Played::send(&a, &cand, &admission::request(&cand, &t, "carol", "mbp")).await;
     let log = || std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    // Its person pressed Invite first.
+    let asked = "Your Claude Code wants to invite someone to your team.\nWhoever joins can see \
+                 your sessions and ask your Spark to do things.\nDon't invite\nInvite\n";
+    assert!(log().contains(asked), "{}", log());
     // It names the inviting session by its agent, not its handle ("Your claude-1 mailbox").
     until(30, "the notice names the agent and carol", || {
         log().contains("Your Claude Code invited carol into your network.")
@@ -701,4 +751,94 @@ async fn a_persons_invite_raises_no_notice() {
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
     assert!(!log.contains("invited"), "{log}");
     assert_eq!(members(&a).len(), 2);
+}
+
+#[test]
+fn a_once_invite_from_the_socket_lasts_24h_and_joins_once() {
+    let (a, c1, c2) = (Env::new(), Env::new(), Env::new());
+    a.daemon(false, &computer("mac"), &[dialog("Allow")]);
+    let r = person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let t = ticket::decode(r["ticket"].as_str().unwrap()).unwrap();
+    assert_eq!(r["invite_id"], t.ticket_id, "{r}");
+    let left = r["expires_at"].as_i64().unwrap() - common::now_s();
+    assert!((86_395..=86_405).contains(&left), "{r}");
+    let t = r["ticket"].as_str().unwrap();
+    c1.daemon(false, "", &[peers(&[&a])]);
+    assert_eq!(join(&c1, t, "carol")["state"], "admitted");
+    c2.daemon(false, "", &[peers(&[&a])]);
+    refused(&join(&c2, t, "dave"), "bad_ticket");
+}
+
+#[test]
+fn a_cancelled_invite_cannot_join() {
+    let (a, c) = (Env::new(), Env::new());
+    a.daemon(false, &computer("mac"), &[dialog("Allow")]);
+    let r = person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let id = r["invite_id"].as_str().unwrap();
+    let r2 = person(
+        &a,
+        json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    c.daemon(false, "", &[peers(&[&a])]);
+    refused(
+        &join(&c, r["ticket"].as_str().unwrap(), "carol"),
+        "bad_ticket",
+    );
+    // Gone now: a second cancel and an unknown id are both `not_found`.
+    for id in [id, "nope"] {
+        let r = person(
+            &a,
+            json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+        );
+        assert_eq!(r["error"], "not_found", "{r}");
+    }
+}
+
+#[test]
+fn an_agent_cannot_cancel_an_invite_over_the_socket() {
+    let mut a = Env::new();
+    a.pin = Some(common::this_pin());
+    a.daemon(false, &computer("mac"), &[]);
+    let r = person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let id = r["invite_id"].as_str().unwrap();
+    let r = a.ask(json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}));
+    assert_eq!(r["reason"], "not_a_person", "{r}");
+    // Still open: the person can cancel it.
+    let r = person(
+        &a,
+        json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn team_get_lists_this_computers_live_invites() {
+    let (a, c) = (Env::new(), Env::new());
+    a.daemon(false, &computer("mac"), &[]);
+    c.daemon(false, "", &[peers(&[&a])]);
+    let once = || person(&a, json!({"id": 1, "op": "team.invite", "mode": "once"}));
+    let live = |r: &Value| {
+        let t = a.ask(json!({"id": 1, "op": "team.get"}));
+        t["live_invites"]
+            .as_array()
+            .unwrap()
+            .contains(&r["invite_id"])
+    };
+    let used = once();
+    assert!(live(&used));
+    let joined = join(&c, used["ticket"].as_str().unwrap(), "carol");
+    assert_eq!(joined["state"], "admitted", "{joined}");
+    assert!(!live(&used), "used");
+    // A teammate's own list does not hold it.
+    let cancelled = once();
+    assert!(live(&cancelled));
+    let r = c.ask(json!({"id": 1, "op": "team.get"}));
+    assert_eq!(r["live_invites"], json!([]), "{r}");
+    let id = &cancelled["invite_id"];
+    person(
+        &a,
+        json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+    );
+    assert!(!live(&cancelled), "cancelled");
 }

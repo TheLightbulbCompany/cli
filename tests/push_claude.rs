@@ -87,15 +87,21 @@ async fn start(
     (dir, l, w, key)
 }
 
+/// Another session on the computer `to` is on.
+fn sender(to: &str) -> String {
+    format!("{}/codex:a", to.split('/').next().unwrap())
+}
+
 async fn receipt(
     l: &mut Lines<BufReader<OwnedReadHalf>>,
     w: &mut OwnedWriteHalf,
+    to: &str,
     rid: &str,
 ) -> Value {
     call(
         l,
         w,
-        json!({"id": 9, "op": "receipt", "from": "x/codex:a", "request_id": rid}),
+        json!({"id": 9, "op": "receipt", "from": sender(to), "request_id": rid}),
     )
     .await["receipt"]["state"]
         .clone()
@@ -109,7 +115,7 @@ async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered(
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 3, "op": "send", "from": "x/codex:a",
+        json!({"id": 3, "op": "send", "from": sender(&to),
         "to": to, "text": "hello claude", "request_id": "r1"}),
     )
     .await;
@@ -132,7 +138,7 @@ async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered(
 
     let mut state = Value::Null;
     for _ in 0..50 {
-        state = receipt(&mut l, &mut w, "r1").await;
+        state = receipt(&mut l, &mut w, &to, "r1").await;
         if state == "delivered" {
             break;
         }
@@ -158,7 +164,7 @@ async fn claude_push_frames_an_assignment_as_one() {
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 3, "op": "send", "from": "x/codex:a", "to": to, "kind": "assign",
+        json!({"id": 3, "op": "send", "from": sender(&to), "to": to, "kind": "assign",
         "text": "run the tests", "done_when": "tests pass", "deadline_s": 600,
         "request_id": "as1"}),
     )
@@ -196,14 +202,14 @@ async fn a_failed_push_leaves_the_mail_for_the_next_hook() {
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 2, "op": "send", "from": "x/codex:a",
+        json!({"id": 2, "op": "send", "from": sender(&to),
         "to": to, "text": "kept", "request_id": "r2"}),
     )
     .await;
     assert_eq!(sent["receipt"]["state"], "stored", "{sent}");
     tokio::time::sleep(Duration::from_millis(500)).await; // the push has been tried and failed
 
-    assert_eq!(receipt(&mut l, &mut w, "r2").await, "stored");
+    assert_eq!(receipt(&mut l, &mut w, &to, "r2").await, "stored");
     let s = call(&mut l, &mut w, json!({"id": 5, "op": "sessions"})).await;
     let mine = s["sessions"]
         .as_array()
@@ -220,5 +226,5 @@ async fn a_failed_push_leaves_the_mail_for_the_next_hook() {
     assert_eq!(unread["unread"], 1);
     let got = call(&mut l, &mut w, json!({"id": 4, "op": "inbox", "key": to})).await;
     assert_eq!(got["messages"][0]["text"], "kept");
-    assert_eq!(receipt(&mut l, &mut w, "r2").await, "delivered");
+    assert_eq!(receipt(&mut l, &mut w, &to, "r2").await, "delivered");
 }

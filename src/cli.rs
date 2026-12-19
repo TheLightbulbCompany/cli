@@ -584,7 +584,8 @@ pub fn receipt(request_id: &str, from: Option<String>, as_json: bool) -> Result<
 }
 
 /// `folder <path> on|off`: whether the sessions under `path` are shown to teammates
-/// (`folders_off` in `config.toml`, canonical as presence compares them), then `reload`.
+/// (`folders_off` in `config.toml`, canonical as presence compares them), then `reload`. A
+/// person's only, as `reload` is: an agent is refused before anything is written.
 /// A folder that does not exist cannot be turned off; one turned off before it went away can
 /// still be turned on (`presence::canonical` resolves it through its existing parent). `on` for
 /// a folder that was not off says so and exits 1.
@@ -606,13 +607,15 @@ pub fn folder(path: &str, on: bool) -> Result<i32> {
     if !on {
         off.push(p);
     }
+    let mut conn = connect()?;
+    require_person()?;
     let list: toml_edit::Array = off
         .iter()
         .map(|o| o.to_string_lossy().into_owned())
         .collect();
     // Not locked: the write is atomic, and one person's concurrent `folder` calls are not a case.
     crate::config::Config::set(&dir, "folders_off", &list.to_string())?;
-    let r = connect()?.call("reload", json!({}))?;
+    let r = conn.call("reload", json!({}))?;
     if r["ok"] != true {
         let code = r["error"].as_str().unwrap_or("failed");
         eprintln!("Saved to config.toml, but the background service did not reload: {code}");
@@ -880,11 +883,19 @@ fn refuse(r: &Value, texts: &[(&str, String)]) -> Result<i32> {
 /// The install line; `install.sh` runs the arguments after `sh -s --` once it is set up.
 const INSTALL: &str = "curl -fsSL https://thelightbulb.company/install.sh | sh -s --";
 
-/// `invite [--new|--once|--open]`: this computer's invite line.
+/// `invite [--new|--once|--open]`: this computer's invite line. An agent's waits for its person's
+/// click, as `join` does.
 pub fn invite(mode: Invite) -> Result<i32> {
-    let r = connect()?.call("team.invite", json!({ "mode": mode }))?;
+    let mut conn = connect()?;
+    conn.wait_up_to(Duration::from_secs(660))?;
+    let r = conn.call("team.invite", json!({ "mode": mode }))?;
     if r["ok"] != true {
-        return refuse(&r, &[]);
+        let ask = format!(
+            "{} Ask your person to run {} invite themselves.",
+            refusal(&r),
+            command()
+        );
+        return refuse(&r, &[("not_a_person", ask)]);
     }
     let line = r["line"].as_str().unwrap_or_default();
     match mode {
@@ -1714,9 +1725,11 @@ fn should_auto_update(current: &str, latest: &str, last: Option<&str>) -> bool {
 /// The version whose `setup` last ran, in the state dir.
 const SETUP_VERSION: &str = "setup-version";
 
-/// Whether `setup` must run again: the binary is not the version that last ran it.
+/// Whether `setup` must run again: it ran before (the marker is there) under another version.
+/// No marker means setup never ran, or was removed: nothing to refresh, and an app that only
+/// starts the service (`service start`) must not wire the agents through the daemon.
 fn setup_due(last: Option<&str>, current: &str) -> bool {
-    last.map(str::trim) != Some(current)
+    last.is_some_and(|l| l.trim() != current)
 }
 
 /// At a daemon's start on the real install: after a version change (an auto-update), runs the
@@ -1955,10 +1968,12 @@ pub(crate) fn use_launchctl() -> bool {
 
 /// Asks launchd to start the installed job if it is not running; whether launchctl agreed.
 pub(crate) fn kickstart() -> bool {
-    launchctl(&[
-        "kickstart",
-        &format!("gui/{}/{LABEL}", unsafe { libc::getuid() }),
-    ])
+    launchctl(&["kickstart", &job_target()])
+}
+
+/// launchd's name for our job in this user's domain.
+fn job_target() -> String {
+    format!("gui/{}/{LABEL}", unsafe { libc::getuid() })
 }
 
 fn xml(s: &str) -> String {
@@ -1988,12 +2003,69 @@ fn plist(exe: &Path, log: &Path) -> String {
 
 /// Puts the running binary at the canonical path and the alias at that, printing the line; a
 /// person at a terminal may get the PATH line added to their profile.
-pub fn install_running(home: &Path) -> Result<()> {
+/// `true`: a newer installed copy was kept (no_downgrade), so it, not this binary, should wire.
+pub fn install_running(home: &Path, no_downgrade: bool) -> Result<bool> {
     use std::io::IsTerminal;
     let exe = std::env::current_exe()?.canonicalize()?;
+    let kept = if no_downgrade {
+        installed_version(&canonical(home))?
+    } else {
+        None
+    }
+    .filter(|v| parse_version(v) > parse_version(VERSION));
+    if let Some(v) = kept {
+        println!("Kept the installed lightbulb {v} (newer than this {VERSION}).");
+        let person = std::io::stdout().is_terminal() || test_env(TTY_ENV).is_some();
+        // Only the alias is (re)made: the copy stays.
+        println!("{}", install_alias(home, &canonical(home), person)?);
+        return Ok(true);
+    }
     let person = std::io::stdout().is_terminal() || test_env(TTY_ENV).is_some();
     println!("{}", install_alias(home, &exe, person)?);
-    Ok(())
+    Ok(false)
+}
+
+/// The version `exe` reports (`lightbulb --version` prints `lightbulb x.y.z`). `None`: it fails,
+/// so it is no install. An error: it did not answer within 15 s (a slow first start of a newer
+/// copy, say); it is left as it is and the run is tried again.
+fn installed_version(exe: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let Ok(mut c) = Command::new(exe)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return Ok(None);
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Ok(Some(s)) = c.try_wait() {
+            break s;
+        }
+        if std::time::Instant::now() > end {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(format!(
+                "{} did not answer --version in 15 s; left as it is. Try again.",
+                exe.display()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut text = String::new();
+    if let Some(mut o) = c.stdout.take() {
+        let _ = o.read_to_string(&mut text);
+    }
+    Ok(status
+        .success()
+        .then(|| match text.split_whitespace().collect::<Vec<_>>()[..] {
+            ["lightbulb", v] if parse_version(v).is_some() => Some(v.to_string()),
+            _ => None,
+        })
+        .flatten())
 }
 
 /// The running daemon's version, when one answers.
@@ -2002,15 +2074,73 @@ fn running_version() -> Option<String> {
     s["version"].as_str().map(String::from)
 }
 
-/// Off macOS no service manager restarts the daemon, so one started before an update (by
-/// hand, in tmux, by a hook) kept running the old binary. Restart it on this one.
-fn restart_if_old() -> Result<()> {
-    if running_version().is_some_and(|v| v != VERSION) {
-        stop_daemon()?;
-        daemon::ensure_running()?;
-        println!("Background service: restarted on {VERSION}.");
+/// Makes the daemon that answers the one `exe` is: left alone when it already is (and, on a
+/// Mac, the launchd job names `exe`), else replaced (Mac: `install_job`; elsewhere: stopped and
+/// started). launchd accepting the job is not a daemon answering, so it ends by starting one
+/// directly if needed and checking its version (`want`: `exe`'s, known without running a binary
+/// this process just copied: macOS scans a fresh binary slowly on its first run). Exit 0 only when `exe`'s version answers.
+fn ensure_service(home: &Path, exe: &Path, want: Option<String>) -> Result<i32> {
+    let running = running_version();
+    let mac = cfg!(target_os = "macos");
+    let job_ok = !mac
+        || fs::read_to_string(plist_path(home)).ok().as_deref()
+            == Some(plist(exe, &paths::state_dir().join("daemon.log")).as_str());
+    if running.is_none() || running != want || !job_ok {
+        // A refused job or an error here is said, and a daemon is still started below.
+        let done = if mac {
+            install_job(home, exe).map(drop)
+        } else if running.is_some() {
+            stop_daemon()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = done {
+            eprintln!("Background service: {e}");
+        }
+    } else if mac && use_launchctl() && !launchctl(&["print", &job_target()]) {
+        // The right daemon runs but launchd does not hold the job (a hook started it): load the
+        // job only. Its daemon waits on the lock this one holds, so nothing is dropped.
+        let file = plist_path(home).to_string_lossy().into_owned();
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let _ = launchctl(&["bootstrap", &domain, &file]) || launchctl(&["load", "-w", &file]);
     }
-    Ok(())
+    // launchd's daemon is the first to run a fresh binary, which macOS scans slowly.
+    daemon::ensure_running_within(Duration::from_secs(15))?;
+    match running_version() {
+        v if v == want => {
+            println!("Background service: running.");
+            Ok(0)
+        }
+        v => {
+            eprintln!(
+                "Background service: runs {}, installed is {}.",
+                v.as_deref().unwrap_or("nothing"),
+                want.as_deref().unwrap_or("unknown")
+            );
+            Ok(1)
+        }
+    }
+}
+
+/// `service start`, which the Spark app runs: the canonical binary (never over a newer one) and
+/// the launchd job on a Mac, or the daemon elsewhere; no agent's config is touched. Refused
+/// before anything changes when an agent runs it. Exit 0 only when the installed version is the
+/// one that answers, also if it already did.
+pub fn service_start() -> Result<i32> {
+    // Before anything is written, with or without a daemon to ask.
+    if !daemon::net_ops::person_only(std::process::id()) {
+        return Err(refusal(&json!({"reason": "not_a_person"})).into());
+    }
+    require_person()?;
+    let home = home()?;
+    let kept = install_running(&home, true)?;
+    let canon = canonical(&home);
+    let want = if kept {
+        installed_version(&canon)?
+    } else {
+        Some(VERSION.into())
+    };
+    ensure_service(&home, &canon, want)
 }
 
 /// `daemon --install`: the canonical binary and alias, then the launchd job running it.
@@ -2020,7 +2150,7 @@ pub fn daemon_install() -> Result<i32> {
         return Ok(2);
     }
     let home = home()?;
-    install_running(&home)?;
+    install_running(&home, false)?;
     install_job(&home, &canonical(&home))
 }
 
@@ -2040,7 +2170,12 @@ pub fn stop_daemon() -> Result<()> {
         return Ok(());
     }
     if let Ok(mut conn) = Conn::open() {
-        let _ = conn.call("shutdown", json!({}));
+        if conn
+            .call("shutdown", json!({}))
+            .is_ok_and(|r| r["reason"] == "not_a_person")
+        {
+            return Err(refusal(&json!({"reason": "not_a_person"})).into());
+        }
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
@@ -2057,24 +2192,37 @@ pub fn stop_daemon() -> Result<()> {
     .into())
 }
 
+/// Refuses, before anything changes, when a daemon runs and this is an agent's call: stopping it
+/// is person-only (`shutdown`), and by then the launchd job would already be unloaded.
+fn require_person() -> Result<()> {
+    let Ok(mut conn) = Conn::open() else {
+        return Ok(());
+    };
+    match conn.call("person", json!({})) {
+        Ok(r) if r["person"] == false => Err(refusal(&json!({"reason": "not_a_person"})).into()),
+        _ => Ok(()),
+    }
+}
+
 /// Writes and loads the launchd job that runs `exe daemon`, after stopping the daemon that
 /// runs now (`stop_daemon`), so the one that answers after is `exe`'s.
 pub fn install_job(home: &Path, exe: &Path) -> Result<i32> {
-    let uid = unsafe { libc::getuid() };
+    require_person()?;
     let path = plist_path(home);
     let (domain, service, file) = (
-        format!("gui/{uid}"),
-        format!("gui/{uid}/{LABEL}"),
+        format!("gui/{}", unsafe { libc::getuid() }),
+        job_target(),
         path.to_string_lossy().into_owned(),
     );
+    // The plist first: a folder that cannot be written fails before anything is stopped.
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, plist(exe, &paths::state_dir().join("daemon.log")))?;
     // The loaded job goes first (result ignored): with it loaded, KeepAlive would restart the
     // daemon `stop_daemon` stops, and the new one would hold the lock it waits on.
     if use_launchctl() {
         launchctl(&["bootout", &service]);
     }
     stop_daemon()?;
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, plist(exe, &paths::state_dir().join("daemon.log")))?;
     // Load the job so an update restarts it: bootstrap, and `kickstart -k` if that fails.
     let sequence = format!("bootout {service}; bootstrap {domain} {file}; kickstart -k {service}");
     if use_launchctl() {
@@ -2128,10 +2276,10 @@ pub fn daemon_uninstall() -> Result<i32> {
         eprintln!("{NO_SERVICE}");
         return Ok(2);
     }
+    require_person()?;
     let path = plist_path(&home()?);
     if use_launchctl() {
-        let target = format!("gui/{}/{LABEL}", unsafe { libc::getuid() });
-        launchctl(&["bootout", &target]);
+        launchctl(&["bootout", &job_target()]);
     }
     match fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -2318,13 +2466,15 @@ pub fn doctor() -> Result<i32> {
 /// the old version's, the job and the running service go. After the hooks it downloads the
 /// memory model once; a failed download is one line, and setup goes on. `model`: the person's
 /// choice (`--no-model` is `Some(false)`), kept in `memory_model`; `None` (the automatic setup
-/// after an update) keeps the choice already made.
+/// after an update) follows the choice already made, off if none was. `no_downgrade` (an app, not the person)
+/// leaves the model and the choice alone, whatever `model` says.
 pub fn setup(
     remove: bool,
     executable: Option<PathBuf>,
     server: Option<String>,
     verbose: bool,
     model: Option<bool>,
+    no_downgrade: bool,
 ) -> Result<i32> {
     if server
         .as_deref()
@@ -2336,11 +2486,30 @@ pub fn setup(
         return Err(format!("--executable {} does not exist.", e.display()).into());
     }
     let home = home()?;
-    if !remove {
-        install_running(&home)?;
+    if !remove && install_running(&home, no_downgrade)? {
+        // The newer copy's hooks and skill are the ones to write: it runs this setup. It is not
+        // newer than itself, so it cannot come back here.
+        let mut c = Command::new(canonical(&home));
+        c.arg("setup");
+        if let Some(e) = &executable {
+            c.arg("--executable").arg(e);
+        }
+        if let Some(n) = &server {
+            c.args(["--server-name", n]);
+        }
+        c.args(verbose.then_some("--verbose"));
+        c.args(model.is_none().then_some("--refresh"));
+        c.arg("--no-downgrade");
+        return Ok(c.status()?.code().unwrap_or(1));
     }
     // Wired to the canonical copy, never to wherever this binary was built.
     let executable = executable.unwrap_or_else(|| canonical(&home));
+    if remove {
+        // Before the agent configs are stripped: the daemon stop that follows is person-only.
+        require_person()?;
+        // The marker goes with the wiring: a later daemon start must not wire it back.
+        let _ = fs::remove_file(paths::state_path().join(SETUP_VERSION));
+    }
     let report = setup::run(&home, &executable, server.as_deref(), remove);
     let files = |a: &setup::AgentReport| {
         if verbose {
@@ -2367,6 +2536,7 @@ pub fn setup(
     let dir = paths::state_dir();
     let refresh = model.is_none();
     let model = match model {
+        _ if no_downgrade => false,
         Some(on) => {
             // A config.toml that will not take the key is a line, not a failed setup.
             if let Err(e) = crate::config::Config::set(&dir, "memory_model", &on.to_string()) {
@@ -2374,7 +2544,7 @@ pub fn setup(
             }
             on
         }
-        None => crate::config::Config::load(&dir).map_or(true, |c| c.memory_model),
+        None => crate::config::Config::load(&dir).is_ok_and(|c| c.memory_model),
     };
     if model {
         match crate::embed_model::install(&dir) {
@@ -2385,17 +2555,24 @@ pub fn setup(
             Err(e) => println!("Memory model not installed: {e} Memory search is keyword-only."),
         }
     }
-    if cfg!(target_os = "macos") {
-        let code = if refresh {
-            refresh_job(&home, &executable)?
-        } else {
-            install_job(&home, &executable)?
-        };
+    // Before the daemon starts: it must not run a second refresh over this setup.
+    let _ = fs::write(paths::state_path().join(SETUP_VERSION), VERSION);
+    if refresh && cfg!(target_os = "macos") {
+        let code = refresh_job(&home, &executable)?;
         if code != 0 {
             return Ok(code);
         }
     } else {
-        restart_if_old()?;
+        // This binary was just copied to the canonical path (unless a newer one was kept, above).
+        let want = if executable == canonical(&home) {
+            Some(VERSION.into())
+        } else {
+            installed_version(&executable)?
+        };
+        let code = ensure_service(&home, &executable, want)?;
+        if code != 0 {
+            return Ok(code);
+        }
     }
     let fixes: Vec<String> = report
         .agents
@@ -2414,7 +2591,6 @@ pub fn setup(
         .collect();
     let connected: Vec<&str> = connected.iter().map(String::as_str).collect();
     println!("\n{}", setup::summary(&connected, command()));
-    let _ = fs::write(paths::state_path().join(SETUP_VERSION), VERSION);
     Ok(0)
 }
 
@@ -2570,9 +2746,21 @@ mod tests {
 
     #[test]
     fn setup_reruns_after_a_version_change() {
-        assert!(super::setup_due(None, "0.3.3"));
+        assert!(
+            !super::setup_due(None, "0.3.3"),
+            "no marker: setup never ran, nothing to refresh"
+        );
         assert!(super::setup_due(Some("0.3.2\n"), "0.3.3"));
         assert!(!super::setup_due(Some("0.3.3\n"), "0.3.3"));
+    }
+
+    #[test]
+    fn auto_update_skips_a_binary_outside_the_canonical_path() {
+        // A bundled copy (here: the test binary) never updates itself. With the guard gone this
+        // reaches the release host, a closed port here, and fails instead of installing.
+        std::env::set_var(super::RELEASE_BASE, "http://127.0.0.1:9");
+        let dir = std::env::temp_dir();
+        assert!(!super::auto_update(&dir).unwrap());
     }
 
     #[test]

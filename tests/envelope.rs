@@ -570,10 +570,7 @@ async fn hop_limit_and_thirteenth_send_are_refused_loop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_at_the_terminal_resets_hops_to_zero() {
     // The test process counts as an agent on A (debug pin): only a person speaks as the terminal.
-    let birth = lightbulb::os::process(std::process::id())
-        .unwrap()
-        .birth_micros;
-    let pin = format!("{}:{birth}", std::process::id());
+    let pin = common::this_pin();
     let (a, b) = pair(&[("LIGHTBULB_CONNECT_HOOK_CALLER", pin)]);
     let (sa, sb) = (session(&a, "a1"), session(&b, "b1"));
     a.send(&sa, &sb, "q", "r0", None);

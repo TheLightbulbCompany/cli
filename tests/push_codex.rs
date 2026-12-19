@@ -86,20 +86,25 @@ async fn tier(c: &mut Conn) -> Value {
     call(c, json!({"id": 2, "op": "sessions"})).await["sessions"][0]["tier"].clone()
 }
 
+/// Another session on the computer `to` is on.
+fn sender(to: &str) -> String {
+    format!("{}/claude:a", to.split('/').next().unwrap())
+}
+
 async fn send(c: &mut Conn, to: &str, text: &str, rid: &str) {
     let sent = call(
         c,
-        json!({"id": 3, "op": "send", "from": "x/claude:a",
+        json!({"id": 3, "op": "send", "from": sender(to),
         "to": to, "text": text, "request_id": rid}),
     )
     .await;
     assert_eq!(sent["receipt"]["state"], "stored", "{sent}");
 }
 
-async fn state(c: &mut Conn, rid: &str) -> Value {
+async fn state(c: &mut Conn, to: &str, rid: &str) -> Value {
     call(
         c,
-        json!({"id": 4, "op": "receipt", "from": "x/claude:a", "request_id": rid}),
+        json!({"id": 4, "op": "receipt", "from": sender(to), "request_id": rid}),
     )
     .await["receipt"]["state"]
         .clone()
@@ -143,7 +148,7 @@ async fn codex_push_runs_codex_queue_with_the_thread_id() {
     calls(bin, 1).await;
     let mut s = Value::Null;
     for _ in 0..50 {
-        s = state(&mut c, "r1").await;
+        s = state(&mut c, &to, "r1").await;
         if s == "delivered" {
             break;
         }
@@ -174,7 +179,7 @@ async fn codex_push_frames_an_assignment_as_one() {
     let before = now();
     let sent = call(
         &mut c,
-        json!({"id": 3, "op": "send", "from": "x/claude:a", "to": to, "kind": "assign",
+        json!({"id": 3, "op": "send", "from": sender(&to), "to": to, "kind": "assign",
         "text": "run the tests", "done_when": "tests pass", "deadline_s": 600,
         "request_id": "as1"}),
     )
@@ -215,7 +220,7 @@ async fn a_codex_thread_outside_the_daemon_is_next_step_and_never_pushed() {
     send(&mut c, &to, "wait for the hook", "r2").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!exe.parent().unwrap().join("count").exists(), "nothing ran");
-    assert_eq!(state(&mut c, "r2").await, "stored");
+    assert_eq!(state(&mut c, &to, "r2").await, "stored");
 }
 
 #[tokio::test]
@@ -233,8 +238,8 @@ async fn a_partial_batch_delivers_only_what_was_pushed() {
     calls(bin, 3).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    assert_eq!(state(&mut c, "r1").await, "delivered");
-    assert_eq!(state(&mut c, "r2").await, "stored");
+    assert_eq!(state(&mut c, &to, "r1").await, "delivered");
+    assert_eq!(state(&mut c, &to, "r2").await, "stored");
     assert_eq!(
         call(&mut c, json!({"id": 5, "op": "unread", "key": to})).await["unread"],
         1

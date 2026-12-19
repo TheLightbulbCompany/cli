@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The kinds an envelope may carry.
-pub const KINDS: [&str; 4] = ["message", "assign", "result", "cancel"];
+pub const KINDS: [&str; 5] = ["message", "assign", "result", "cancel", "progress"];
 
 pub const LOOP_LIMIT: u32 = 12;
 /// Half-open: a send counts while `sent_at > now - LOOP_WINDOW_S`, so one sent at T stops counting at T + 600.
@@ -222,7 +222,13 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
         let computer = at("where");
         return Some(match at("state") {
             "refused" if at("reason") == "loop" => limit(),
+            "refused" if at("reason") == "no_worker" && r["spark"] == true => {
+                "not sent: that computer's Spark is not running".into()
+            }
             "refused" if at("reason") == "no_worker" => format!("not sent: {}", no_worker(at("harness"), " (find_workers lists who takes assignments)")),
+            "refused" if at("reason") == "busy" && r["spark"] == true => format!(
+                "not sent: {person}'s computer has no room for the files right now; try later"
+            ),
             "refused" if at("reason") == "busy" && remote => format!("not sent: {person}'s computer is running all the workers it allows; try later or another worker"),
             "refused" if at("reason") == "declined" && remote => format!("not sent: {person} declined to start a worker"),
             "queued" if remote => {
@@ -246,14 +252,22 @@ fn receipt_text(r: &Value, person: Option<&ForPerson>) -> Option<String> {
     let name = p.to.map(|t| t.split_once('/').map_or(t, |(_, n)| n));
     // A name address (`inbox`), not a session's.
     let mailbox = name.filter(|n| !n.contains(':'));
+    let to_spark = p.to.is_some_and(crate::spark::is_spark);
     Some(match at("state") {
         "refused" if at("reason") == "loop" => format!("Not sent: {}.", limit()),
         "refused" => format!(
             "Not sent: {}.",
             match at("reason") {
+                "policy" if to_spark && p.kind == Some("message") => {
+                    "a Spark takes requests (assign) and answers (reply_to) to what it sent you, no other messages".to_string()
+                }
+                "no_worker" if to_spark => "their Spark is not running".into(),
                 "policy" => "they do not take messages from you".to_string(),
                 "declined" if remote => format!("{who} declined to start a worker"),
                 "declined" => "they declined it".into(),
+                "busy" if to_spark => {
+                    format!("{who}'s computer has no room for the files right now; try later")
+                }
                 "busy" => format!("{who}'s computer is running all the workers it allows; try later or another worker"),
                 "not_member" => "that computer is not in your team".into(),
                 "request_id_reused" => "that request id was used for another message".into(),
@@ -501,6 +515,8 @@ pub struct Prepared {
     pub sig: Option<String>,
     /// The `sent_at` that `sig` covers (the sender's stamp).
     pub signed_at: Option<i64>,
+    /// Its files (`files::FileRef::wire`): only to a Spark address (`files::check`).
+    pub files: Vec<String>,
 }
 
 /// What `prepare` decided.
@@ -539,6 +555,7 @@ impl From<&Prepared> for Message {
             meta: p.meta.clone(),
             sig: p.sig.clone(),
             signed_at: p.signed_at,
+            files: p.files.clone(),
         }
     }
 }
@@ -556,7 +573,7 @@ impl From<&Prepared> for Frame {
             thread: Some(p.thread.clone()),
             hops: u32::try_from(p.hops).unwrap_or(u32::MAX),
             body: p.text.clone(),
-            files: vec![],
+            files: p.files.clone(),
             sent_at: p.sent_at,
             meta: p.meta.clone(),
             a2a: None,
@@ -596,6 +613,33 @@ fn answers_assign(m: &Message, to: &str) -> bool {
     m.kind == "assign" && (m.to_key == to || Some(&m.to_key) == new_key_of(to).as_ref())
 }
 
+/// Whether `kind` from `from` to `to`, answering `parent`, is exempt from the rate limit (and a
+/// cancel from the hop limit): the first result of an assign (progress lines could crowd it out;
+/// a plain message answering one is its result before this is asked, a peer's never is), and its
+/// asker's first cancel (a stop must get through, however much was said). One of each, so neither can loop; later ones count.
+fn loop_exempt(
+    store: &Store,
+    kind: &str,
+    parent: Option<&Message>,
+    from: &str,
+    to: &str,
+) -> Result<bool> {
+    let Some(p) = parent else {
+        return Ok(false);
+    };
+    let first = match kind {
+        "result" => answers_assign(p, from) && p.from_key == to,
+        "cancel" => p.kind == "assign" && p.from_key == from && p.to_key == to,
+        _ => false,
+    };
+    Ok(first
+        && !store.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE kind = ?1 AND reply_to = ?2)",
+            [kind, &p.id],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
 /// `<m>/<p>:<conv>` as the address a worker for it was asked at: `<m>/<p>:new`.
 pub fn new_key_of(session: &str) -> Option<String> {
     let (member, rest) = sessions::split_addr(session)?;
@@ -631,6 +675,13 @@ pub(crate) fn check_kind(
 ) -> std::result::Result<(), &'static str> {
     let too_long = |v: &Option<String>, max| v.as_ref().is_some_and(|s| s.chars().count() > max);
     match kind {
+        // A Spark takes requests, not chat; but whoever it wrote to may answer that.
+        "message"
+            if crate::spark::is_spark(to)
+                && !parent.is_some_and(|p| p.from_key == to && p.to_key == from) =>
+        {
+            Err("policy")
+        }
         // No build sends a plain message with terms or a status.
         "message" if meta.is_empty() => Ok(()),
         "message" => Err("bad_request"),
@@ -671,8 +722,26 @@ pub(crate) fn check_kind(
             Ok(())
         }
         "cancel" => Err("policy"),
+        // A Spark tells its asker how a request is going: no terms, text checked by
+        // `progress_text_ok` where the text is known.
+        "progress" => {
+            let asked =
+                parent.is_some_and(|p| p.kind == "assign" && p.from_key == to && p.to_key == from);
+            if !(crate::spark::is_spark(from) && crate::spark::is_spark(to) && asked) {
+                Err("policy")
+            } else if meta.is_empty() {
+                Ok(())
+            } else {
+                Err("bad_request")
+            }
+        }
         _ => Err("unsupported"),
     }
+}
+
+/// Whether `text` suits a `progress` line: 1..=500 characters.
+pub(crate) fn progress_text_ok(text: &str) -> bool {
+    (1..=500).contains(&text.chars().count())
 }
 
 /// Decides `from`'s message `request_id` before anything is stored: `Done` with the receipt
@@ -784,20 +853,6 @@ pub fn prepare(
         return refused("too_long");
     }
     let since = now.saturating_sub(LOOP_WINDOW_S) as i64;
-    let recent: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE from_key = ?1 AND to_key = ?2 AND sent_at > ?3",
-        params![from.0, to.0, since],
-        |r| r.get(0),
-    )?;
-    if loop_refused(recent as usize) {
-        return looped(RATE);
-    }
-
-    // Only an assignment (taken or refused where the worker would run) and its cancel go to
-    // a fresh worker's address.
-    if is_new_worker(&to.0) && !matches!(kind, "assign" | "cancel") {
-        return refused("no_worker");
-    }
     // A plain message answering an assignment addressed to `from`, sent back to its asker, is
     // its result.
     let mut kind = kind;
@@ -809,13 +864,35 @@ pub fn prepare(
         kind = "result";
         meta.status.get_or_insert_with(|| "done".into());
     }
+    let recent: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE from_key = ?1 AND to_key = ?2 AND sent_at > ?3",
+        params![from.0, to.0, since],
+        |r| r.get(0),
+    )?;
+    let exempt = loop_exempt(store, kind, parent.as_ref(), &from.0, &to.0)?;
+    if loop_refused(recent as usize) && !exempt {
+        return looped(RATE);
+    }
+
+    // Only an assignment (taken or refused where the worker would run) and its cancel go to
+    // a fresh worker's address.
+    if is_new_worker(&to.0) && !matches!(kind, "assign" | "cancel") {
+        return refused("no_worker");
+    }
     if let Err(reason) = check_kind(kind, &meta, parent.as_ref(), &from.0, &to.0) {
         return refused(reason);
+    }
+    if kind == "progress" && !progress_text_ok(text) {
+        return refused("bad_request");
     }
 
     let id = ulid::Ulid::generate().to_string();
     let (thread, hops) = match &parent {
-        Some(p) => (p.thread.clone().unwrap_or(p.id.clone()), p.hops + 1),
+        // A progress line is not an agent reply: it keeps its parent's hops.
+        Some(p) => (
+            p.thread.clone().unwrap_or(p.id.clone()),
+            p.hops + i64::from(kind != "progress"),
+        ),
         None => {
             // The trigger: the newest message delivered to `from` in the window. Hops carry on
             // from it even when the work is forwarded to a third session.
@@ -823,7 +900,7 @@ pub fn prepare(
                 .query_row(
                     &format!(
                         "SELECT m.id, m.thread, m.hops, m.from_key FROM messages m {MSG_RECEIPT} \
-                         WHERE m.to_key = ?1 AND m.kind NOT IN ('result', 'cancel') \
+                         WHERE m.to_key = ?1 AND m.kind NOT IN ('result', 'cancel', 'progress') \
                          AND r.state IN ('delivered', 'read') AND r.updated_at > ?2 \
                          ORDER BY r.updated_at DESC, m.rowid DESC LIMIT 1"
                     ),
@@ -842,7 +919,7 @@ pub fn prepare(
     };
     let person = is_person(&from.0);
     let hops = if person { 0 } else { hops };
-    if !hops_ok(hops, None, person) {
+    if kind != "progress" && !(kind == "cancel" && exempt) && !hops_ok(hops, None, person) {
         return looped(HOPS);
     }
     Ok(Prep::Go(Prepared {
@@ -859,6 +936,7 @@ pub fn prepare(
         sent_at: now as i64,
         sig: None,
         signed_at: None,
+        files: vec![],
     }))
 }
 
@@ -894,7 +972,8 @@ fn answered(store: &Store, p: &Prepared) -> Result<()> {
 }
 
 /// Stores `p` (from `origin`) in its recipient's mailbox, `stored` (`expires_for`); with
-/// `mark_reply_read`, the message it answers is read. The caller holds a transaction.
+/// `mark_reply_read`, the message it answers is read. One with files gets no mailbox row here:
+/// `spark::release` puts it there once its files are. The caller holds a transaction.
 pub(crate) fn record(
     store: &Store,
     p: &Prepared,
@@ -902,8 +981,10 @@ pub(crate) fn record(
     mark_reply_read: bool,
 ) -> Result<()> {
     put(store, p, origin, State::Stored)?;
-    let expires = expires_for(&p.to.0, p.sent_at);
-    store.put_mailbox(&p.to.0, &p.message_id, p.sent_at, expires)?;
+    if p.files.is_empty() {
+        let expires = expires_for(&p.to.0, p.sent_at);
+        store.put_mailbox(&p.to.0, &p.message_id, p.sent_at, expires)?;
+    }
     if mark_reply_read {
         answered(store, p)?;
     }
@@ -959,7 +1040,7 @@ pub fn send(
 /// What member `peer`'s envelope `env` becomes on this computer (member prefix `me`), checked
 /// in this order: a `from` outside `peer`'s prefix is dropped unanswered (`Err`); a `sig` that
 /// is not `peer`'s over `raw` (the frame's JSON as received; `env` re-serialized when `None`)
-/// is `bad_request`; an `a2a` (an older build's A2A Message) is `unsupported`; a `kind` outside `KINDS` (`message`, `assign`, `result`, `cancel`; the `app_*` kinds never reach here: `net::receive` drops them), any `files`, a body over `MAX_TEXT`, or a malformed id, `thread` or `request_id`
+/// is `bad_request`; an `a2a` (an older build's A2A Message) is `unsupported`; a `kind` outside `KINDS` (`message`, `assign`, `result`, `cancel`, `progress`; the `app_*` kinds never reach here: `net::receive` drops them), `files` that fail `files::check`, a body over `MAX_TEXT`, or a malformed id, `thread` or `request_id`
 /// is `unsupported`; a `to` that is not one address is `policy`, one under another prefix
 /// `not_member`; a `to` of the form `<member>/<provider>:new` is `no_worker` (this build starts
 /// no workers); an envelope seen before gets the state it has now and is not delivered again;
@@ -967,7 +1048,8 @@ pub fn send(
 /// rules fail (`check_kind`, with `reply_to` resolved to the stored message) is refused with
 /// its reason; `hops` at
 /// `MAX_HOPS` or more, or below one past a message of ours it answers (`hops_ok`), or the
-/// `LOOP_LIMIT`th send in `LOOP_WINDOW_S` from one member to `to`, is `loop`; then
+/// `LOOP_LIMIT`th send in `LOOP_WINDOW_S` from one member to `to`, is `loop`; files past
+/// `files::room`, or past the member's share of it (`files::share_ok`), are `busy`; then
 /// stored for `to` with origin `net:<peer short>`, timed by its arrival (`now`), and
 /// remembered in `seen_ids`. (No one holds a member's message: membership is the gate.)
 #[allow(clippy::too_many_arguments)]
@@ -1021,8 +1103,10 @@ pub fn receive(
             return refused("bad_request");
         }
     }
+    let Ok(refs) = crate::files::check(files, to, kind) else {
+        return refused("unsupported");
+    };
     if !KINDS.contains(&kind.as_str())
-        || !files.is_empty()
         || body.len() > MAX_TEXT
         || !sessions::word(request_id, MAX_REQUEST_ID)
         || !ulid(id)
@@ -1031,8 +1115,9 @@ pub fn receive(
     {
         return refused("unsupported");
     }
-    // Network workers off: plain messages only (the rule before assignments existed).
-    if kind != "message" && !config.network_workers {
+    // Network workers off: plain messages only (the rule before assignments existed), except
+    // a Spark's requests and answers (`spark::exempt`).
+    if kind != "message" && !config.network_workers && !crate::spark::exempt(kind, from, Some(to)) {
         return refused("unsupported");
     }
     if !address(to) {
@@ -1071,6 +1156,9 @@ pub fn receive(
     if let Err(reason) = check_kind(kind, meta, parent.as_ref(), from, to) {
         return refused(reason);
     }
+    if kind == "progress" && !progress_text_ok(body) {
+        return refused("bad_request");
+    }
     // A cancel reaches a session only for an assign it was handed: one held, declined or
     // expired never was, and its cancel would carry any text past the person's answer.
     if kind == "cancel" && !is_new_worker(to) {
@@ -1088,15 +1176,25 @@ pub fn receive(
     // sending daemon) starts again at 0.
     let floor = store.hop_floor([reply_to.as_deref(), thread.as_deref()])?;
     let hops = i64::from(*hops);
-    if !hops_ok(hops, floor, is_person(from)) {
+    let exempt = loop_exempt(store, kind, parent.as_ref(), from, to)?;
+    if kind != "progress" && !(kind == "cancel" && exempt) && !hops_ok(hops, floor, is_person(from))
+    {
         return looped(HOPS);
     }
     let since = now.saturating_sub(LOOP_WINDOW_S) as i64;
     let same_member =
         |(_, origin): &(String, String)| origin.strip_prefix("net:") == Some(peer.short.as_str());
     let recent = store.net_mail_to(to, since)?;
-    if loop_refused(recent.iter().filter(|r| same_member(r)).count()) {
+    if loop_refused(recent.iter().filter(|r| same_member(r)).count()) && !exempt {
         return looped(RATE);
+    }
+    if !refs.is_empty() {
+        let (dir, bytes) = (store.dir(), refs.iter().map(|f| f.size).sum());
+        if !crate::files::room(dir, bytes)
+            || !crate::files::share_ok(store, dir, &peer.short, &refs, now as i64)?
+        {
+            return refused("busy");
+        }
     }
     // Not in my own roster (removed): nothing here is mine to accept. Every member of the
     // network is trusted: membership is the gate.
@@ -1117,19 +1215,26 @@ pub fn receive(
         sent_at: now as i64,
         sig: sig.clone(),
         signed_at: sig.as_ref().map(|_| *sent_at),
+        files: refs.iter().map(crate::files::FileRef::wire).collect(),
     };
     let tx = store.conn().unchecked_transaction()?;
     // A cancel reaches the worker module only for an assignment to a fresh worker.
     let worker_cancel = parent.as_ref().is_some_and(|p| is_new_worker(&p.to_key));
-    if is_new_worker(to) && (kind == "assign" || worker_cancel) {
+    let spark_assign = crate::spark::is_spark(to) && kind == "assign";
+    if spark_assign || is_new_worker(to) && (kind == "assign" || worker_cancel) {
         // A fresh worker's address has no mailbox: the assignment is refused, held for the
-        // person or started; its cancel is stored and reaches the worker module.
+        // person or started; its cancel is stored and reaches the worker module. A Spark's
+        // request is refused or accepted (`spark::take_assign`), and released to its mailbox.
         let mut taken = None;
         let mut cancelled = None;
         let state = if kind == "assign" {
             let mut m = Message::from(&p);
             m.origin = Some(format!("net:{}", peer.short));
-            let t = workers::take_assign(store, config, me, &m, now as i64)?;
+            let t = if spark_assign {
+                crate::spark::take_assign(store, config, me, &m, now as i64)?
+            } else {
+                workers::take_assign(store, config, me, &m, now as i64)?
+            };
             let state = match t {
                 Taken::Refused(r) => return refused(r), // nothing written: the tx rolls back
                 Taken::Held { .. } => State::Held,
@@ -1184,13 +1289,16 @@ pub fn untold(store: &Store) -> Result<Vec<(String, Frame)>> {
 }
 
 /// The messages waiting for `to`, oldest first; each becomes `delivered` and leaves the mailbox.
-pub fn take(store: &Store, to: &Key, now: u64) -> Result<Vec<Message>> {
-    take_where(store, to, None, now)
+#[cfg(test)]
+pub(crate) fn take(store: &Store, to: &Key, now: u64) -> Result<Vec<Message>> {
+    take_these(store, to, &waiting(store, to, now)?, now)
 }
 
-/// `take` for the one message `message_id`; `None` when it no longer waits.
+/// Takes the one message `message_id` waiting for `to` (`take_these`); `None` when it no longer
+/// waits.
 pub fn take_one(store: &Store, to: &Key, message_id: &str, now: u64) -> Result<Option<Message>> {
-    Ok(take_where(store, to, Some(message_id), now)?.pop())
+    let m = store.message(message_id)?;
+    Ok(take_these(store, to, m.as_slice(), now)?.pop())
 }
 
 /// The messages waiting for `to`, oldest first, left where they are.
@@ -1261,6 +1369,7 @@ fn close_assignment(
         sent_at: now as i64,
         sig: None,
         signed_at: None,
+        files: vec![],
     };
     // One transaction each: an assignment that cannot be closed never stops the others.
     let stored = (|| -> Result<()> {
@@ -1284,34 +1393,21 @@ pub fn waiting_keys(store: &Store, now: u64) -> Result<Vec<String>> {
     Ok(keys.collect::<rusqlite::Result<_>>()?)
 }
 
-fn take_where(store: &Store, to: &Key, only: Option<&str>, now: u64) -> Result<Vec<Message>> {
-    let conn = store.conn();
-    let tx = conn.unchecked_transaction()?;
-    let rows: Vec<(i64, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, message_id FROM mailbox WHERE to_key = ?1 AND expires_at >= ?2 \
-             AND (?3 IS NULL OR message_id = ?3) ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![to.0, now as i64, only], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+/// Those of `messages` still waiting for `to`, in one transaction: each becomes `delivered` and
+/// leaves the mailbox.
+pub fn take_these(store: &Store, to: &Key, messages: &[Message], now: u64) -> Result<Vec<Message>> {
+    let tx = store.conn().unchecked_transaction()?;
     let mut out = vec![];
-    for (row_id, message_id) in rows {
-        if let Some(m) = store.message(&message_id)? {
-            advance(
-                &tx,
-                &m.from_key,
-                &m.request_id,
-                State::Delivered,
-                None,
-                None,
-                now,
-            )?;
-            out.push(m);
+    for m in messages {
+        let waited = tx.execute(
+            "DELETE FROM mailbox WHERE to_key = ?1 AND message_id = ?2 AND expires_at >= ?3",
+            params![to.0, m.id, now as i64],
+        )?;
+        if waited > 0 {
+            let (from, delivered) = (&m.from_key, State::Delivered);
+            advance(&tx, from, &m.request_id, delivered, None, None, now)?;
+            out.push(m.clone());
         }
-        tx.execute("DELETE FROM mailbox WHERE id = ?1", [row_id])?;
     }
     tx.commit()?;
     Ok(out)
@@ -1417,6 +1513,49 @@ mod tests {
     fn a_no_worker_refusal_has_a_note() {
         let r = serde_json::json!({"state": "refused", "reason": "no_worker", "person": "aden", "where": "mac"});
         assert_eq!(receipt_note(&r, None).as_deref(), Some("not sent: that computer does not take fresh workers yet (find_workers lists who takes assignments)"));
+    }
+
+    #[test]
+    fn a_busy_spark_request_says_no_room_for_the_files() {
+        let r = serde_json::json!({"state": "refused", "reason": "busy", "person": "aden", "where": "mac", "spark": true});
+        let none = receipt_note(&r, None).unwrap();
+        let p = ForPerson {
+            to: Some("a/spark"),
+            rid: "r1",
+            kind: Some("assign"),
+            cmd: "lightbulb",
+            check: false,
+        };
+        let some = receipt_note(&r, Some(&p)).unwrap();
+        for note in [none, some] {
+            assert!(note.contains("no room for the files right now"), "{note}");
+            assert!(!note.contains("workers"), "{note}");
+        }
+    }
+
+    #[test]
+    fn spark_refusals_say_spark_in_both_notes() {
+        let r = serde_json::json!({"state": "refused", "reason": "no_worker", "person": "aden", "where": "mac", "spark": true});
+        assert_eq!(
+            receipt_note(&r, None).as_deref(),
+            Some("not sent: that computer's Spark is not running")
+        );
+        let p = |kind| ForPerson {
+            to: Some("a/spark"),
+            rid: "r1",
+            kind: Some(kind),
+            cmd: "lightbulb",
+            check: false,
+        };
+        assert_eq!(
+            receipt_note(&r, Some(&p("assign"))).as_deref(),
+            Some("Not sent: their Spark is not running.")
+        );
+        let r = serde_json::json!({"state": "refused", "reason": "policy"});
+        assert_eq!(
+            receipt_note(&r, Some(&p("message"))).as_deref(),
+            Some("Not sent: a Spark takes requests (assign) and answers (reply_to) to what it sent you, no other messages.")
+        );
     }
 
     #[test]
@@ -1583,6 +1722,170 @@ mod tests {
                 headless: false,
             })
             .unwrap();
+    }
+
+    /// An assign `a/spark` -> `b/spark` (`hops` deep) stored as `p0`.
+    fn spark_assign(s: &Store, hops: i64) -> Message {
+        let m = Message {
+            id: ulid::Ulid::generate().to_string(),
+            request_id: "p0".into(),
+            from_key: "a/spark".into(),
+            to_key: "b/spark".into(),
+            kind: "assign".into(),
+            hops,
+            body: "x".into(),
+            sent_at: 1,
+            meta: terms("x", 100),
+            ..Default::default()
+        };
+        s.put_message(&m).unwrap();
+        m
+    }
+
+    /// The receiving side checks it too: a teammate's plain message reaches a Spark only as the
+    /// answer of the session that Spark wrote to.
+    #[test]
+    fn receive_takes_a_plain_message_to_a_spark_only_as_an_answer_to_it() {
+        let (_d, s) = setup();
+        let wrote = |from: &str, to: &str| {
+            let m = Message {
+                id: ulid::Ulid::generate().to_string(),
+                from_key: from.into(),
+                to_key: to.into(),
+                kind: "message".into(),
+                ..spark_assign(&setup().1, 0)
+            };
+            s.put_message(&m).unwrap();
+            m.id
+        };
+        let (peer, roster, _) = peer_mail("m/spark", "x");
+        let got = |from: &str, parent: Option<String>| {
+            let rid = ulid::Ulid::generate().to_string();
+            let mut env = peer_env(from, "m/spark", &rid, "message", Meta::default());
+            if let Frame::Envelope { reply_to, hops, .. } = &mut env {
+                (*reply_to, *hops) = (parent, 1);
+            }
+            let a = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (a.state, a.reason)
+        };
+        let policy = (State::Refused, Some("policy".to_string()));
+        let asked = wrote("m/spark", "p/codex:a");
+        assert_eq!(got("p/codex:a", Some(asked.clone())), (State::Stored, None));
+        assert_eq!(got("p/codex:a", None), policy);
+        assert_eq!(got("p/codex:b", Some(asked)), policy);
+        for parent in [
+            wrote("m/terminal", "p/codex:a"),
+            wrote("m/claude:1", "p/codex:a"),
+            wrote("p/codex:a", "m/spark"),
+        ] {
+            assert_eq!(got("p/codex:a", Some(parent)), policy);
+        }
+    }
+
+    #[test]
+    fn check_kind_progress_table() {
+        let (_d, s) = setup();
+        let parent = spark_assign(&s, 0);
+        let ok = |meta: &Meta, parent: &Message, from: &str, to: &str| {
+            check_kind("progress", meta, Some(parent), from, to)
+        };
+        let none = Meta::default();
+        assert_eq!(ok(&none, &parent, "b/spark", "a/spark"), Ok(()));
+        assert_eq!(ok(&none, &parent, "b/codex:x", "a/spark"), Err("policy"));
+        assert_eq!(ok(&none, &parent, "b/spark", "a/terminal"), Err("policy"));
+        let msg = Message {
+            kind: "message".into(),
+            ..parent.clone()
+        };
+        assert_eq!(ok(&none, &msg, "b/spark", "a/spark"), Err("policy"));
+        assert_eq!(
+            check_kind("progress", &none, None, "b/spark", "a/spark"),
+            Err("policy")
+        );
+        let done = Meta {
+            status: Some("done".into()),
+            ..Meta::default()
+        };
+        assert_eq!(ok(&done, &parent, "b/spark", "a/spark"), Err("bad_request"));
+    }
+
+    #[test]
+    fn progress_text_is_one_to_five_hundred_characters() {
+        assert!(progress_text_ok("Waiting on Aden for one step"));
+        assert!(progress_text_ok(&"é".repeat(500)));
+        assert!(!progress_text_ok(""));
+        assert!(!progress_text_ok(&"x".repeat(501)));
+    }
+
+    #[test]
+    fn a_progress_keeps_the_parents_hops_and_skips_the_hop_limit() {
+        let (_d, s) = setup();
+        spark_assign(&s, MAX_HOPS - 1);
+        let go = |rid: &str, kind: &str, text: &str| {
+            prepare(
+                &s,
+                &k("b/spark"),
+                None,
+                text,
+                rid,
+                Some("p0"),
+                kind,
+                Meta::default(),
+                5,
+            )
+            .unwrap()
+        };
+        let Prep::Go(p) = go("g1", "progress", "Waiting on Aden") else {
+            panic!("progress refused")
+        };
+        assert_eq!((p.kind.as_str(), p.hops), ("progress", MAX_HOPS - 1));
+        let Prep::Done(r) = go("g2", "result", "ok") else {
+            panic!("result went")
+        };
+        assert_eq!(r.limit.as_deref(), Some(HOPS));
+        let Prep::Done(r) = go("g3", "progress", "") else {
+            panic!("empty went")
+        };
+        assert_eq!(r.reason.as_deref(), Some("bad_request"));
+    }
+
+    #[test]
+    fn a_delivered_progress_is_no_trigger_for_hops() {
+        let (_d, s) = setup();
+        let mk = |id: &str, hops: i64, kind: &str, rid: &str, at: i64| {
+            let m = Message {
+                id: id.into(),
+                request_id: rid.into(),
+                from_key: "p/x".into(),
+                to_key: "a/x".into(),
+                kind: kind.into(),
+                hops,
+                body: "x".into(),
+                sent_at: 1,
+                ..Default::default()
+            };
+            s.put_message(&m).unwrap();
+            s.conn()
+                .execute("INSERT INTO receipts (from_key, request_id, state, updated_at) VALUES ('p/x', ?1, 'delivered', ?2)", params![rid, at])
+                .unwrap();
+        };
+        mk("t1", 8, "message", "tr", 10);
+        mk("t2", 2, "progress", "pr", 12);
+        let Prep::Go(p) = prepare(
+            &s,
+            &k("a/x"),
+            Some(&k("q/x")),
+            "go",
+            "n1",
+            None,
+            "message",
+            Meta::default(),
+            20,
+        )
+        .unwrap() else {
+            panic!("refused")
+        };
+        assert_eq!(p.hops, 9);
     }
 
     fn k(s: &str) -> Key {
@@ -2796,6 +3099,126 @@ mod tests {
         assert_eq!(got.state, State::Stored);
     }
 
+    /// An answer's state and `limit`.
+    type Seen = (State, Option<String>);
+
+    /// `m/codex:1`'s assign to `p/claude:new` is answered by `p/claude:abc` (`n` messages first,
+    /// then a result, then another result); the answers' states.
+    fn flood(n: usize, kinds: &[&str]) -> (Vec<Seen>, Vec<Seen>) {
+        let (_d, s) = setup();
+        let (peer, roster, _) = peer_mail("m/codex:1", "x");
+        let a = assigned_new(&s, "m/codex:1", "p/claude:new", "a1");
+        let send = |kind: &str, rid: &str| {
+            let meta = Meta {
+                status: (kind == "result").then(|| "done".into()),
+                ..Default::default()
+            };
+            let mut env = peer_env("p/claude:abc", "m/codex:1", rid, kind, meta);
+            if let Frame::Envelope { reply_to, hops, .. } = &mut env {
+                (*reply_to, *hops) = (Some(a.message_id.clone()), a.hops as u32 + 1);
+            }
+            let got = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (got.state, got.limit)
+        };
+        let first = (0..n).map(|i| send("message", &format!("f{i}"))).collect();
+        let last = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| send(k, &format!("l{i}")))
+            .collect();
+        (first, last)
+    }
+
+    #[test]
+    fn a_peers_plain_messages_to_an_assign_hit_the_rate_limit() {
+        let (first, last) = flood(12, &["message"]);
+        assert!(
+            first.iter().all(|(st, _)| *st == State::Stored),
+            "{first:?}"
+        );
+        assert_eq!(last, [(State::Refused, Some(RATE.to_string()))]);
+    }
+
+    #[test]
+    fn a_peer_gets_one_result_past_the_rate_limit_not_two() {
+        let (_, last) = flood(12, &["result", "result"]);
+        assert_eq!(
+            last,
+            [
+                (State::Stored, None),
+                (State::Refused, Some(RATE.to_string()))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_peer_gets_the_first_cancel_of_its_assign_past_the_rate_limit() {
+        let (_d, s) = setup();
+        let (peer, roster, _) = peer_mail("m/claude:2", "x");
+        let send = |rid: &str, kind: &str, parent: Option<&String>| {
+            let meta = match kind {
+                "assign" => terms("y", 1060),
+                _ => Meta::default(),
+            };
+            let mut env = peer_env("p/codex:a", "m/claude:2", rid, kind, meta);
+            let Frame::Envelope { id, reply_to, .. } = &mut env else {
+                unreachable!()
+            };
+            *reply_to = parent.cloned();
+            let id = id.clone();
+            let got = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (id, got.state, got.limit)
+        };
+        let ids: Vec<String> = (0..12)
+            .map(|i| send(&format!("r{i}"), "assign", None).0)
+            .collect();
+        assert_eq!(send("r12", "assign", None).1, State::Refused);
+        assert_eq!(send("c1", "cancel", Some(&ids[0])).1, State::Stored);
+        let (_, state, limit) = send("c2", "cancel", Some(&ids[0]));
+        assert_eq!((state, limit.as_deref()), (State::Refused, Some(RATE)));
+        // Another ask has its own.
+        assert_eq!(send("c3", "cancel", Some(&ids[1])).1, State::Stored);
+    }
+
+    /// An ask at the last hop can still be stopped, once, on the asker's side and on ours.
+    #[test]
+    fn the_first_cancel_of_an_ask_passes_the_hop_limit() {
+        let (_d, s) = setup();
+        let ask = spark_assign(&s, MAX_HOPS - 1);
+        let cancel = |rid: &str| {
+            let (from, to) = ("a/spark", Some("b/spark"));
+            let meta = Meta::default();
+            prep(&s, from, to, rid, Some(&ask.id), "cancel", meta, 2)
+        };
+        store_local(&s, &go(cancel("c1"))).unwrap();
+        let Prep::Done(r) = cancel("c2") else {
+            panic!("a second cancel went")
+        };
+        assert_eq!(r.limit.as_deref(), Some(HOPS));
+
+        let (_d, s) = setup();
+        let (peer, roster, _) = peer_mail("m/claude:2", "x");
+        let send = |rid: &str, kind: &str, at: i64, parent: Option<String>, meta: Meta| {
+            let mut env = peer_env("p/codex:a", "m/claude:2", rid, kind, meta);
+            let Frame::Envelope {
+                id, reply_to, hops, ..
+            } = &mut env
+            else {
+                unreachable!()
+            };
+            (*reply_to, *hops) = (parent, at as u32);
+            let id = id.clone();
+            let got = receive(&s, &env, None, &peer, &roster, "m", &workers_on(), 1000).unwrap();
+            (id, got.state, got.limit)
+        };
+        let (ask, state, _) = send("r1", "assign", MAX_HOPS - 1, None, terms("y", 1060));
+        assert_eq!(state, State::Stored);
+        let cancel = |rid: &str| send(rid, "cancel", MAX_HOPS, Some(ask.clone()), Meta::default());
+        assert_eq!(cancel("c1").1, State::Stored);
+        let (_, state, limit) = cancel("c2");
+        assert_eq!((state, limit.as_deref()), (State::Refused, Some(HOPS)));
+    }
+
     /// A cancel must target the session its assignment targeted.
     #[test]
     fn receive_refuses_a_cancel_to_another_session_than_its_assigns() {
@@ -2922,6 +3345,10 @@ mod tests {
                 "{kind}"
             );
         }
+        // A Spark's assign to a coding session is no Spark request: still refused.
+        let env = peer_env("p/spark", "m/codex:a", "r2", "assign", terms("x", 1060));
+        let got = receive(&s, &env, None, &peer, &roster, "m", &config, 1000).unwrap();
+        assert_eq!(got.reason.as_deref(), Some("unsupported"));
         assert!(crate::holds::open(&s).unwrap().is_empty());
     }
 

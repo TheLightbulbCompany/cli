@@ -491,13 +491,9 @@ fn send_with_group_target_from_a_session_is_refused() {
     let short = e.short();
     sent_nothing(&e.run(&["send", &format!("{short}/*"), "hi", "--from", &key]));
     // The agent-ancestry route: the (debug-build) caller override names a process.
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
     sent_nothing(
         &e.cmd(&["send", "*", "hi"])
-            .env(
-                "LIGHTBULB_CONNECT_HOOK_CALLER",
-                format!("{}:{birth}", std::process::id()),
-            )
+            .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
             .output()
             .unwrap(),
     );
@@ -752,15 +748,7 @@ fn the_frame_names_the_terminal_and_name_senders() {
 fn send_from_an_agent_shell_sends_as_its_session_or_refuses() {
     let e = Env::new();
     let key = e.session(); // this test process, as a codex session
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    let o = e
-        .cmd(&["send", "bob", "from my shell", "--request-id", "s1"])
-        .env(
-            "LIGHTBULB_CONNECT_HOOK_CALLER",
-            format!("{}:{birth}", std::process::id()),
-        )
-        .output()
-        .unwrap();
+    let o = as_agent(&e, &["send", "bob", "from my shell", "--request-id", "s1"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         out(&o).starts_with("Sent as this Codex session.\n"),
@@ -776,10 +764,7 @@ fn send_from_an_agent_shell_sends_as_its_session_or_refuses() {
     // --from cannot speak for the terminal (or anyone else) from that shell; its own is fine.
     let pinned = |from: &str| {
         e.cmd(&["send", "bob", "x", "--from", from])
-            .env(
-                "LIGHTBULB_CONNECT_HOOK_CALLER",
-                format!("{}:{birth}", std::process::id()),
-            )
+            .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
             .output()
             .unwrap()
     };
@@ -958,6 +943,49 @@ fn a_refresh_adds_the_waiting_hooks() {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     for ev in ["Notification", "PermissionRequest"] {
         assert!(doc["hooks"][ev].is_array(), "refresh restores {ev}");
+    }
+}
+
+/// An app's `setup --no-downgrade` leaves the model choice as it is and downloads nothing, also
+/// when the installed copy runs it on itself, as a kept newer copy does.
+#[test]
+fn no_downgrade_leaves_the_model_choice_alone() {
+    for saved in ["", "memory_model = false\n", "memory_model = true\n"] {
+        let e = Env::new();
+        let file = e.state.path().join("config.toml");
+        std::fs::write(&file, saved).unwrap();
+        let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
+        for exe in [std::path::Path::new(EXE), &canon] {
+            for args in [
+                &["setup", "--no-downgrade"][..],
+                &["setup", "--no-downgrade", "--no-model"],
+            ] {
+                let o = e.base_cmd(Command::new(exe)).args(args).output().unwrap();
+                assert!(o.status.success(), "{}{}", out(&o), err(&o));
+                assert!(!out(&o).contains("Memory model"), "{}", out(&o));
+                let now = std::fs::read_to_string(&file).unwrap();
+                let kept = now.lines().filter(|l| l.starts_with("memory_model"));
+                assert_eq!(kept.collect::<Vec<_>>(), saved.lines().collect::<Vec<_>>());
+            }
+        }
+        assert!(!e.state.path().join("model").exists());
+    }
+}
+
+/// The daemon's own `setup --refresh` after an update downloads no model for someone who never
+/// chose it; a saved choice is followed.
+#[test]
+fn a_refresh_downloads_the_model_only_when_it_was_chosen() {
+    for (saved, downloads) in [
+        ("", false),
+        ("memory_model = false\n", false),
+        ("memory_model = true\n", true),
+    ] {
+        let e = Env::new();
+        std::fs::write(e.state.path().join("config.toml"), saved).unwrap();
+        let o = e.run(&["setup", "--refresh"]);
+        assert!(o.status.success(), "{}{}", out(&o), err(&o));
+        assert_eq!(out(&o).contains("Memory model"), downloads, "{saved:?}");
     }
 }
 
@@ -1188,6 +1216,34 @@ fn folder_off_hides_sessions_after_reload() {
     assert!(!config.to_lowercase().contains("/gone"), "{config}");
 }
 
+/// `args` run by an agent: this test process, pinned as one.
+fn as_agent(e: &Env, args: &[&str]) -> Output {
+    e.cmd(args)
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
+        .output()
+        .unwrap()
+}
+
+/// `o` is a person-only command's refusal of an agent.
+fn refused_for_agent(o: &Output) {
+    assert!(!o.status.success(), "{}", out(o));
+    let said = err(o);
+    assert!(said.contains("Run this from your own terminal"), "{said}");
+}
+
+/// An agent is refused before `folder` writes anything: no setting that is saved but not in effect.
+#[test]
+fn folder_from_an_agent_changes_nothing() {
+    let mut e = Env::new();
+    e.pin = Some(common::this_pin());
+    e.daemon(false, "", &[]);
+    let config = || std::fs::read_to_string(e.state.path().join("config.toml")).unwrap();
+    let before = config();
+    let dir = e.home.path().to_str().unwrap();
+    refused_for_agent(&as_agent(&e, &["folder", dir, "off"]));
+    assert_eq!(config(), before);
+}
+
 /// With the real install's layout (the default state dir under HOME), a command that starts
 /// the daemon starts it from the canonical binary, not from the binary it runs as: during an
 /// upgrade an old build's hook must not start an old daemon.
@@ -1371,6 +1427,71 @@ fn install_boots_the_job_out_before_it_stops_the_daemon() {
         calls.lines().any(|l| l.starts_with("bootstrap ")),
         "{calls}"
     );
+}
+
+/// `setup` run by an agent is refused before it touches anything: the launchd job stays
+/// loaded, the plist is not written, and the daemon keeps running.
+#[cfg(target_os = "macos")]
+#[test]
+fn install_from_an_agent_changes_nothing() {
+    let e = Env::new();
+    // A daemon that takes this test process for an agent above its callers.
+    let o = as_agent(&e, &["who"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let (shim, log) = launchctl_shim(&e.state.path().join("sock"));
+    let path = format!("{}:/usr/bin:/bin", shim.path().display());
+    let o = e
+        .cmd(&["daemon", "--install"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
+        .env_remove("LIGHTBULB_CONNECT_NO_LAUNCHCTL")
+        .env("LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE", "1")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    refused_for_agent(&o);
+    assert!(
+        !log.exists(),
+        "launchctl was called: {:?}",
+        std::fs::read_to_string(&log)
+    );
+    assert!(!e.home.path().join("Library/LaunchAgents").exists());
+    assert!(e.cmd(&["who"]).output().unwrap().status.success());
+}
+
+/// Every file under `dir`, with its bytes.
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                // Lightbulb's own state (db, log, binaries) is not an agent's config.
+                if p.file_name().is_some_and(|n| n != ".lightbulb") {
+                    todo.push(p);
+                }
+            } else if let Ok(b) = std::fs::read(&p) {
+                all.insert(p, b);
+            }
+        }
+    }
+    all
+}
+
+/// `setup --remove` run by an agent is refused before it strips the agent configs.
+#[test]
+fn remove_from_an_agent_changes_nothing() {
+    let mut e = Env::new();
+    // Pinned before `setup` starts the daemon: it is the daemon that refuses an agent.
+    e.pin = Some(common::this_pin());
+    let o = e.person(&["setup"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let before = tree(e.home.path());
+    let o = as_agent(&e, &["setup", "--remove"]);
+    refused_for_agent(&o);
+    // The daemon's own files (db, log, socket) may change; the agents' configs may not.
+    let after = tree(e.home.path());
+    assert!(before == after, "an agent config changed");
 }
 
 #[test]
@@ -1714,8 +1835,7 @@ fn memory_share_twice_is_refused() {
 #[test]
 fn memory_share_from_agent_shell_is_refused() {
     let mut e = Env::new();
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let id = remember(&e, "editor", "vim", "me")["entry_id"]
         .as_str()
@@ -1756,8 +1876,7 @@ fn Config_on(e: &Env) -> bool {
 #[test]
 fn sessions_turns_is_person_only() {
     let mut e = Env::new();
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let o = e.run(&["sessions", "turns", "off"]);
     assert!(
@@ -1823,8 +1942,7 @@ fn memory_list_repo_takes_a_bare_name() {
 fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
     let mut e = Env::new();
     // Pinned before the daemon starts: it is the daemon that refuses an agent (`common::Env`).
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
     let o = e.person(&["workers", "on"]);
     assert_eq!(o.status.code(), Some(1));
@@ -1856,17 +1974,8 @@ fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
     }
     assert!(!config().contains("network_workers"), "{}", config());
     // An agent's shell is refused before anything is written.
-    let pin = e.pin.clone().unwrap();
-    let o = e
-        .cmd(&["config", "set", "network_workers", "true"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    let o = as_agent(&e, &["config", "set", "network_workers", "true"]);
+    refused_for_agent(&o);
     assert!(!config().contains("network_workers"), "{}", config());
     e.pin = None;
     let o = e.person(&["config", "set", "network_workers", "true"]);
@@ -1892,37 +2001,18 @@ fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
 fn workers_commands_are_person_only_and_print_the_table() {
     let mut e = Env::new();
     // Pinned before the daemon starts: it is the daemon that refuses an agent (`common::Env`).
-    let birth = os::process(std::process::id()).unwrap().birth_micros;
-    e.pin = Some(format!("{}:{birth}", std::process::id()));
+    e.pin = Some(common::this_pin());
     e.daemon(false, "", &[]);
-    let pin = e.pin.clone().unwrap();
     for args in [&["workers"][..], &["workers", "off"], &["workers", "on"]] {
-        let o = e
-            .cmd(args)
-            .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-            .output()
-            .unwrap();
-        assert!(!o.status.success(), "{args:?}");
-        assert!(
-            err(&o).contains("Run this from your own terminal"),
-            "{}",
-            err(&o)
-        );
+        let o = as_agent(&e, args);
+        refused_for_agent(&o);
     }
     // Nothing was written by the refused `on`.
     assert!(!std::fs::read_to_string(e.state.path().join("config.toml"))
         .unwrap_or_default()
         .contains("workers_offer"));
-    let o = e
-        .cmd(&["workers", "show", "claude-1"])
-        .env("LIGHTBULB_CONNECT_HOOK_CALLER", &pin)
-        .output()
-        .unwrap();
-    assert!(
-        err(&o).contains("Run this from your own terminal"),
-        "{}",
-        err(&o)
-    );
+    let o = as_agent(&e, &["workers", "show", "claude-1"]);
+    refused_for_agent(&o);
     e.pin = None;
     for (args, want) in [
         (&["workers", "on", "--offer", "foo"][..], "\"foo\""),
@@ -1947,4 +2037,274 @@ fn workers_commands_are_person_only_and_print_the_table() {
     assert!(out(&o).lines().any(|l| l == "self  refused"), "{}", out(&o));
     let o = e.person(&["workers", "show", "claude-9"]);
     assert!(!o.status.success() && err(&o).contains("No worker claude-9"));
+}
+
+#[test]
+fn setup_runs_with_no_terminal_and_closed_stdin() {
+    let e = Env::new();
+    let o = e
+        .cmd(&["setup", "--no-model"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(e
+        .home
+        .path()
+        .join(".lightbulb/connect/bin/lightbulb")
+        .is_file());
+    assert!(!out(&o).contains('?'), "{}", out(&o));
+}
+
+#[test]
+fn no_downgrade_keeps_a_newer_installed_binary() {
+    let e = Env::new();
+    let canon = fake_installed(&e, "#!/bin/sh\necho 'lightbulb 99.0.0'\n");
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(
+        out(&o).contains("Kept the installed lightbulb 99.0.0"),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    assert!(std::fs::read_to_string(&canon).unwrap().contains("99.0.0"));
+    // Without the flag, the copy is replaced as before.
+    e.run(&["setup", "--no-model"]);
+    assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
+}
+
+/// `service start` from an agent is refused before anything is written.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_from_an_agent_changes_nothing() {
+    let e = Env::new();
+    std::fs::create_dir(e.home.path().join(".claude")).unwrap();
+    assert!(as_agent(&e, &["who"]).status.success());
+    let o = as_agent(&e, &["service", "start"]);
+    refused_for_agent(&o);
+    assert!(!e.home.path().join(".lightbulb").exists());
+    assert!(!e.home.path().join("Library/LaunchAgents").exists());
+    assert!(!e.home.path().join(".claude/settings.json").exists());
+}
+
+/// A person's `service start` installs the binary and the job, touches no agent's config, and
+/// is exit 0 again when run twice. launchctl is off (a temporary HOME never reaches launchd).
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_installs_the_job_and_no_agent_config() {
+    let e = Env::new();
+    let h = e.home.path();
+    std::fs::create_dir(h.join(".claude")).unwrap();
+    for _ in 0..2 {
+        let o = e.person(&["service", "start"]);
+        assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    }
+    assert!(h.join(".lightbulb/connect/bin/lightbulb").is_file());
+    assert!(h.join("Library/LaunchAgents").is_dir());
+    assert!(!h.join(".claude/settings.json").exists());
+    assert!(!h.join(".claude.json").exists());
+}
+
+#[test]
+fn setup_remove_deletes_the_setup_marker() {
+    let e = Env::new();
+    assert!(e.person(&["setup", "--no-model"]).status.success());
+    let marker = e.state.path().join("setup-version");
+    assert!(marker.exists(), "setup leaves its marker");
+    assert!(e.person(&["setup", "--remove"]).status.success());
+    assert!(!marker.exists(), "a removed setup is not refreshed again");
+}
+
+/// An agent is refused even when no daemon answers; nothing is written.
+#[test]
+fn service_start_from_an_agent_with_no_daemon_changes_nothing() {
+    let e = Env::new();
+    let o = as_agent(&e, &["service", "start"]);
+    refused_for_agent(&o);
+    assert!(!e.home.path().join(".lightbulb").exists());
+    assert!(!e.home.path().join("Library/LaunchAgents").exists());
+}
+
+fn fake_installed(e: &Env, body: &str) -> std::path::PathBuf {
+    let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
+    std::fs::create_dir_all(canon.parent().unwrap()).unwrap();
+    std::fs::write(&canon, body).unwrap();
+    std::fs::set_permissions(&canon, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    canon
+}
+
+/// A daemon that is not the installed version is replaced, and when the one that answers after
+/// is still not the installed version, the exit says so. (The fake install reports 99.0.0, a
+/// version no daemon here can be.)
+#[test]
+fn service_start_replaces_a_daemon_of_another_version() {
+    let e = Env::new();
+    assert!(e.run(&["who"]).status.success());
+    let lock = e.state.path().join("daemon.lock");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    fake_installed(&e, "#!/bin/sh\necho 'lightbulb 99.0.0'\n");
+    let o = e.person(&["service", "start"]);
+    let after = std::fs::read_to_string(&lock).unwrap();
+    assert_ne!(before, after, "the old daemon was stopped");
+    assert!(!o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("99.0.0"), "{}", err(&o));
+}
+
+/// An installed binary that fails on `--version` has no version: it is replaced.
+#[test]
+fn a_failing_installed_binary_has_no_version() {
+    let e = Env::new();
+    let canon = fake_installed(&e, "#!/bin/sh\necho 'lightbulb 99.0.0'\nexit 1\n");
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains("Kept"), "{}", out(&o));
+    assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
+}
+
+/// One that does not answer in time may be a newer one on a slow first start: it is left as it
+/// is, and the run fails so the app tries again.
+#[test]
+fn a_hung_installed_binary_is_kept_not_overwritten() {
+    let e = Env::new();
+    let body = "#!/bin/sh\nexec sleep 60\n";
+    let canon = fake_installed(&e, body);
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(!o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(std::fs::read_to_string(&canon).unwrap(), body);
+}
+
+/// A kept newer copy wires the agents itself (its hooks and skill are the new ones): this
+/// older binary runs its `setup`, once, also with `--no-downgrade`, and writes no config.
+#[test]
+fn a_kept_newer_copy_runs_its_own_setup() {
+    let e = Env::new();
+    std::fs::create_dir(e.home.path().join(".claude")).unwrap();
+    let args = e.home.path().join("args");
+    fake_installed(
+        &e,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'lightbulb 99.0.0'; else echo \"$@\" >> '{}'; fi\n",
+            args.display()
+        ),
+    );
+    let o = e.run(&["setup", "--no-model", "--no-downgrade", "--verbose"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(
+        std::fs::read_to_string(&args).unwrap().trim(),
+        "setup --verbose --no-downgrade"
+    );
+    assert!(!e.home.path().join(".claude/settings.json").exists());
+}
+
+/// `setup` after `service start` finds the right daemon running and leaves it alone.
+#[test]
+fn setup_leaves_a_daemon_of_the_installed_version_running() {
+    let e = Env::new();
+    assert!(e.person(&["service", "start"]).status.success());
+    let lock = e.state.path().join("daemon.lock");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    let o = e.person(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(before, std::fs::read_to_string(&lock).unwrap());
+    assert!(e.run(&["who"]).status.success());
+}
+
+/// launchd refusing the job after the old daemon was stopped still leaves a daemon running.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_starts_a_daemon_when_launchd_refuses_the_job() {
+    let e = Env::new();
+    let (_shim, _, path) = shim_env(true);
+    let o = person_with_shim(&e, &path, &["service", "start"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(e.run(&["who"]).status.success());
+    assert!(e.state.path().join("sock").exists());
+}
+
+/// `launchctl` shim: logs each call's verb; `print` (is the job loaded?) says no, so does `fail`.
+#[cfg(target_os = "macos")]
+fn shim_env(fail_all: bool) -> (tempfile::TempDir, std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let shim = tempfile::tempdir().unwrap();
+    let log = shim.path().join("calls");
+    let bin = shim.path().join("launchctl");
+    let body = if fail_all {
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\nexit 1\n", log.display())
+    } else {
+        format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\n[ \"$1\" = print ] && exit 1\nexit 0\n",
+            log.display()
+        )
+    };
+    std::fs::write(&bin, body).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("PATH={}:/usr/bin:/bin", shim.path().display());
+    (shim, log, path)
+}
+
+#[cfg(target_os = "macos")]
+fn person_with_shim(e: &Env, path: &str, args: &[&str]) -> Output {
+    let mut argv = vec![
+        "/usr/bin/perl",
+        "-e",
+        "exit(system(@ARGV) >> 8)",
+        "/usr/bin/env",
+        "-u",
+        "LIGHTBULB_CONNECT_NO_LAUNCHCTL",
+        "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE=1",
+        path,
+        common::EXE,
+    ];
+    argv.extend_from_slice(args);
+    e.detached(&argv, "")
+}
+
+/// A right daemon with the right plist but no loaded job: only the load step runs; the daemon
+/// is not stopped and the job is not booted out.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_loads_an_unloaded_job_without_stopping_the_daemon() {
+    let e = Env::new();
+    assert!(e.person(&["service", "start"]).status.success());
+    let lock = e.state.path().join("daemon.lock");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    let (_shim, log, path) = shim_env(false);
+    let o = person_with_shim(&e, &path, &["service", "start"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("bootstrap"), "{calls}");
+    assert!(
+        !calls.contains("bootout") && !calls.contains("kickstart -k"),
+        "{calls}"
+    );
+    assert_eq!(before, std::fs::read_to_string(&lock).unwrap());
+}
+
+/// A plist that cannot be written leaves the old daemon running, and the run still ends with one.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unwritable_launchagents_dir_leaves_a_daemon_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    assert!(e.run(&["who"]).status.success());
+    let la = e.home.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&la).unwrap();
+    std::fs::set_permissions(&la, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (_shim, log, path) = shim_env(false);
+    let o = person_with_shim(&e, &path, &["service", "start"]);
+    std::fs::set_permissions(&la, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(e.run(&["who"]).status.success(), "{}{}", out(&o), err(&o));
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!calls.contains("bootout"), "nothing was stopped: {calls}");
+}
+
+/// Only output that reads exactly `lightbulb x.y.z` is a version.
+#[test]
+fn only_a_lightbulb_version_line_counts_as_the_installed_version() {
+    let e = Env::new();
+    let canon = fake_installed(&e, "#!/bin/sh\necho 'something else 99.0.0'\n");
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains("Kept"), "{}", out(&o));
+    assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
 }

@@ -14,6 +14,8 @@
 //! Mail: an `envelope` is checked and stored by `mail::receive` and answered with an `ack`;
 //! later changes to it go back as `receipt`s. The sender's outbox (`outbox`) is flushed on
 //! each `hello` and every second.
+//!
+//! Files: every stream after the first asks for one file (`files::serve`).
 
 pub mod frames;
 mod memsync;
@@ -23,9 +25,10 @@ use crate::mail::{self, State};
 use crate::memory;
 use crate::roster::{self, Entry, Roster};
 use crate::sessions::Key;
+use crate::spark;
 use crate::workers::{self, Taken};
 use crate::Result;
-use crate::{holds, identity, outbox, relay};
+use crate::{files, holds, identity, outbox, relay};
 use frames::Frame;
 use iroh::endpoint::{presets, Connection, VarInt};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, Watcher};
@@ -34,7 +37,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 /// Whether a peer's out-of-range memory head for our key was logged (`memory::saw`).
@@ -49,6 +52,8 @@ const PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ENTRIES: usize = 500;
 /// Every member is redialed this often (through each relay too), within the 60 s cap.
 const REDIAL: Duration = Duration::from_secs(30);
+/// How long after a connection another one can still be the peer's crossing dial (`adopt`).
+const CROSSING: Duration = Duration::from_secs(10);
 /// Entries one connection may hold waiting for their parents.
 const MAX_PENDING: usize = 10_000;
 const JOIN_WAIT: Duration = Duration::from_secs(600);
@@ -389,6 +394,8 @@ struct Link {
     tx: Tx,
     /// The member key that dialed this connection.
     dialer: String,
+    /// When it was adopted.
+    since: Instant,
     protocol: Protocol,
     /// Its last `hello` said it syncs memory.
     memory: bool,
@@ -588,6 +595,11 @@ impl Peers {
             .map(f)
     }
 
+    /// `member`'s connection, for a file stream of its own (`files::fetch`).
+    pub fn conn_of(&self, member: &str) -> Option<Connection> {
+        self.ok_link(member, |l| l.conn.clone())
+    }
+
     /// Queues `f` on `member`'s connection; fails when it has none.
     pub fn send(&self, member: &str, f: Frame) -> Result<()> {
         match self.ok_link(member, |l| l.tx.send((f, None)).is_ok()) {
@@ -603,13 +615,14 @@ impl Peers {
     }
 
     /// Takes `conn` (dialed by `dialer`) as `key`'s connection, unless the one held wins: of
-    /// two connections, the one the lower member key dialed; of two dialed by the same side,
-    /// the newer. The loser is closed.
+    /// two that crossed, the one the lower member key dialed; else the newer. The loser is
+    /// closed. A member dials only when it holds no link, so one that dials long after the link
+    /// held came up has lost it (its daemon crashed): the held one is dead, whoever dialed it.
     fn adopt(&self, key: &str, me: &str, conn: &Connection, dialer: &str, tx: &Tx) -> bool {
         let lower = key.min(me);
         let mut live = self.live.lock().unwrap();
         if let Some(old) = live.get(key) {
-            if old.dialer == lower && dialer != lower {
+            if old.dialer == lower && dialer != lower && old.since.elapsed() < CROSSING {
                 return false;
             }
             old.conn.close(VarInt::from_u32(SUPERSEDED), b"superseded");
@@ -618,6 +631,7 @@ impl Peers {
             conn: conn.clone(),
             tx: tx.clone(),
             dialer: dialer.to_string(),
+            since: Instant::now(),
             protocol: Protocol::Unknown,
             memory: false,
             heads_sent: None,
@@ -1079,6 +1093,7 @@ impl Net {
             tokio::select! {
                 _ = writer => {}
                 _ = reader => {}
+                _ = files::serve(d.clone(), key.clone(), conn.clone()) => {}
             }
         }
         // The peer took another connection from our key in this one's place: for a workspace's
@@ -1277,7 +1292,14 @@ impl Net {
 /// One whose `from` is not the member's own is dropped unanswered.
 /// An `app_*` envelope (the retired relay of a hosted app's call) is dropped unanswered.
 fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx: &Tx) {
-    let Frame::Envelope { id, to, kind, .. } = env else {
+    let Frame::Envelope {
+        id,
+        to,
+        kind,
+        files,
+        ..
+    } = env
+    else {
         return;
     };
     if kind.starts_with("app_") {
@@ -1316,7 +1338,7 @@ fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx:
             state,
             reason,
             limit,
-            fresh: _,
+            fresh,
             taken,
             cancelled,
         }) => {
@@ -1328,6 +1350,10 @@ fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx:
                     if let Ok(Some(h)) = holds::get(&store, hold) {
                         holds::shown(d, &team, &store, &h);
                     }
+                }
+                (Some(Taken::Start), _) if spark::is_spark(to) => {
+                    drop((store, team));
+                    spark::release(d, id);
                 }
                 (Some(Taken::Start), _) => {
                     drop((store, team));
@@ -1341,6 +1367,11 @@ fn receive(d: &Arc<Daemon>, key: &str, env: &Frame, raw: &serde_json::Value, tx:
                     if let Err(e) = workers::cancel(d, &assign, &by) {
                         eprintln!("net: cancel for {assign}: {e}");
                     }
+                }
+                // Mail with files has no mailbox row yet (`mail::record`).
+                _ if state == State::Stored && fresh && !files.is_empty() => {
+                    drop((store, team));
+                    spark::release(d, id);
                 }
                 _ if state == State::Stored => {
                     drop((store, team));

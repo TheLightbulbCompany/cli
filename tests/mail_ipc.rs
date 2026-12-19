@@ -50,6 +50,7 @@ async fn send_wakes_a_waiting_inbox_and_the_receipt_walks_to_delivered() {
     )
     .await;
     let to = reg["key"].as_str().unwrap().to_string();
+    let sender = format!("{}/codex:a", to.split('/').next().unwrap());
 
     // A second connection waits on the inbox before anything is sent.
     let (mut l2, mut w2) = connect(&sock).await;
@@ -67,7 +68,7 @@ async fn send_wakes_a_waiting_inbox_and_the_receipt_walks_to_delivered() {
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 2, "op": "send", "from": "x/codex:a",
+        json!({"id": 2, "op": "send", "from": sender,
         "to": to, "text": "hello", "request_id": "r1"}),
     )
     .await;
@@ -78,19 +79,19 @@ async fn send_wakes_a_waiting_inbox_and_the_receipt_walks_to_delivered() {
     let got = waiter.await.unwrap();
     assert_eq!(got["ok"], true);
     assert_eq!(got["messages"][0]["text"], "hello");
-    assert_eq!(got["messages"][0]["from"], "x/codex:a");
+    assert_eq!(got["messages"][0]["from"], sender);
 
     let r = call(
         &mut l,
         &mut w,
-        json!({"id": 3, "op": "receipt", "from": "x/codex:a", "request_id": "r1"}),
+        json!({"id": 3, "op": "receipt", "from": sender, "request_id": "r1"}),
     )
     .await;
     assert_eq!(r["receipt"]["state"], "delivered");
     let r = call(
         &mut l,
         &mut w,
-        json!({"id": 4, "op": "receipt", "from": "x/codex:a", "request_id": "nope"}),
+        json!({"id": 4, "op": "receipt", "from": sender, "request_id": "nope"}),
     )
     .await;
     assert_eq!(r["error"], "not_found");
@@ -120,11 +121,15 @@ async fn shutdown_ends_a_waiting_inbox_promptly() {
     tokio::spawn(async move { daemon::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
+    let short = call(&mut l, &mut w, json!({"id": 0, "op": "status"})).await["member_key_short"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let waiter = tokio::spawn(async move {
         call(
             &mut l,
             &mut w,
-            json!({"id": 1, "op": "inbox", "key": "x/codex:z", "wait_secs": 60}),
+            json!({"id": 1, "op": "inbox", "key": format!("{short}/codex:z"), "wait_secs": 60}),
         )
         .await
     });
@@ -168,7 +173,7 @@ async fn mail_arriving_after_a_waiting_inbox_hung_up_stays_in_the_mailbox() {
     let sent = call(
         &mut l,
         &mut w,
-        json!({"id": 2, "op": "send", "from": "x/claude:a", "to": key, "text": "kept",
+        json!({"id": 2, "op": "send", "from": format!("{short}/claude:a"), "to": key, "text": "kept",
             "request_id": "r1"}),
     )
     .await;
@@ -254,7 +259,7 @@ async fn send_qualifies_a_bare_name_and_refuses_bad_addresses() {
         .unwrap()
         .to_string();
     let send = |to: &str, rid: &str| {
-        json!({"id": 2, "op": "send", "from": "x/claude:a", "to": to, "text": "hi",
+        json!({"id": 2, "op": "send", "from": format!("{short}/claude:a"), "to": to, "text": "hi",
             "request_id": rid})
     };
     let r = call(&mut l, &mut w, send("desk", "n1")).await;
@@ -310,7 +315,7 @@ async fn a_peer_hanging_up_as_mail_arrives_never_loses_the_message() {
         w2.write_all(format!("{req}\n").as_bytes()).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         // Send and hang up at the same instant: both reach the daemon in one go.
-        let send = json!({"id": 2, "op": "send", "from": "x/claude:a", "to": key,
+        let send = json!({"id": 2, "op": "send", "from": format!("{short}/claude:a"), "to": key,
             "text": "kept", "request_id": format!("r{i}")});
         w.write_all(format!("{send}\n").as_bytes()).await.unwrap();
         drop((r2, w2));
@@ -397,6 +402,7 @@ async fn an_assignment_is_delivered_with_its_fields_and_its_reply_is_its_result(
     assert_eq!(m["kind"], "result");
     assert_eq!(m["status"], "done");
     assert_eq!(m["reply_to"], assign_id);
+    assert_eq!(m["reply_to_request"], "as1");
     let f = m["framed"].as_str().unwrap();
     assert!(f.starts_with("[Lightbulb result from "), "{f}");
     assert!(f.contains("\"replyTo\":\"as1\""), "{f}");
@@ -515,6 +521,7 @@ async fn an_assignment_past_its_deadline_fails_timed_out_in_the_askers_inbox() {
     assert_eq!(ms[0]["status"], "failed");
     assert_eq!(ms[0]["reason"], "timed_out");
     assert_eq!(ms[0]["reply_to"], assign_id);
+    assert_eq!(ms[0]["reply_to_request"], "as1");
     assert_eq!(ms[0]["from"], b);
     let r = call(
         &mut l,

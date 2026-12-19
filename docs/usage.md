@@ -115,7 +115,7 @@ Nothing is sent anywhere but your teammates' computers; the one request memory m
 
 Everyone on the network is trusted: a message from a member goes straight to the session it
 names, and an invite is the approval for a join. Nothing is held and nothing asks you, but an
-agent's own `join` on a Mac, which you confirm in a dialog. To stop
+agent's own `invite`, and its `join` on a Mac, which you confirm in a dialog. To stop
 someone, `lightbulb remove <name>`. When an agent's invite brings someone in, a dialog tells you
 (Keep or Remove).
 

@@ -31,7 +31,8 @@ not expired.
 An invite is the approval: whoever holds a live link joins with no one asked, and every member of
 the network is trusted. In a flat network any member can mint a link and so add a member that is
 not verified (shown "(not verified)"). Accepted: members are trusted. Removing a member
-(`lightbulb remove`) is how you take that back. When an agent's invite brings someone in, a
+(`lightbulb remove`) is how you take that back. An agent on your computer gets a link only after you
+press Invite in a dialog. When an agent's invite brings someone in, a
 dialog tells the person and offers Remove; an agent's invite is always one-time.
 
 There is one kind of member. Every member is its own person: its person id is its own key, and
@@ -45,8 +46,9 @@ is a convenience; the full line or link is the strongest path. While the inviter
 runs, a second endpoint whose key is derived from the code (Argon2id, 64 MiB, 3 passes, so
 each guess is costly) serves the full invite once. It closes after the first hand-off, after 5
 bad callers, after 10 minutes, or when the invite expires, and nothing listens when no code
-invite is live. The code never serves the printed invite: it serves a fresh one-time invite
-made for it alone, so a code works once. The
+invite is live. A code works once: for a one-time invite (every agent's) it serves that same invite,
+so the code and the link together let in one person; for a reusable one it serves a fresh one-time
+invite made for it alone, never the reusable link. The
 code is never logged, but it appears in shell history and `ps` on the joiner's computer; it
 is dead once used or after 10 minutes. 5 junk connections can close a live code (denial of
 service only; fall back to the full line).
@@ -91,16 +93,21 @@ is held and there is no per-person Allow or policy. Membership is the only gate,
 remove <name>` ends it. Messaging and assigning to a session that already exists are gated only by team membership.
 Messages between sessions on this computer always get through.
 
-A join is admitted by its invite, with no dialog on the inviter's side. The signed `admit` records who minted the
+A join is admitted by its invite: no dialog asks the inviter again. The signed `admit` records who minted the
 invite when it was an agent's, down to the session (`<member>/<session>`), shown as "admitted by"
 in `lightbulb team`.
 
-An agent may invite; only a person at a terminal can remove a member, leave a network or change
+An agent may invite once its person allows it: before any link is made or shown to it, a native dialog on
+this computer says `<agent> wants to invite someone to your team.` and `Whoever joins can see your
+sessions and ask your Spark to do things.`, with Don't invite (the default) and Invite. No answer in
+10 minutes is a no. A live reusable link can be read from `state.db` by anything running as you, with
+no dialog. With no dialog (over SSH, on Linux) the invite is refused, and the person runs
+`lightbulb invite` themselves. Only a person at a terminal can remove a member, leave a network or change
 the relay: a command run from an agent's shell or tools is refused. It does not stop a program
 that you run yourself as your own user.
 
 On macOS an agent's join first asks the person in a native dialog on this computer, before anything is dialed: `An agent on this computer asked to join a team, invited by computer <key>. Teammates
-there will see your sessions' names, folders and status.`, with Join and Don't join. Don't join is
+there will see your sessions' names, folders and status, and their Spark can ask yours to do things.`, with Join and Don't join. Don't join is
 the default, and it gives up after 10 minutes as a no. With no dialog
 (over SSH, say) the join is refused, and the person runs `lightbulb join` in their own terminal. A
 person's terminal and an agent's join off macOS are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
@@ -110,6 +117,15 @@ The other prompts are that notice for an agent's invite and the request to start
 on this computer (`lightbulb held`, `approve H<n>`). That request is answered by the person only,
 once per member: Always allow or refuse, and revocable with `lightbulb workers policy`. An
 envelope that carries an A2A body is refused `unsupported`.
+
+Teammates see your sessions' names, folders and status, and their Spark can ask your Spark to do
+things. Joining the team is the only grant for that. Any member may ask any teammate's Spark to do
+something (an `assign` to `<member>/spark`), and nothing in Lightbulb holds, declines or asks
+about it. The receiving Spark treats the request as the asker's words and applies its own
+person's settings and approvals before it acts. Files that arrive with a request are stored
+`0600` in the state folder, marked as downloaded (quarantined) on macOS when handed to a folder,
+and never opened or run by Lightbulb. Remove the member (`lightbulb remove`) to take the grant
+back.
 
 Each peer connection's send queue is bounded (256 frames). A peer that stalls is disconnected and
 reconnects, so one slow peer cannot grow this computer's memory.
@@ -166,10 +182,11 @@ wrote it.
 Two limits stop agents from messaging each other forever:
 
 - **Rate:** at most 12 messages in 10 minutes from one sender to one session. Your computer
-  counts what it sends, and the receiving computer counts what it gets from each person.
+  counts what it sends, and the receiving computer counts what it gets from each person. The first
+  result of an assignment, and its asker's first cancel, always pass.
 - **Hops:** each agent reply in a chain counts one hop. A message a person types is hop 0. A
-  message at hop 20 is refused, so 19 agent replies get through. A person must speak to start a
-  new chain.
+  message at hop 20 is refused, so 19 agent replies get through. The asker's first cancel of an
+  assignment always passes. A person must speak to start a new chain.
 
 A refused message's receipt says which limit it hit. A message is at most 64 KiB of text.
 

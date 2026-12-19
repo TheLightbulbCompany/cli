@@ -400,6 +400,11 @@ fn pass(
                     });
             }
             Kind::Meta => {
+                // A member alone in the team names itself: nobody knows it by another name, and
+                // there is no name to clash with.
+                if let Some(n) = e.body["name"].as_str().filter(|_| r.is_solo(&e.signer)) {
+                    r.members.get_mut(&e.signer).expect("solo").name = n.to_string();
+                }
                 if let Some(n) = e.body["team_name"].as_str() {
                     r.team_name = n.to_string();
                 }
@@ -871,6 +876,20 @@ mod tests {
         gb["cloud"] = true.into();
         let marked = Entry::signed(&f, vec![], Kind::Admit, gb, 1);
         assert_eq!(replay(&[marked]).members[&f.key].person_id, f.key);
+    }
+
+    #[test]
+    fn a_member_names_itself_only_while_alone() {
+        let (f, c) = (id(), id());
+        let g = genesis(&f);
+        let m = op(&f, &g, Kind::Meta, json!({"name": "riley"}));
+        let ac = admit(&f, &m, &c.key, "c");
+        let late = op(&f, &ac, Kind::Meta, json!({"name": "zed"}));
+        let other = op(&c, &late, Kind::Meta, json!({"name": "zed"}));
+        let r = replay(&[g, m, ac, late, other]);
+        assert_eq!(r.members[&f.key].name, "riley");
+        assert_eq!(r.members[&c.key].name, "c");
+        assert_eq!(r.team_name, "acme");
     }
 
     #[test]

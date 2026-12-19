@@ -238,6 +238,8 @@ pub struct Message {
     pub sig: Option<String>,
     /// The sender's `sent_at` that `sig` covers (`sent_at` is this computer's arrival time).
     pub signed_at: Option<i64>,
+    /// Files on it, as `files::FileRef::wire` refs (only to a Spark address).
+    pub files: Vec<String>,
 }
 
 fn row_session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
@@ -313,6 +315,10 @@ pub(crate) fn row_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
             .unwrap_or_default(),
         sig: r.get("sig")?,
         signed_at: r.get("signed_at")?,
+        files: r
+            .get::<_, Option<String>>("files")?
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -321,10 +327,10 @@ pub(crate) fn row_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
 /// `sessions`: why it ended, what a waiting one waits for, whether it is headless, and when its
 /// Stop hook last held it for unanswered work. `messages`: the message an answer answers
 /// (`reply_to`), an assignment's terms (`meta`, JSON), the sender's signature and the stamp it
-/// covers (`sig`, `signed_at`). `holds`: its kind. No longer written (kept so the count and
-/// older builds stay): `messages.a2a`, `messages.authority_id`, `approvals`' `resource`,
+/// covers (`sig`, `signed_at`), its files (`files`, JSON refs, NULL for none). `holds`: its
+/// kind. No longer written (kept so the count and older builds stay): `messages.a2a`, `messages.authority_id`, `approvals`' `resource`,
 /// `skill`, `requester` and `operands_hash`, `holds`' `requester`, `skill` and `relayed_by`, `rules`.
-const ADDED_COLUMNS: [(&str, &str, &str); 18] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 19] = [
     ("sessions", "reason", "TEXT"),
     ("sessions", "waiting_for", "TEXT"),
     ("sessions", "headless", "INTEGER"),
@@ -335,6 +341,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 18] = [
     ("messages", "sig", "TEXT"),
     ("messages", "signed_at", "INTEGER"),
     ("messages", "authority_id", "TEXT"),
+    ("messages", "files", "TEXT"),
     ("approvals", "resource", "TEXT"),
     ("approvals", "skill", "TEXT"),
     ("approvals", "requester", "TEXT"),
@@ -891,8 +898,8 @@ impl Store {
     pub fn put_message(&self, m: &Message) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT INTO messages (id, request_id, from_key, to_key, kind, thread, hops, origin, \
-             body, sent_at, reply_to, meta, sig, signed_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             body, sent_at, reply_to, meta, sig, signed_at, files) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 m.id,
                 m.request_id,
@@ -908,6 +915,8 @@ impl Store {
                 (!m.meta.is_empty()).then(|| serde_json::to_string(&m.meta).unwrap_or_default()),
                 m.sig,
                 m.signed_at,
+                // No files: NULL, as an empty `meta` is.
+                (!m.files.is_empty()).then(|| serde_json::to_string(&m.files).unwrap_or_default()),
             ],
         )?;
         Ok(())

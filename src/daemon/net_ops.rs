@@ -52,8 +52,8 @@ struct Gate {
 
 fn gate(op: &str) -> Gate {
     Gate {
-        person_only: op == "team.remove",
-        member: matches!(op, "team.remove" | "team.invite"),
+        person_only: matches!(op, "team.remove" | "team.invite_cancel"),
+        member: matches!(op, "team.remove" | "team.invite" | "team.invite_cancel"),
     }
 }
 
@@ -79,7 +79,15 @@ pub fn remove_member(d: &Daemon, key: &str) {
     }
 }
 
-pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) -> Response {
+/// `agent`: the agent session asking for an invite, if it is one (`ipc::op`).
+pub fn handle(
+    id: u64,
+    op: &str,
+    body: &Value,
+    daemon: &Daemon,
+    caller: Caller,
+    agent: Option<String>,
+) -> Response {
     if op.starts_with("team.") {
         let invite = if op == "team.invite" {
             match serde_json::from_value::<Option<Invite>>(body["mode"].clone()) {
@@ -90,23 +98,15 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
             Invite::default()
         };
         // An agent's link is for one join, whatever it asked for; only a person mints the rest.
-        let actor = caller.actor(&daemon.store.lock().unwrap());
-        let agent = actor
-            .clone()
-            .filter(|a| op == "team.invite" && a != "local");
         let invite = if agent.is_some() {
             Invite::Once
         } else {
             invite
         };
         let gate = gate(op);
-        // Removal needs a person at the socket, before any authority check; an invite, a join
-        // (on macOS once its person confirms) and an answer also take a resolved agent session
-        // (`Caller::actor`).
+        // Removal needs a person at the socket, before any authority check; an invite (checked in
+        // `ipc::op`), a join and an answer also take a resolved agent session (`Caller::actor`).
         if gate.person_only && !caller.is_person() {
-            return refused(id, "not_a_person");
-        }
-        if op == "team.invite" && actor.is_none() {
             return refused(id, "not_a_person");
         }
         let mut team = daemon.team.lock().unwrap();
@@ -149,6 +149,7 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
         // from (`config`, `team`, `default` or `none`); the snapshot `status` reads too.
         "relay.get" => Response::ok(id, json!(*daemon.peers.relays.lock().unwrap())),
         "relay.set" => relay_set(id, body, daemon, caller),
+        "reload" if !caller.is_person() => super::ipc::refused(id, "not_a_person"),
         "reload" => match reload(daemon) {
             Ok(()) => Response::ok(id, json!({})),
             Err(e) => {
@@ -162,7 +163,7 @@ pub fn handle(id: u64, op: &str, body: &Value, daemon: &Daemon, caller: Caller) 
 
 /// `reload {}` -> `{}`: re-reads `config.toml` into `TeamState`, and rebuilds the presence (a
 /// session under a folder turned off leaves it). Every file the daemon reads at start and may
-/// read again is re-read here. Not person-only: `config.toml` is the agent's to write anyway.
+/// read again is re-read here. Person-only over the socket (`handle`).
 pub fn reload(daemon: &Daemon) -> crate::Result<()> {
     let config = crate::config::Config::load(&daemon.dir)?;
     let off = super::canonical_off(&config);
@@ -501,6 +502,23 @@ impl TeamOps<'_> {
         if member && !r.members.contains_key(&me_key) {
             return Ok(Response::err(id, NOT_MEMBER));
         }
+        // Only a person names itself: an agent's dialog says nothing of a name.
+        let name = body["name"].as_str().filter(|_| self.agent.is_none());
+        if let (Some(name), "team.invite") = (name.map(str::trim), op) {
+            if !crate::admission::fits(name) {
+                return Ok(refused(id, crate::admission::BAD_NAME));
+            }
+            let old = &r.members[&me_key].name;
+            if r.is_solo(&me_key) && old != name {
+                let mut meta = json!({"name": name});
+                // A network starts out called after its founder.
+                if r.team_name == *old {
+                    meta["team_name"] = name.into();
+                }
+                self.write(Kind::Meta, meta)?;
+            }
+        }
+        let r = &self.team.roster;
         let target = || {
             let who = body["member"].as_str()?;
             r.members.get(who).cloned().or_else(|| {
@@ -512,8 +530,9 @@ impl TeamOps<'_> {
             })
         };
         Ok(match op {
-            // `team.get {}` -> `{team_id, name, members, heads}`, each member with `online`
-            // (this computer always).
+            // `team.get {}` -> `{team_id, name, members, heads, live_invites}`, each member with
+            // `online` (this computer always); `live_invites`: the `invite_id`s (never a link) of
+            // this computer's invites that still work.
             "team.get" => {
                 let online = self.daemon.peers.online();
                 let members: Vec<Value> = r
@@ -525,13 +544,20 @@ impl TeamOps<'_> {
                         v
                     })
                     .collect();
+                let live_invites: Vec<&String> = r
+                    .links
+                    .values()
+                    .filter(|l| l.signer == me_key && l.expires_at > self.now)
+                    .map(|l| &l.ticket_id)
+                    .collect();
                 Response::ok(
                     id,
                     json!({"team_id": r.team_id, "name": r.team_name, "members": members,
+                        "live_invites": live_invites,
                         "heads": r.heads, "removed": removed_notice(self.daemon)}),
                 )
             }
-            // `team.invite {mode}` -> `{ticket, line, app_link, expires_at, replaced}`. `reusable`
+            // `team.invite {mode, name?}` -> `{ticket, line, app_link, expires_at, replaced}`. `reusable`
             // (and `open`) reprint this member's live link of that mode, minting one if none.
             "team.invite" => {
                 let mode = LINK_MODE;
@@ -568,9 +594,26 @@ impl TeamOps<'_> {
                     id,
                     json!({"line": ticket::join_line(&s), "app_link": ticket::app_link(&s),
                         "link": ticket::web_link(&s),
-                        "ticket": s, "expires_at": t.expires_at, "replaced": replaced,
+                        "ticket": s, "invite_id": t.ticket_id, "expires_at": t.expires_at,
+                        "replaced": replaced,
                         "mode": invite}),
                 )
+            }
+            // `team.invite_cancel {invite_id}` -> `{}`: ends the one-time invite `invite_id`
+            // (the `invite_id` of its `team.invite`); a used, ended or unknown id is `not_found`.
+            "team.invite_cancel" => {
+                let open = body["invite_id"].as_str().is_some_and(|i| {
+                    r.links
+                        .get(i)
+                        .is_some_and(|l| l.once && l.signer == me_key && l.expires_at > self.now)
+                });
+                if !open {
+                    return Ok(Response::err(id, NOT_FOUND));
+                }
+                // ponytail: this is the `invite --new` route, which ends every live link of this
+                // computer, not just this one. A per-link end entry if that cost shows.
+                self.new_link(LINK_MODE, false, true)?;
+                Response::ok(id, json!({}))
             }
             // `team.remove {member}` -> `{name, line}`: the removal ends every live link, so a
             // new one follows it.
@@ -629,7 +672,8 @@ impl TeamOps<'_> {
     }
 }
 
-/// A fresh once `ask` link for an invite code to serve (`code::offer`): its ticket.
+/// A fresh once link for the code of a person's reusable invite to serve (`code::offer`): its
+/// ticket.
 pub(crate) fn code_link(daemon: &Daemon) -> crate::Result<ticket::Ticket> {
     let mut team = daemon.team.lock().unwrap();
     let store = daemon.store.lock().unwrap();
@@ -751,6 +795,29 @@ mod tests {
         assert!(!person_walk(child, None));
         kill(child);
         claude.wait().unwrap();
+    }
+
+    #[test]
+    fn a_spark_agent_above_is_no_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("spark-agent");
+        std::fs::copy(std::env::current_exe().unwrap(), &agent).unwrap();
+        let (mut spark, child) = child_of(
+            &agent,
+            &[
+                "--exact",
+                "daemon::net_ops::tests::sleep_under_me",
+                "--ignored",
+                "--nocapture",
+            ],
+        );
+        assert_eq!(
+            caller::classify(&os::parent(child).unwrap().executable),
+            Some("spark")
+        );
+        assert!(!no_agent(caller::ancestors_pinned(child, None)));
+        kill(child);
+        spark.wait().unwrap();
     }
 
     /// A same-uid process that made itself non-dumpable (`cua-spacesd`) hides its `exe`: it is

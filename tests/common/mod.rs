@@ -15,7 +15,7 @@ use lightbulb::net::{ALPN, PROTOCOL};
 use lightbulb::roster::{self, Entry, Kind};
 use lightbulb::store::Store;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -102,6 +102,13 @@ impl Env {
         }
         c.stdout(log.try_clone().unwrap()).stderr(log);
         let mut child = c.spawn().unwrap();
+        // Stops the daemon when this test process is gone (killed, so no `Env` was dropped): the
+        // pipe's end it reads closes then.
+        let mut watch = Command::new("/bin/sh")
+            .args(["-c", "read _; kill $0", &child.id().to_string()])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let ping = || {
             UnixStream::connect(self.state.path().join("sock")).is_ok_and(|mut s| {
                 let mut line = String::new();
@@ -115,7 +122,12 @@ impl Env {
             assert!(child.try_wait().unwrap().is_none(), "the daemon exited");
             ping()
         });
-        std::thread::spawn(move || child.wait());
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            // Not `wait`: that closes the pipe, and the pid may name another process by now.
+            let _ = watch.kill();
+            watch.wait()
+        });
     }
 
     /// This computer's member prefix.
@@ -227,14 +239,23 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        if let Ok(mut s) = UnixStream::connect(self.state.path().join("sock")) {
-            let _ = writeln!(s, r#"{{"id":1,"op":"shutdown"}}"#);
-            let _ = s.read(&mut [0; 64]);
+        // Detached: `shutdown` is person-only, and the suite may run under an agent.
+        if self.state.path().join("sock").exists() {
+            socket_call(self, &json!({"id":1,"op":"shutdown"}));
         }
     }
 }
 
 /// `seed_team` (kept for the tests that name a pair: members trust each other).
+/// `pid:birth` of this test process, for `LIGHTBULB_CONNECT_HOOK_CALLER` / `Env::pin`: the
+/// daemon then takes the test for an agent.
+pub fn this_pin() -> String {
+    let birth = lightbulb::os::process(std::process::id())
+        .unwrap()
+        .birth_micros;
+    format!("{}:{birth}", std::process::id())
+}
+
 pub fn seed_pair(a: &Env, b: &Env) -> [Entry; 2] {
     seed_team(a, b)
 }
@@ -366,10 +387,16 @@ pub fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 /// One request from a person: a line over `e`'s socket from a detached `perl`, which returns
 /// as soon as the answer arrives (the daemon refuses person-only ops from an agent's tree).
 pub fn person(e: &Env, req: Value) -> Value {
+    let o = socket_call(e, &req);
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}{}", out(&o), err(&o)))
+}
+
+/// One request on `e`'s socket, from a process with no agent above it.
+fn socket_call(e: &Env, req: &Value) -> Output {
     let sock = e.state.path().join("sock");
     let script = "my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die $!; \
                   print $s scalar <STDIN>; print scalar <$s>;";
-    let o = e.detached(
+    e.detached(
         &[
             "/usr/bin/perl",
             "-MIO::Socket::UNIX",
@@ -378,8 +405,7 @@ pub fn person(e: &Env, req: Value) -> Value {
             sock.to_str().unwrap(),
         ],
         &format!("{req}\n"),
-    );
-    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}{}", out(&o), err(&o)))
+    )
 }
 
 /// `LIGHTBULB_CONNECT_DIALOG`: every dialog answers `button` (empty: no answer).
@@ -563,4 +589,38 @@ pub async fn played(who: &Identity, env: &Env) -> (Peer, Endpoint) {
 pub fn count(db: &std::path::Path, sql: &str) -> i64 {
     let c = rusqlite::Connection::open(db).unwrap();
     c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// `e`'s Spark address.
+pub fn spark(e: &Env) -> String {
+    format!("{}/spark", e.short())
+}
+
+/// `e`'s Spark, registered by a person (`register {app: "spark"}`).
+pub fn register(e: &Env) {
+    let r = person(e, json!({"id": 1, "op": "register", "app": "spark"}));
+    assert_eq!(r["key"], spark(e), "{r}");
+}
+
+/// Waits up to 10 s for a message to `e`'s Spark and takes it (as a person: the address is
+/// person-only); the first when more wait.
+pub fn take_spark(e: &Env) -> Value {
+    take_spark_into(e, Value::Null)
+}
+
+/// `take_spark`, its files written into `out`.
+pub fn take_spark_with_files(e: &Env, out: &std::path::Path) -> Value {
+    take_spark_into(e, json!(out))
+}
+
+fn take_spark_into(e: &Env, files_to: Value) -> Value {
+    let key = spark(e);
+    let mut got = vec![];
+    until(10, "a message for Spark", || {
+        let req = json!({"id": 1, "op": "inbox", "key": key, "files_to": files_to});
+        let r = person(e, req);
+        got = r["messages"].as_array().cloned().unwrap_or_default();
+        !got.is_empty()
+    });
+    got.remove(0)
 }

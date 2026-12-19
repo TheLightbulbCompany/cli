@@ -13,7 +13,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{addr, endpoint, seed_pair, until, Env, Peer, EXE};
+use common::{addr, endpoint, peers, seed_pair, start_pair, until, Env, Peer, EXE};
 
 const PAGE_BYTES: usize = 512 * 1024;
 
@@ -80,7 +80,7 @@ async fn two_members_connect_and_converge_rosters() {
     assert_eq!(a.status()["relay"], "none");
     // A writes (a link entry), B follows.
     let before = a.heads();
-    let r = a.ask(json!({"id": 1, "op": "team.invite"}));
+    let r = common::person(&a, json!({"id": 1, "op": "team.invite"}));
     assert_eq!(r["ok"], true, "{r}");
     let after = a.heads();
     assert_ne!(after, before);
@@ -363,7 +363,10 @@ async fn older_protocol_is_reported_not_served() {
     until(5, "A reports B", || a.status()["needs_update"] == notice);
     assert_eq!(a.status()["peers"]["online"], 0);
     // A writes: nothing follows its hello, neither the delta nor the push.
-    assert_eq!(a.ask(json!({"id": 1, "op": "team.invite"}))["ok"], true);
+    assert_eq!(
+        common::person(&a, json!({"id": 1, "op": "team.invite"}))["ok"],
+        true
+    );
     let next = tokio::time::timeout(Duration::from_secs(2), frames::read(&mut p.recv)).await;
     assert!(next.is_err(), "a frame after hello: {next:?}");
 }
@@ -554,4 +557,30 @@ async fn loopback_file_is_kept_fresh() {
     until(5, "the file is back", || {
         std::fs::read_to_string(&file).is_ok_and(|t| t == text)
     });
+}
+
+/// A daemon killed hard and started again is reached at once, whichever of the two has the
+/// lower key: the other side still holds the dead link, which it dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_computer_is_reached_at_once() {
+    for a_lower in [true, false] {
+        let (a, b) = loop {
+            let (a, b) = (Env::new(), Env::new());
+            if (a.identity().key < b.identity().key) == a_lower {
+                break (a, b);
+            }
+        };
+        seed_pair(&a, &b);
+        start_pair(&a, &b, "", &[]);
+        // Past the time in which two dials can cross (`CROSSING`).
+        std::thread::sleep(Duration::from_secs(11));
+        let lock = std::fs::read_to_string(b.state.path().join("daemon.lock")).unwrap();
+        let pid: i32 = lock.trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        until(5, "b is gone", || unsafe { libc::kill(pid, 0) } != 0);
+        b.daemon(false, "", &[peers(&[&a])]);
+        until(10, "b is reached again", || {
+            b.status()["peers"]["online"] == 1
+        });
+    }
 }

@@ -4,7 +4,7 @@ use super::Daemon;
 use crate::agents::listing::{self, Listed};
 use crate::sessions::{self, Key};
 use crate::store;
-use crate::{doing, frame, label, mail, outbox, presence};
+use crate::{doing, files, frame, label, mail, outbox, presence, spark};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -91,7 +91,11 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), conns.join_all()).await;
 }
 
-async fn connection(stream: UnixStream, mut events: Receiver<Value>, daemon: Arc<Daemon>) {
+pub(super) async fn connection(
+    stream: UnixStream,
+    mut events: Receiver<Value>,
+    daemon: Arc<Daemon>,
+) {
     // `None` when the OS will not say: person-only ops then refuse.
     let peer_pid = crate::os::peer_pid(stream.as_raw_fd()).ok();
     let (read, mut write) = stream.into_split();
@@ -146,7 +150,7 @@ async fn handle(
             *subscribed = true;
             Response::ok(id, json!({}))
         }
-        "inbox" => inbox(id, &req.body, daemon, peer).await,
+        "inbox" => inbox(id, &req.body, daemon, peer, Caller(peer_pid)).await,
         op => self::op(id, op, &req.body, daemon, Caller(peer_pid)).await,
     }
 }
@@ -214,7 +218,7 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
     let for_a_person = || caller.is_person();
     match op {
         "ping" => Response::ok(id, json!({})),
-        "inbox.peek" | "inbox.ack" => peek_or_ack(id, op, body, daemon).await,
+        "inbox.peek" | "inbox.ack" => peek_or_ack(id, op, body, daemon, caller).await,
         "status" => {
             // Before the team lock: `live_sessions` takes it.
             let sessions = live_count(daemon);
@@ -240,6 +244,8 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
                 json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "protocol": ours,
+                    // The socket API's version (`docs/socket.md`): 1 until a breaking change.
+                    "api": 1,
                     "member_key_short": daemon.identity.short,
                     "team": { "id": t.roster.team_id, "name": t.roster.team_name },
                     "sessions": sessions,
@@ -253,11 +259,15 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
                 }),
             )
         }
+        // `person {}` -> `{person}`: whether a person asks (`setup` checks before it changes anything).
+        "person" => Response::ok(id, json!({ "person": for_a_person() })),
+        "shutdown" if !for_a_person() => refused(id, "not_a_person"),
         "shutdown" => {
             daemon.shutdown.notify_one();
             Response::ok(id, json!({}))
         }
-        "register" => register(id, body, daemon),
+        "register" if body.get("session").is_none() => register_app(id, body, daemon, caller),
+        "register" => register(id, body, daemon, caller),
         // `sessions {handle?, headless?}`: `headless` adds the runs no list shows, for telling who
         // is calling; with a handle, the live session of it (`not_found` when none
         // is; `bad_request` for a string that is no handle, which is a name).
@@ -287,20 +297,28 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             },
         },
         "end" => match body["key"].as_str() {
-            Some(key) => end(id, key, body, daemon),
+            Some(key) => end(id, key, body, daemon, caller),
             None => Response::err(id, BAD_REQUEST),
         },
         // Hops restart at a person: an agent may not speak as one.
         "send" if body["from"].as_str().is_some_and(mail::is_person) && !caller.is_person() => {
             refused(id, "not_a_person")
         }
-        "send" => match send(id, body, daemon) {
-            Ok((from, r)) => {
-                let r = finish(daemon, &from, r, body["wait"] == true).await;
-                Response::ok(id, json!({ "receipt": r }))
+        // Files come only from a person, staged before anything is locked.
+        "send" if !body["files"].is_null() && !caller.is_person() => refused(id, "not_a_person"),
+        "send" => {
+            let staged = match stage_files(id, body, daemon).await {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+            match send(id, body, daemon, caller, staged) {
+                Ok((from, r)) => {
+                    let r = finish(daemon, &from, r, body["wait"] == true).await;
+                    Response::ok(id, json!({ "receipt": r }))
+                }
+                Err(r) => r,
             }
-            Err(r) => r,
-        },
+        }
         "receipt" => match (body["from"].as_str(), body["request_id"].as_str()) {
             (Some(from), Some(rid)) => {
                 let from = Key(from.into());
@@ -339,9 +357,12 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             crate::admission::join(id, body, daemon, agent).await
         }
         // `mark_read {key}` -> `{}`: `key`'s session took a step (an MCP tool call), so the mail
-        // delivered to it before now has been seen.
+        // delivered to it before now has been seen. Only a peer that `owns` the key may say so.
         "mark_read" => match body["key"].as_str() {
             Some(key) => {
+                if let Some(r) = deny_unless_owns(id, daemon, caller, None, key) {
+                    return r;
+                }
                 match mail::mark_read_for(&daemon.store.lock().unwrap(), &Key(key.into()), now()) {
                     Ok(()) => {
                         daemon.peers.outbox.notify_one();
@@ -388,7 +409,7 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             r
         }
         "memory.remember" => memory_remember(id, body, daemon),
-        "assignments.guard" => assignments_guard(id, body, daemon),
+        "assignments.guard" => assignments_guard(id, body, daemon, caller),
         "memory.recall" => memory_recall(id, body, daemon),
         #[cfg(feature = "bench")]
         "bench.ingest_turns" => bench_ingest_turns(id, body, daemon),
@@ -403,14 +424,26 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
         "workers.list" | "workers.show" | "workers.stop" | "workers.off" | "workers.policy" => {
             crate::workers::op(id, op, body, daemon, caller)
         }
+        // A link lets whoever holds it in, so an agent gets one only once its person pressed
+        // Invite (`admission::invite_confirmed`); with no dialog, no.
         "team.invite" => {
-            let mut r = super::net_ops::handle(id, op, body, daemon, caller);
+            let actor = caller.actor(&daemon.store.lock().unwrap());
+            let Some(actor) = actor else {
+                return refused(id, "not_a_person"); // it cannot be traced
+            };
+            let agent = Some(actor).filter(|a| a != "local");
+            if let Some(agent) = &agent {
+                if !crate::admission::invite_confirmed(daemon, agent).await {
+                    return refused(id, "not_a_person");
+                }
+            }
+            let mut r = super::net_ops::handle(id, op, body, daemon, caller, agent);
             if r.ok {
                 crate::code::offer(daemon, &mut r.body).await;
             }
             r
         }
-        op => super::net_ops::handle(id, op, body, daemon, caller),
+        op => super::net_ops::handle(id, op, body, daemon, caller, None),
     }
 }
 
@@ -1048,6 +1081,71 @@ fn owner_process(daemon: &Daemon, key: &str) -> rusqlite::Result<Option<Proc>> {
     )
 }
 
+/// Whether the socket peer `caller` may act as `key` (send as it, read its inbox, end it).
+/// A key under another member's prefix: no. `<me>/terminal` and `<me>/spark`: a person. Any
+/// other name (`listen --as`): yes. A session key: yes when nothing alive owns it, else only
+/// when its owner is the peer or above it in the peer's process chain.
+pub(crate) fn owns(daemon: &Daemon, caller: Caller, key: &str) -> crate::Result<bool> {
+    let Some((member, rest)) = sessions::split_addr(key) else {
+        return Ok(false);
+    };
+    if member != daemon.identity.short {
+        return Ok(false);
+    }
+    if rest == "terminal" || rest == spark::ADDRESS {
+        return Ok(caller.is_person());
+    }
+    if sessions::valid_name(rest) {
+        return Ok(true);
+    }
+    let Some((pid, birth)) = owner_process(daemon, key)? else {
+        return Ok(true);
+    };
+    if !sessions::alive(pid, birth) {
+        return Ok(true);
+    }
+    Ok(in_chain(caller, (pid, birth)))
+}
+
+/// Whether `p` is the peer or one of its ancestors.
+fn in_chain(caller: Caller, p: Proc) -> bool {
+    let Caller(Some(pid)) = caller else {
+        return false;
+    };
+    crate::agents::caller::ancestors_from(pid)
+        .map_while(Result::ok)
+        .any(|(a, _)| (a.pid, a.birth_micros) == p)
+}
+
+/// `owns`, after checking the `caller` a body claims: it is never trusted, so one outside the
+/// peer's chain is refused (`false`).
+fn owns_as_claimed(
+    daemon: &Daemon,
+    peer: Caller,
+    claimed: Option<Proc>,
+    key: &str,
+) -> crate::Result<bool> {
+    if claimed.is_some_and(|c| !in_chain(peer, c)) {
+        return Ok(false);
+    }
+    owns(daemon, peer, key)
+}
+
+/// `Some(reply)` when `peer` may not act as `key` (`not_owner`, or `internal` on a store error).
+fn deny_unless_owns(
+    id: u64,
+    daemon: &Daemon,
+    peer: Caller,
+    claimed: Option<Proc>,
+    key: &str,
+) -> Option<Response> {
+    match owns_as_claimed(daemon, peer, claimed, key) {
+        Ok(true) => None,
+        Ok(false) => Some(refused(id, "not_owner")),
+        Err(_) => Some(Response::err(id, INTERNAL)),
+    }
+}
+
 pub(crate) fn refused(id: u64, reason: &str) -> Response {
     Response::err_with(id, BAD_REQUEST, json!({ "reason": reason }))
 }
@@ -1056,21 +1154,17 @@ pub(crate) fn refused(id: u64, reason: &str) -> Response {
 /// tell the session) is set only when `key` has open assignments (no result, deadline ahead)
 /// and something changed since the last block (a new assignment or a result for one); the
 /// answer is given once per change, so a session can end on its second Stop with nothing new.
-/// With `caller`, only the session's own process may ask (as `inbox`). Network workers off:
-/// `{}`.
-fn assignments_guard(id: u64, body: &Value, daemon: &Daemon) -> Response {
-    let (Some(key), Ok(caller)) = (body["key"].as_str(), caller(body)) else {
+/// Only the session's own process (the peer or above it, `owns`) may ask, as for `inbox`; a
+/// `caller` outside the peer's chain is refused. Network workers off: `{}`.
+fn assignments_guard(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
+    let (Some(key), Ok(claimed)) = (body["key"].as_str(), caller(body)) else {
         return Response::err(id, BAD_REQUEST);
     };
     if !daemon.team.lock().unwrap().config.network_workers {
         return Response::ok(id, json!({}));
     }
-    if let Some(c) = caller {
-        match owner_process(daemon, key) {
-            Ok(Some(owner)) if owner == c => {}
-            Ok(_) => return refused(id, "not_owner"),
-            Err(_) => return Response::err(id, INTERNAL),
-        }
+    if let Some(r) = deny_unless_owns(id, daemon, peer, claimed, key) {
+        return r;
     }
     let now = now() as i64;
     let store = daemon.store.lock().unwrap();
@@ -1094,11 +1188,12 @@ fn assignments_guard(id: u64, body: &Value, daemon: &Daemon) -> Response {
 
 /// `end {key, caller?, if_gone?, reason?}` -> `{ended}`: ends the session row (kept, ended);
 /// `reason` is `process-exited` (default), `moved-on`, `job-done` or `session-end`;
-/// its mail stays for the hold. With `caller`, only the row's own process may end it; with `if_gone`, also
-/// anyone once the row's process is dead. `ended: false` when refused. Neither field (the
-/// CLI) ends it outright.
-fn end(id: u64, key: &str, body: &Value, daemon: &Daemon) -> Response {
-    let Ok(caller) = caller(body) else {
+/// its mail stays for the hold. Only a peer that `owns` the key (the row's process or below
+/// it, or nothing alive owns it) may end it; with `if_gone`, also anyone once the row's
+/// process is dead. `ended: false` when refused. A `caller` outside the peer's chain is never
+/// trusted.
+fn end(id: u64, key: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
+    let Ok(claimed) = caller(body) else {
         return Response::err(id, BAD_REQUEST);
     };
     let reason = match body["reason"].as_str() {
@@ -1107,23 +1202,24 @@ fn end(id: u64, key: &str, body: &Value, daemon: &Daemon) -> Response {
         Some(_) => return Response::err(id, BAD_REQUEST),
     };
     let if_gone = body["if_gone"] == true;
-    let row = {
+    // `owns` takes the store lock itself, so it runs outside the lock below.
+    let gone = if_gone && {
         let store = daemon.store.lock().unwrap();
-        if caller.is_some() || if_gone {
-            let row = match row_process(&store, key) {
-                Ok(r) => r,
-                Err(_) => return Response::err(id, INTERNAL),
-            };
-            let owned = caller.is_some() && row == caller;
-            let dead = !row.is_some_and(|(p, b)| sessions::alive(p, b));
-            if !(owned || (if_gone && dead)) {
-                return Response::ok(id, json!({ "ended": false }));
-            }
-        }
-        match store.session(key) {
-            Ok(r) => r,
+        match row_process(&store, key) {
+            Ok(r) => !r.is_some_and(|(p, b)| sessions::alive(p, b)),
             Err(_) => return Response::err(id, INTERNAL),
         }
+    };
+    if !gone {
+        match owns_as_claimed(daemon, peer, claimed, key) {
+            Ok(true) => {}
+            Ok(false) => return Response::ok(id, json!({ "ended": false })),
+            Err(_) => return Response::err(id, INTERNAL),
+        }
+    }
+    let row = match daemon.store.lock().unwrap().session(key) {
+        Ok(r) => r,
+        Err(_) => return Response::err(id, INTERNAL),
     };
     // Off the store lock: a transcript's tail.
     let title = row
@@ -1158,13 +1254,52 @@ struct Register {
     headless: Option<bool>,
 }
 
+/// `register {app: "spark"}` -> `{key}`: a person's Spark takes `<me>/spark` (the row `inbox`
+/// keeps for a name). Person-only; any other `app` is `bad_request`.
+fn register_app(id: u64, body: &Value, daemon: &Daemon, caller: Caller) -> Response {
+    if body["app"] != crate::spark::ADDRESS {
+        return Response::err(id, BAD_REQUEST);
+    }
+    if !caller.is_person() {
+        return refused(id, "not_a_person");
+    }
+    let key = format!("{}/{}", daemon.identity.short, crate::spark::ADDRESS);
+    match put_row(daemon, &daemon.store.lock().unwrap(), &name_row(&key)) {
+        Ok(()) => Response::ok(id, json!({ "key": key })),
+        Err(_) => Response::err(id, INTERNAL),
+    }
+}
+
+/// The row a name (`listen --as`, a Spark) holds while in use: no process, no folder.
+fn name_row(key: &str) -> store::Session {
+    store::Session {
+        key: key.into(),
+        provider: String::new(),
+        conversation: None,
+        pid: None,
+        birth_micros: None,
+        cwd: String::new(),
+        title: None,
+        status: "idle".into(),
+        seen_at: now() as i64,
+        executable: None,
+        repo: None,
+        branch: None,
+        handle: None,
+        reason: None,
+        ended_at: None,
+        waiting_for: None,
+        headless: false,
+    }
+}
+
 /// `register {session: {provider, conversation, pid, birth_micros, cwd, title?, status?, waiting_for?, executable?, repo?, branch?, headless?}, caller?}`
 /// upserts by key; the daemon supplies the member prefix. A `cwd` under `folders_off` is
 /// answered `{key, ignored: true}` and nothing is written. A key whose row names another
 /// live process is refused (`bad_request`, reason `owned_by_live_process`). `status` is `idle` (default),
 /// `busy` (stored as live) or `waiting` (with `waiting_for`, at most 64 characters, what for); `conversation` is `[A-Za-z0-9._-]{1,128}`. `repo` and `branch` are
 /// what the hook read from `cwd`'s `.git` (it has the folder access the person gave the agent).
-fn register(id: u64, body: &Value, daemon: &Daemon) -> Response {
+fn register(id: u64, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
     let Ok(r) = serde_json::from_value::<Register>(body["session"].clone()) else {
         return Response::err(id, BAD_REQUEST);
     };
@@ -1187,6 +1322,11 @@ fn register(id: u64, body: &Value, daemon: &Daemon) -> Response {
     let Ok(caller) = caller(body) else {
         return Response::err(id, BAD_REQUEST);
     };
+    // A `caller` is never trusted: it must be the peer or above it, else any process could
+    // name a live owner and take its key (and with it `owns`).
+    if caller.is_some_and(|c| !in_chain(peer, c)) {
+        return refused(id, "not_owner");
+    }
     let me = caller.unwrap_or((r.pid, r.birth_micros));
     let key = Key::new(&daemon.identity.short, &r.provider, &r.conversation);
     // A folder turned off is not shown to anyone: its sessions are not registered at all, and
@@ -1206,6 +1346,10 @@ fn register(id: u64, body: &Value, daemon: &Daemon) -> Response {
     match row_process(&store, &key.0) {
         Ok(Some(owner)) if owner != me && sessions::alive(owner.0, owner.1) => {
             return refused(id, "owned_by_live_process")
+        }
+        // Naming the live owner's own pid is no proof either: the peer must be it or below it.
+        Ok(Some(owner)) if sessions::alive(owner.0, owner.1) && !in_chain(peer, owner) => {
+            return refused(id, "not_owner")
         }
         Ok(_) => {}
         Err(_) => return Response::err(id, INTERNAL),
@@ -1659,10 +1803,15 @@ pub fn now() -> u64 {
 /// Mail for a session here is stored, then pushed into a Claude or Codex session
 /// (`super::deliver`) if its tier is `push`; mail under another member's prefix goes to the
 /// outbox (`queued`, `where` that member's computer), `not_member` for a prefix no member has.
+/// `staged` are its files' refs (`stage_files`); `None`, or files `files::check` refuses for
+/// where the message goes, are refused `unsupported`; one no longer in the store is `internal`
+/// with reason `file_gone` (send again).
 pub(crate) fn send(
     id: u64,
     body: &Value,
     daemon: &Arc<Daemon>,
+    caller: Caller,
+    staged: Option<Vec<String>>,
 ) -> Result<(Key, mail::Receipt), Response> {
     let (Some(from), Some(text), Some(rid)) = (
         body["from"].as_str(),
@@ -1678,11 +1827,6 @@ pub(crate) fn send(
             None => return Err(Response::err(id, UNSUPPORTED)),
         },
     };
-    // Network workers off: plain messages only, as before assignments existed.
-    let plain = kind == "message" && body.get("status").is_none_or(Value::is_null);
-    if !plain && !daemon.team.lock().unwrap().config.network_workers {
-        return Err(Response::err(id, UNSUPPORTED));
-    }
     let text_of = |k: &str| body[k].as_str().map(String::from);
     let mut meta = mail::Meta {
         done_when: text_of("done_when"),
@@ -1707,6 +1851,22 @@ pub(crate) fn send(
         false => from.to_string(),
     };
     let from = Key(from);
+    // Network workers off: plain messages only, as before assignments existed, except a
+    // Spark's requests and answers (`spark::exempt`).
+    let plain = kind == "message" && body.get("status").is_none_or(Value::is_null);
+    let spark = spark::exempt(kind, &from.0, to.as_ref().map(|t| t.0.as_str()));
+    if !plain && !spark && !daemon.team.lock().unwrap().config.network_workers {
+        return Err(Response::err(id, UNSUPPORTED));
+    }
+    if let Some(r) = deny_unless_owns(
+        id,
+        daemon,
+        caller,
+        self::caller(body).ok().flatten(),
+        &from.0,
+    ) {
+        return Err(r);
+    }
     if kind == "assign" {
         // An integer in 1..=14 400 seconds; anything else is refused, never clamped.
         let secs = match body.get("deadline_s") {
@@ -1732,14 +1892,88 @@ pub(crate) fn send(
         meta,
         now(),
     );
-    let p = match prepared.map_err(internal)? {
+    let mut p = match prepared.map_err(internal)? {
         mail::Prep::Go(p) => p,
         mail::Prep::Done(r) => return Ok((from, r)),
     };
+    match staged.filter(|f| files::check(f, &p.to.0, &p.kind).is_ok()) {
+        Some(f) => {
+            // Staged before the lock: a hand-over of the same file may have dropped the copy
+            // since. Nothing is stored yet, so the same request may be sent again.
+            let mut refs = f.iter().filter_map(|f| files::FileRef::parse(f));
+            if !refs.all(|f| files::have(&daemon.dir, &f)) {
+                let gone = json!({ "reason": "file_gone" });
+                return Err(Response::err_with(id, INTERNAL, gone));
+            }
+            p.files = f;
+        }
+        None => {
+            let r = mail::refuse(store.conn(), &from, rid, "unsupported", None, now());
+            return Ok((from, r.map_err(internal)?));
+        }
+    }
     match dispatch_locked(daemon, team, store, &p, mail::Origin::Local) {
         Ok(r) => Ok((from, r)),
         Err(Failed::NotMember) => Err(Response::err(id, super::net_ops::NOT_MEMBER)),
         Err(Failed::Internal(_)) => Err(Response::err(id, INTERNAL)),
+    }
+}
+
+/// `send`'s `files` (`[{path, name?}]`, absolute paths), staged (`files::stage`) off the async
+/// threads: their refs. `None` (refused `unsupported`, nothing read) for more than
+/// `files::MAX_FILES`, a kind other than `assign` or `result`, or a `to` that is no Spark
+/// address; `bad_request` with reason `bad_file` and `file` for one that cannot be staged.
+async fn stage_files(
+    id: u64,
+    body: &Value,
+    daemon: &Daemon,
+) -> Result<Option<Vec<String>>, Response> {
+    let list = match &body["files"] {
+        Value::Null => return Ok(Some(vec![])),
+        Value::Array(l) if l.is_empty() => return Ok(Some(vec![])),
+        Value::Array(l) => l,
+        _ => return Err(Response::err(id, BAD_REQUEST)),
+    };
+    let mut wanted = vec![];
+    for f in list {
+        match (f["path"].as_str(), &f["name"]) {
+            (Some(p), Value::Null) => wanted.push((std::path::PathBuf::from(p), None)),
+            (Some(p), Value::String(n)) => wanted.push((p.into(), Some(n.clone()))),
+            _ => return Err(Response::err(id, BAD_REQUEST)),
+        }
+    }
+    let kind = body["kind"].as_str().unwrap_or("message");
+    let to_spark = body["to"]
+        .as_str()
+        .and_then(|t| sessions::qualify(&daemon.identity.short, t))
+        .is_none_or(|t| spark::is_spark(&t));
+    if wanted.len() > files::MAX_FILES || !matches!(kind, "assign" | "result") || !to_spark {
+        return Ok(None);
+    }
+    let state = daemon.dir.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        wanted
+            .into_iter()
+            .map(|(p, name)| {
+                let f = p
+                    .is_absolute()
+                    .then(|| files::stage(&state, &p, name.as_deref()));
+                match f {
+                    Some(Ok(f)) => Ok(f.wire()),
+                    _ => Err(p),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await;
+    match staged {
+        Ok(Ok(refs)) => Ok(Some(refs)),
+        Ok(Err(p)) => Err(Response::err_with(
+            id,
+            BAD_REQUEST,
+            json!({ "reason": "bad_file", "file": p }),
+        )),
+        Err(_) => Err(Response::err(id, INTERNAL)),
     }
 }
 
@@ -1803,19 +2037,24 @@ fn dispatch_locked(
     let of_worker = |id: &String| store.message(id).ok().flatten();
     let worker_cancel =
         (p.reply_to.as_ref().and_then(of_worker)).is_some_and(|a| mail::is_new_worker(&a.to_key));
-    if mail::is_new_worker(&p.to.0) && (p.kind == "assign" || worker_cancel) {
+    let spark_assign = spark::is_spark(&p.to.0) && p.kind == "assign";
+    if spark_assign || mail::is_new_worker(&p.to.0) && (p.kind == "assign" || worker_cancel) {
         return fresh_worker(daemon, team, store, p, origin);
     }
     drop(team);
     let sent = mail::store_local_from(&store, p, origin).map_err(internal)?;
     drop(store);
-    if sent.state == mail::State::Stored {
-        stored(daemon, &p.to);
+    match sent.state {
+        // Mail with files has no mailbox row yet (`mail::record`).
+        mail::State::Stored if !p.files.is_empty() => spark::release(daemon, &p.message_id),
+        mail::State::Stored => stored(daemon, &p.to),
+        _ => {}
     }
     Ok(sent)
 }
 
-/// `dispatch_locked` for an assign (or its cancel) addressed to `<me>/<provider>:new`.
+/// `dispatch_locked` for an assign (or its cancel) addressed to `<me>/<provider>:new`, or an
+/// assign to `<me>/spark` (`spark::take_assign`, then `spark::release`).
 fn fresh_worker(
     daemon: &Arc<Daemon>,
     team: std::sync::MutexGuard<'_, super::TeamState>,
@@ -1830,7 +2069,12 @@ fn fresh_worker(
     if p.kind == "assign" {
         let m = store::Message::from(p);
         let me = &daemon.identity.short;
-        match workers::take_assign(&store, &team.config, me, &m, now as i64).map_err(internal)? {
+        let take = if spark::is_spark(&p.to.0) {
+            spark::take_assign
+        } else {
+            workers::take_assign
+        };
+        match take(&store, &team.config, me, &m, now as i64).map_err(internal)? {
             Taken::Refused(reason) => {
                 drop(tx); // nothing was written
                 let r = mail::refuse(store.conn(), &p.from, &p.request_id, reason, None, now)
@@ -1856,10 +2100,14 @@ fn fresh_worker(
     let log = |e: Box<dyn std::error::Error + Send + Sync>| {
         eprintln!("workers: {} {}: {e}", p.kind, p.message_id)
     };
-    if let Some(Taken::Start) = taken {
-        if let Err(e) = workers::start(daemon, &p.message_id) {
-            log(e);
+    match taken {
+        Some(Taken::Start) if spark::is_spark(&p.to.0) => spark::release(daemon, &p.message_id),
+        Some(Taken::Start) => {
+            if let Err(e) = workers::start(daemon, &p.message_id) {
+                log(e);
+            }
         }
+        _ => {}
     }
     if let Some(assign) = cancelled {
         workers::cancel(daemon, &assign, &p.from.0).unwrap_or_else(log);
@@ -1932,6 +2180,9 @@ pub(crate) async fn finish(daemon: &Daemon, from: &Key, mut r: mail::Receipt, wa
     v["person"] = person.into();
     if let Some(h) = r.to.as_deref().and_then(mail::new_harness) {
         v["harness"] = h.into();
+    }
+    if r.to.as_deref().is_some_and(spark::is_spark) {
+        v["spark"] = true.into();
     }
     v["online"] = daemon.peers.is_online(&member).into();
     let latest = daemon.latest.lock().unwrap();
@@ -2037,7 +2288,9 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
                 "kind": m.kind, "thread": m.thread, "hops": m.hops, "text": m.body,
                 "sent_at": m.sent_at, "label": who["label"], "person": who["person"],
                 "person_verified": who["person_verified"], "computer": who["computer"],
-                "reply_to": m.reply_to, "status": m.meta.status, "reason": m.meta.reason,
+                "reply_to": m.reply_to,
+                "reply_to_request": m.reply_to.as_deref().and_then(|id| parents.get(id)),
+                "status": m.meta.status, "reason": m.meta.reason,
                 "done_when": m.meta.done_when, "deadline_at": m.meta.deadline_at,
                 "framed": frame::framed_kind(&m.kind, label, &m.request_id,
                     m.reply_to.as_deref().and_then(|id| parents.get(id)).map(String::as_str),
@@ -2046,20 +2299,85 @@ pub(crate) fn records(daemon: &Daemon, messages: &[store::Message]) -> Vec<Value
         .collect()
 }
 
+/// The files of each of `messages` that has any, for its reader (`files::deliver_all`), by message
+/// id: copied off the async threads and outside the store lock. `None` when the copying was
+/// stopped.
+async fn copy_files(
+    daemon: &Daemon,
+    messages: &[store::Message],
+    files_to: Option<&std::path::Path>,
+) -> Option<HashMap<String, (Vec<Value>, bool)>> {
+    let mut with = messages.to_vec();
+    with.retain(|m| !m.files.is_empty());
+    if with.is_empty() {
+        return Some(HashMap::new());
+    }
+    let state = daemon.dir.clone();
+    let to = files_to.map(std::path::Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        with.into_iter()
+            .map(|m| {
+                let copied = files::deliver_all(&state, &m, to.as_deref());
+                (m.id, copied)
+            })
+            .collect()
+    })
+    .await
+    .ok()
+}
+
+/// Takes `messages` from `key`'s mailbox, then drops the store copies of those whose every file
+/// was `copied` into the reader's folder (`files::drop_copies`); those taken.
+fn take_copied(
+    daemon: &Daemon,
+    key: &Key,
+    messages: &[store::Message],
+    copied: &HashMap<String, (Vec<Value>, bool)>,
+) -> crate::Result<Vec<store::Message>> {
+    let store = daemon.store.lock().unwrap();
+    let taken = mail::take_these(&store, key, messages, now())?;
+    let (delivered, not): (Vec<_>, Vec<_>) = (taken.iter().filter(|m| !m.files.is_empty()))
+        .partition(|m| copied.get(&m.id).is_some_and(|(_, all)| *all));
+    for m in delivered {
+        if let Err(e) = files::drop_copies(&store, &daemon.dir, m, &not) {
+            eprintln!("ipc: hand over {}: {e}", m.id);
+        }
+    }
+    Ok(taken)
+}
+
+/// Whether `peer` hung up, without waiting. Bytes it sent meanwhile (its next request) stay
+/// buffered, and end the `watch`.
+async fn hung_up(peer: &mut Lines<BufReader<OwnedReadHalf>>, watch: &mut bool) -> bool {
+    if !*watch {
+        return false;
+    }
+    // A turn for the runtime, so it has seen a hang-up from before now.
+    tokio::task::yield_now().await;
+    tokio::select! {
+        biased;
+        buf = peer.get_mut().fill_buf() => {
+            *watch = false;
+            !matches!(buf, Ok(b) if !b.is_empty())
+        }
+        () = std::future::ready(()) => false,
+    }
+}
+
 /// For a hook that hands mail over only once it is in the session (OpenCode's plugin):
 /// `inbox.peek {key, caller}` -> `{messages}` (`records`), left waiting; `inbox.ack {key,
 /// caller, ids}` -> `{acked}` takes those messages from `key`'s mailbox, so delivers them (an
 /// id not waiting for `key`, another session's or one acked before, is skipped). Only the
-/// row's own process may do either (`bad_request`, reason `not_owner`, otherwise).
-async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon) -> Response {
-    let (Some(key), Ok(Some(c))) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
+/// row's own process (`owns`, the `caller` in the peer's chain) may do either (`bad_request`,
+/// reason `not_owner`, otherwise).
+async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon, peer: Caller) -> Response {
+    let (Some(key), Ok(Some(claimed))) =
+        (body["key"].as_str().map(|k| Key(k.into())), caller(body))
     else {
         return Response::err(id, BAD_REQUEST);
     };
-    match owner_process(daemon, &key.0) {
-        Ok(Some(owner)) if owner == c => {}
-        Ok(_) => return refused(id, "not_owner"),
-        Err(_) => return Response::err(id, INTERNAL),
+    if let Some(r) = deny_unless_owns(id, daemon, peer, Some(claimed), &key.0) {
+        return r;
     }
     // Under the key's lock, like `inbox`: nothing else takes this mail meanwhile.
     let lock = daemon.key_lock(&key.0);
@@ -2094,25 +2412,30 @@ async fn peek_or_ack(id: u64, op: &str, body: &Value, daemon: &Daemon) -> Respon
     Response::ok(id, json!({ "acked": acked }))
 }
 
-/// `inbox {key, wait_secs?}` -> `{messages}` (`records`): takes (and so delivers) what waits for `key`;
-/// with `wait_secs` (at most 600) it first waits for something to arrive. With `caller`, only
-/// the row's own process may take it (`bad_request`, reason `not_owner`, otherwise).
+/// `inbox {key, wait_secs?, files_to?}` -> `{messages}` (`records`): takes (and so delivers) what
+/// waits for `key`; with `wait_secs` (at most 600) it first waits for something to arrive. A
+/// message with files gains `files` (`files::deliver_all`, into `files_to`, an absolute path to an
+/// existing directory, else left in the store): copied before anything is taken, so a stop or a
+/// peer that hangs up meanwhile leaves the mail for the next call, under the same ids. Only
+/// the peer that `owns` the key (a `caller`, if sent, in the peer's chain) may take it
+/// (`bad_request`, reason `not_owner`, otherwise).
 async fn inbox(
     id: u64,
     body: &Value,
     daemon: &Arc<Daemon>,
     peer: &mut Lines<BufReader<OwnedReadHalf>>,
+    who: Caller,
 ) -> Response {
-    let (Some(key), Ok(caller)) = (body["key"].as_str().map(|k| Key(k.into())), caller(body))
-    else {
+    let (Some(key), Ok(claimed)) = (body["key"].as_str(), caller(body)) else {
         return Response::err(id, BAD_REQUEST);
     };
-    if let Some(c) = caller {
-        match owner_process(daemon, &key.0) {
-            Ok(Some(owner)) if owner == c => {}
-            Ok(_) => return refused(id, "not_owner"),
-            Err(_) => return Response::err(id, INTERNAL),
-        }
+    // A bare name is this member's own, as for `send` (Spark reads `spark`).
+    let key = match sessions::valid_name(key) {
+        true => Key(format!("{}/{key}", daemon.identity.short)),
+        false => Key(key.into()),
+    };
+    if let Some(r) = deny_unless_owns(id, daemon, who, claimed, &key.0) {
+        return r;
     }
     let wait = match body.get("wait_secs") {
         None | Some(Value::Null) => 0,
@@ -2121,33 +2444,21 @@ async fn inbox(
             _ => return Response::err(id, BAD_REQUEST),
         },
     };
-    // A name (`listen --as`) holds a row (no process, no folder) while it is in use here, so
-    // it is kept a day after.
+    let files_to = match body.get("files_to") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str().map(std::path::Path::new) {
+            Some(p) if p.is_absolute() && p.is_dir() => Some(p),
+            _ => return Response::err(id, BAD_REQUEST),
+        },
+    };
+    // A name (`listen --as`, `spark`) holds a row (no process, no folder) from its first read,
+    // until `end`: with no process to watch, nothing else ends it.
     let short = &daemon.identity.short;
     if let frame::Sender::Name(_) = frame::Sender::of(short, &key.0) {
-        if sessions::member_of(&key.0) == Some(short.as_str()) {
-            let row = store::Session {
-                key: key.0.clone(),
-                provider: String::new(),
-                conversation: None,
-                pid: None,
-                birth_micros: None,
-                cwd: String::new(),
-                title: None,
-                status: "idle".into(),
-                seen_at: now() as i64,
-                executable: None,
-                repo: None,
-                branch: None,
-                handle: None,
-                reason: None,
-                ended_at: None,
-                waiting_for: None,
-                headless: false,
-            };
-            if put_row(daemon, &daemon.store.lock().unwrap(), &row).is_err() {
-                return Response::err(id, INTERNAL);
-            }
+        if sessions::member_of(&key.0) == Some(short.as_str())
+            && put_row(daemon, &daemon.store.lock().unwrap(), &name_row(&key.0)).is_err()
+        {
+            return Response::err(id, INTERNAL);
         }
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
@@ -2168,15 +2479,8 @@ async fn inbox(
         };
         // Look at the peer once more, without waiting: one that hung up as the mail arrived
         // (both ready in the same wakeup) must not have mail taken for it.
-        if watch_peer {
-            tokio::select! {
-                biased;
-                buf = peer.get_mut().fill_buf() => match buf {
-                    Ok(b) if !b.is_empty() => watch_peer = false,
-                    _ => return Response::ok(id, json!({ "messages": [] })),
-                },
-                () = std::future::ready(()) => {}
-            }
+        if hung_up(peer, &mut watch_peer).await {
+            return Response::ok(id, json!({ "messages": [] }));
         }
         // The asker's own lapsed assignments close here, so a waiting asker needs no tick.
         let lapsed = mail::expire_assignments(&daemon.store.lock().unwrap(), short, now());
@@ -2184,16 +2488,36 @@ async fn inbox(
             Err(e) => eprintln!("ipc: expire assignments: {e}"),
             Ok(woken) => woken.iter().for_each(|(k, _)| stored(daemon, k)),
         }
-        let taken = mail::take(&daemon.store.lock().unwrap(), &key, now());
-        match taken {
-            Err(_) => return Response::err(id, INTERNAL),
-            Ok(m) if !m.is_empty() => {
-                // Their `delivered` goes to the senders now (`Net::flush_loop`).
-                daemon.peers.outbox.notify_one();
-                let messages = records(daemon, &m);
-                return Response::ok(id, json!({ "messages": messages }));
+        let waiting = mail::waiting(&daemon.store.lock().unwrap(), &key, now());
+        let Ok(waiting) = waiting else {
+            return Response::err(id, INTERNAL);
+        };
+        if !waiting.is_empty() {
+            let records = records(daemon, &waiting);
+            // Still under the key's lock: no other reader copies or takes them meanwhile.
+            let Some(mut copied) = copy_files(daemon, &waiting, files_to).await else {
+                return Response::err(id, INTERNAL);
+            };
+            if hung_up(peer, &mut watch_peer).await {
+                return Response::ok(id, json!({ "messages": [] }));
             }
-            Ok(_) => {}
+            let Ok(taken) = take_copied(daemon, &key, &waiting, &copied) else {
+                return Response::err(id, INTERNAL);
+            };
+            // Their `delivered` goes to the senders now (`Net::flush_loop`).
+            daemon.peers.outbox.notify_one();
+            let messages: Vec<Value> = waiting
+                .iter()
+                .zip(records)
+                .filter(|(m, _)| taken.iter().any(|t| t.id == m.id))
+                .map(|(m, mut r)| {
+                    if let Some((files, _)) = copied.remove(&m.id) {
+                        r["files"] = files.into();
+                    }
+                    r
+                })
+                .collect();
+            return Response::ok(id, json!({ "messages": messages }));
         }
         drop(held);
         // Wake on mail, the deadline, shutdown (so this connection can say goodbye), or the

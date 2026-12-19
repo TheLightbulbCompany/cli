@@ -77,6 +77,15 @@ impl Net {
             .to_string()
     }
 
+    /// An unregistered sender on this computer.
+    fn peer(&self) -> String {
+        let short = self.call(json!({"id": 1, "op": "status"}))["member_key_short"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        format!("{short}/codex:a")
+    }
+
     fn send(&self, from: &str, to: &str, text: &str, rid: &str) {
         let r = self.call(json!({"id": 1, "op": "send", "from": from, "to": to,
             "text": text, "request_id": rid}));
@@ -214,6 +223,12 @@ impl Drop for Mcp {
     }
 }
 
+/// Ends `o`'s process, so the sessions it owned can be read and ended by anyone.
+fn stop(o: &mut Other) {
+    o.0.kill().unwrap();
+    o.0.wait().unwrap();
+}
+
 /// Another live process for a session to belong to; killed on drop.
 struct Other(Child, os::Process);
 
@@ -327,21 +342,15 @@ fn opencode_calls_pick_and_register_their_session_from_meta() {
         net.call(json!({"id": 1, "op": "sessions"}))["sessions"],
         before
     );
-    let v = m
-        .tool_meta("find_sessions", json!({}), meta("ses_new"))
-        .json();
-    let new = this(&v);
-    assert_eq!(new.len(), 1, "{v}");
-    assert!(new[0].ends_with("/opencode:ses_new"), "{v}");
-    let row = net.call(json!({"id": 1, "op": "sessions"}))["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["key"] == new[0].as_str())
-        .cloned()
-        .unwrap();
-    assert_eq!(row["pid"], oc.1.pid);
-    assert_eq!(row["birth_micros"], oc.1.birth_micros);
+    // The fake OpenCode is not above this MCP server in the process tree (the test spawns
+    // both), so the daemon refuses its pid as the registering caller: a process that merely
+    // names an agent cannot take a session for it. (A real OpenCode is the server's parent.)
+    let out = m.tool_meta("find_sessions", json!({}), meta("ses_new"));
+    assert_eq!(out.text, r#"{"error":"source_unidentified"}"#);
+    assert_eq!(
+        net.call(json!({"id": 1, "op": "sessions"}))["sessions"],
+        before
+    );
 }
 
 /// A subagent's tool call names its child session, which no hook registers (the plugin skips
@@ -415,7 +424,7 @@ fn me() -> os::Process {
 #[test]
 fn a_headless_run_can_send_and_is_not_found() {
     let net = Net::new();
-    let other = Other::new();
+    let mut other = Other::new();
     let codex = net.register("codex", "t1", &other.1);
     let p = me();
     let r = net.call(
@@ -434,6 +443,7 @@ fn a_headless_run_can_send_and_is_not_found() {
     );
     assert!(!out.error, "{}", out.text);
     assert_eq!(out.json()["state"], "stored");
+    stop(&mut other);
     let r = net.call(json!({"id": 1, "op": "inbox", "key": codex}));
     assert_eq!(r["messages"][0]["from"], run.as_str(), "{r}");
 }
@@ -441,7 +451,7 @@ fn a_headless_run_can_send_and_is_not_found() {
 #[test]
 fn send_message_from_claude_to_codex_returns_stored_and_receipt_follows() {
     let net = Net::new();
-    let codex = Other::new();
+    let mut codex = Other::new();
     let from = net.register("claude", "c1", &me());
     let to = net.register("codex", "t1", &codex.1);
     let mut m = net.mcp(&me());
@@ -458,6 +468,7 @@ fn send_message_from_claude_to_codex_returns_stored_and_receipt_follows() {
     assert_eq!(out.json()["state"], "stored");
 
     // The codex session takes it; the sender's receipt follows.
+    stop(&mut codex);
     let r = net.call(json!({"id": 1, "op": "inbox", "key": to}));
     assert_eq!(r["messages"][0]["from"], from.as_str());
     assert_eq!(r["messages"][0]["text"], "hi codex");
@@ -475,7 +486,7 @@ fn check_inbox_waits_until_mail_arrives() {
     std::thread::scope(|s| {
         s.spawn(|| {
             std::thread::sleep(Duration::from_secs(1));
-            net.send("x/codex:a", &key, "late news", "r9");
+            net.send(&net.peer(), &key, "late news", "r9");
         });
         let out = m.tool("check_inbox", json!({"wait_secs": 3}));
         let took = started.elapsed();
@@ -488,7 +499,7 @@ fn check_inbox_waits_until_mail_arrives() {
         assert_eq!(msgs.as_array().unwrap().len(), 1, "{msgs}");
         let msg = &msgs[0];
         assert_eq!(msg["request_id"], "r9");
-        assert_eq!(msg["from"], "x/codex:a");
+        assert_eq!(msg["from"], net.peer());
         assert_eq!(msg["text"], "late news", "{msg}");
         let framed = msg["framed"].as_str().unwrap();
         assert!(
@@ -532,8 +543,8 @@ fn tool_results_carry_the_unread_note_for_pull_tier() {
     let out = m.tool("find_sessions", json!({}));
     assert!(!out.text.contains(NOTE), "no mail, no note: {}", out.text);
 
-    net.send("x/codex:a", &key, "one", "r1");
-    net.send("x/codex:a", &key, "two", "r2");
+    net.send(&net.peer(), &key, "one", "r1");
+    net.send(&net.peer(), &key, "two", "r2");
     let out = m.tool("find_sessions", json!({}));
     assert!(
         out.text
@@ -551,10 +562,9 @@ fn tool_results_carry_the_unread_note_for_pull_tier() {
 fn find_sessions_lists_ended_ones_after_the_live_with_their_resume() {
     let net = Net::new();
     let other = Other::new();
-    let gone = Other::new();
     let mine = net.register("claude", "c1", &me());
     let live = net.register("codex", "t1", &other.1);
-    let ended = net.register("codex", "t2", &gone.1);
+    let ended = net.register("codex", "t2", &me());
     let r = net.call(json!({"id": 1, "op": "end", "key": ended, "reason": "session-end"}));
     assert_eq!(r["ended"], true, "{r}");
     let mut m = net.mcp(&me());
@@ -585,7 +595,7 @@ fn ended_rows_do_not_push_live_teammates_off_the_page() {
     let mine = register_on(&a, "claude", "c1", &me(), "/tmp");
     let theirs = register_on(&b, "codex", "b1", &codex.1, "/tmp/api");
     for i in 0..3 {
-        let key = register_on(&a, "codex", &format!("e{i}"), &codex.1, "/tmp");
+        let key = register_on(&a, "codex", &format!("e{i}"), &me(), "/tmp");
         let r = a.ask(json!({"id": 1, "op": "end", "key": key}));
         assert_eq!(r["ended"], true, "{r}");
     }
@@ -609,8 +619,8 @@ fn a_receipt_says_when_its_session_has_ended() {
     let codex = Other::new();
     let from = register_on(&a, "claude", "c1", &me(), "/tmp");
     let live = register_on(&a, "codex", "live", &codex.1, "/tmp");
-    let gone = register_on(&a, "codex", "gone", &codex.1, "/tmp");
-    let theirs = register_on(&b, "codex", "b1", &codex.1, "/tmp/api");
+    let gone = register_on(&a, "codex", "gone", &me(), "/tmp");
+    let theirs = register_on(&b, "codex", "b1", &me(), "/tmp/api");
     for (e, key) in [(&a, &gone), (&b, &theirs)] {
         let r = e.ask(json!({"id": 1, "op": "end", "key": key, "reason": "session-end"}));
         assert_eq!(r["ended"], true, "{r}");
@@ -757,7 +767,7 @@ fn a_failed_push_brings_the_unread_note_back() {
         |m: &mut Mcp| m.tool("find_sessions", json!({})).json()["sessions"][0]["tier"].clone();
     assert_eq!(tier(&mut m), "push");
 
-    net.send("x/codex:a", &key, "one", "r1");
+    net.send(&net.peer(), &key, "one", "r1");
     let deadline = Instant::now() + Duration::from_secs(5);
     while tier(&mut m) != "next_step" && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
@@ -811,11 +821,11 @@ fn send_message_with_reply_to_alone_answers_the_sender() {
 fn a_tool_call_after_a_delivery_marks_it_read() {
     let net = Net::new();
     let key = net.register("claude", "c1", &me());
-    net.send("x/codex:a", &key, "hello", "r1");
+    net.send(&net.peer(), &key, "hello", "r1");
     let mut m = net.mcp(&me());
     assert!(!m.tool("check_inbox", json!({})).error);
     let receipt = || {
-        net.call(json!({"id": 1, "op": "receipt", "from": "x/codex:a", "request_id": "r1"}))
+        net.call(json!({"id": 1, "op": "receipt", "from": net.peer(), "request_id": "r1"}))
             ["receipt"]["state"]
             .clone()
     };
@@ -903,6 +913,37 @@ fn find_sessions_lists_teammates_with_person_and_computer() {
         let v = m.tool("find_sessions", json!({"query": q})).json();
         assert_eq!(v["total"], 1, "{q}: {v}");
     }
+}
+
+/// An agent answers the Spark on its own computer as the frame tells it to.
+#[test]
+fn send_message_answers_the_spark_that_wrote() {
+    let e = common::Env::new();
+    e.daemon(false, "", &[]);
+    common::register(&e);
+    let key = register_on(&e, "claude", "c1", &me(), "/tmp");
+    let r = common::person(
+        &e,
+        json!({"id": 1, "op": "send", "from": "spark", "to": key, "text": "which port?",
+        "request_id": "q1"}),
+    );
+    assert_eq!(r["receipt"]["state"], "stored", "{r}");
+    let mut m = mcp_on(&e, &me());
+    let shown = m.tool("check_inbox", json!({})).text;
+    assert!(shown.contains("which port?"), "{shown}");
+    assert!(shown.contains("from Your Spark"), "{shown}");
+    let reply = json!({"request_id": "a1", "text": "8080", "reply_to": "q1"});
+    let v = m.tool("send_message", reply).json();
+    assert_eq!(v["state"], "stored", "{v}");
+    let got = common::take_spark(&e);
+    assert_eq!(
+        (&got["text"], &got["reply_to_request"]),
+        (&json!("8080"), &json!("q1")),
+        "{got}"
+    );
+    let chat = json!({"request_id": "a2", "text": "hi", "session_id": common::spark(&e)});
+    let v = m.tool("send_message", chat).json();
+    assert_eq!(v["reason"], "policy", "{v}");
 }
 
 #[test]
@@ -1344,7 +1385,7 @@ fn the_assignment_tools_are_hidden_until_network_workers_is_on() {
 #[test]
 fn the_three_assignment_tools_are_listed_and_assign_round_trips() {
     let net = Net::workers();
-    let codex = Other::new();
+    let mut codex = Other::new();
     net.register("claude", "c1", &me());
     let t = net.register("codex", "t1", &codex.1);
     let mut m = net.mcp(&me());
@@ -1363,6 +1404,7 @@ fn the_three_assignment_tools_are_listed_and_assign_round_trips() {
     );
     assert!(!out.error, "{}", out.text);
     assert_eq!(out.json()["state"], "stored");
+    stop(&mut codex);
     let r = net.call(json!({"id": 1, "op": "inbox", "key": t}));
     assert_eq!(r["messages"][0]["kind"], "assign", "{r}");
 
