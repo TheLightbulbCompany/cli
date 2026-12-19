@@ -1,4 +1,5 @@
 //! The invite code: a join with four words over the code rendezvous, on a loopback relay.
+#![cfg(unix)] // windows: task 11
 
 mod common;
 

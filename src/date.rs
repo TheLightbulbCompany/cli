@@ -1,5 +1,7 @@
 //! Times as people read them: UTC (`utc`) and this computer's local time (`local_time`).
 
+use crate::os::local_tm;
+
 /// `secs` as `YYYY-MM-DD HH:MM UTC`.
 pub fn utc(secs: i64) -> String {
     // Days to a civil date (Howard Hinnant's `civil_from_days`).
@@ -18,14 +20,6 @@ pub fn utc(secs: i64) -> String {
         rem / 3600,
         rem % 3600 / 60
     )
-}
-
-/// `t` broken down in local time; `None` when there is none to be had (an out-of-range time).
-fn local_tm(t: i64) -> Option<libc::tm> {
-    // SAFETY: `tm` is plain data, and `localtime_r` writes only the one we pass it.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = !unsafe { libc::localtime_r(&(t as libc::time_t), &mut tm) }.is_null();
-    ok.then_some(tm)
 }
 
 /// `secs` as local `D Mon` (`15 Sep`); the UTC date when there is no local time.

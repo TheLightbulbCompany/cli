@@ -1,5 +1,6 @@
 //! Who a socket peer may act as: `send` owns `from`, `inbox` and `end` belong to the key's
 //! process, and `shutdown`/`reload` are for a person.
+#![cfg(unix)] // windows: task 9
 
 use lightbulb::os;
 use serde_json::{json, Value};

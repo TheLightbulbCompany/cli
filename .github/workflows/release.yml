@@ -22,7 +22,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
-            lightbulb-macos-arm64.tar.gz lightbulb-macos-arm64.tar.gz.sha256 install.sh
+            lightbulb-macos-arm64.tar.gz lightbulb-macos-arm64.tar.gz.sha256 install.sh install.ps1
 
   # Static musl builds, uploaded to the release the macOS job creates (`--clobber` makes a
   # rerun safe). Homebrew and npm stay macOS-only for now.
@@ -69,6 +69,31 @@ jobs:
         run: |
           gh release upload "$GITHUB_REF_NAME" --clobber \
             lightbulb-linux-x86_64.tar.gz lightbulb-linux-x86_64.tar.gz.sha256
+
+  # Windows zips (lightbulb.exe and lightbulbw.exe), built and checked by scripts/package-windows.ps1.
+  # Like Linux, a Windows `lightbulb update` also needs `<asset>.sha256.sig` from the signing Mac.
+  windows:
+    needs: macos-arm64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: lightbulb-windows-x86_64.zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: lightbulb-windows-arm64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package
+        run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$env:GITHUB_REF_NAME" --clobber ${{ matrix.asset }} ${{ matrix.asset }}.sha256
 
   # npm and Homebrew follow the release. npm publishes through trusted publishing (OIDC: the
   # package on npmjs.com trusts this repository's release.yml), so there is no npm token.

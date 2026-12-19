@@ -1,3 +1,5 @@
+#![cfg(unix)] // windows: task 12
+
 use lightbulb::{daemon, os, paths};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};

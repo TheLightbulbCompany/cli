@@ -21,11 +21,11 @@ mod cursor;
 mod grok;
 mod opencode;
 
+use crate::os::files::{mode_of, with_mode};
 use crate::Result;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -473,24 +473,18 @@ pub(crate) fn write(path: &Path, text: &str, backup: bool, r: &mut AgentReport) 
     if backup && path.exists() {
         backup_once(path)?;
     }
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = crate::os::resolve(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
     let tmp = tmp_path(&target);
     create_with(&tmp, text.as_bytes(), mode_of(&target).unwrap_or(0o600))?;
-    if let Err(e) = fs::rename(&tmp, &target) {
+    if let Err(e) = crate::os::files::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
     r.wrote.push(path.to_path_buf());
     Ok(())
-}
-
-fn mode_of(path: &Path) -> Option<u32> {
-    fs::metadata(path)
-        .ok()
-        .map(|m| m.permissions().mode() & 0o777)
 }
 
 /// `.<name>.<pid>.lightbulb-tmp` beside `path`.
@@ -502,10 +496,7 @@ fn tmp_path(path: &Path) -> PathBuf {
 /// A new file holding `bytes`, created at `mode` and synced; removed again on failure.
 pub(crate) fn create_with(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let _ = fs::remove_file(path); // a leftover of a crashed run with this pid
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
+    let written = with_mode(OpenOptions::new().write(true).create_new(true), mode)
         .open(path)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()));
     if let Err(e) = written {

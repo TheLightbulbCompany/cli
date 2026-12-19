@@ -1,6 +1,7 @@
 //! Relay fallback: two computers that cannot reach each other directly talk through a relay
 //! (iroh's own relay server, run here over plain HTTP on the loopback); a team's own relay,
 //! which replaces the default.
+#![cfg(unix)] // windows: task 11
 
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use lightbulb::config::Config;

@@ -1,6 +1,7 @@
 //! Mail between computers: the sender's outbox, the wire envelope, the recipient's checks,
 //! acks and later receipts, and `leave` told to a peer. Each test runs real daemons; a test
 //! that needs to hand-build frames plays one member itself over its own endpoint (`Peer`).
+#![cfg(unix)] // windows: task 9
 
 use lightbulb::identity::Identity;
 use lightbulb::mail::MAX_HOPS;

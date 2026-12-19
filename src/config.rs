@@ -4,7 +4,7 @@ use crate::setup::{self, AgentReport};
 use crate::{os, Result};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf};
 use toml_edit::DocumentMut;
 
 pub const FILE: &str = "config.toml";
@@ -169,11 +169,11 @@ fn read(dir: &Path) -> Result<DocumentMut> {
     Ok(text.parse().map_err(|e| format!("{FILE}: {e}"))?)
 }
 
-/// `p` with a leading `~` (alone or before `/`) as the home directory.
+/// `p` with a leading `~` (alone or before `/`; on Windows `\` too) as the home directory.
 pub(crate) fn expand_home(p: &str) -> PathBuf {
-    match (p.strip_prefix('~'), dirs::home_dir()) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
+    match (p.strip_prefix('~'), os::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(is_separator) => {
+            home.join(rest.trim_start_matches(is_separator))
         }
         _ => PathBuf::from(p),
     }
@@ -214,7 +214,6 @@ fn from_doc(doc: &DocumentMut) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn memory_sync_requires_a_boolean_and_keeps_default() {
@@ -254,11 +253,24 @@ mod tests {
 
     #[test]
     fn a_leading_tilde_is_the_home_dir() {
-        let home = dirs::home_dir().unwrap();
+        let home = crate::os::home_dir().unwrap();
         assert_eq!(expand_home("~/secret"), home.join("secret"));
         assert_eq!(expand_home("~"), home);
         assert_eq!(expand_home("~bob/x"), PathBuf::from("~bob/x"));
         assert_eq!(expand_home("/a/~"), PathBuf::from("/a/~"));
+    }
+
+    #[test]
+    fn tilde_takes_both_slashes() {
+        let home = crate::os::home_dir().unwrap();
+        assert_eq!(expand_home("~/x"), home.join("x"));
+        // Elsewhere that is a file name.
+        let back = match crate::os::WINDOWS {
+            true => home.join("x"),
+            false => PathBuf::from(r"~\x"),
+        };
+        assert_eq!(expand_home(r"~\x"), back);
+        assert_eq!(expand_home("~x"), PathBuf::from("~x"));
     }
 
     #[test]
@@ -279,11 +291,16 @@ mod tests {
         assert!(!c.lan);
         assert_eq!(c.relay.as_deref(), Some("https://relay.example"));
         assert_eq!(c.folders_off, vec![PathBuf::from("/tmp/secret")]);
-        let mode = std::fs::metadata(d.join("config.toml"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        // On Windows it is private through the state folder it is in.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join("config.toml"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         Config::set(d, "computer", "2024").unwrap();
         assert_eq!(Config::load(d).unwrap().computer, "2024");

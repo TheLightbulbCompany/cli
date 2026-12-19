@@ -1,3 +1,5 @@
+#![cfg(unix)] // windows: task 9
+
 use lightbulb::{daemon, paths};
 use serde_json::{json, Value};
 use std::path::Path;

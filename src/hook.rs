@@ -8,11 +8,10 @@
 
 use crate::agents::caller::{self, CallerError};
 use crate::agents::cursor_grok;
-use crate::os::Process;
+use crate::os::{self, Process};
 use crate::{daemon, paths, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 /// Debug builds only: `<pid>:<birth_micros>` stands in for the calling agent (tests).
@@ -353,7 +352,7 @@ fn capture(h: &Hook, payload: &Value, session: &Value) -> bool {
     // Debug builds only: capture's connection is a dead one, for tests of the failure path.
     #[cfg(debug_assertions)]
     let dead = std::env::var_os(CAPTURE_DOWN_ENV).and_then(|_| {
-        let (a, _b) = UnixStream::pair().ok()?;
+        let (a, _b) = os::ipc::pair().ok()?;
         Some(Conn {
             stream: BufReader::new(a),
             next: 1,
@@ -570,9 +569,7 @@ pub(crate) fn pinned_caller() -> Option<std::result::Result<Process, CallerError
                 pid,
                 birth_micros: birth.parse().map_err(bad)?,
                 // As the walk would see it, so what it is (`classify`) holds in tests too.
-                executable: crate::os::process(pid)
-                    .map(|p| p.executable)
-                    .unwrap_or_default(),
+                executable: os::process(pid).map(|p| p.executable).unwrap_or_default(),
             })
         })())
     }
@@ -580,7 +577,7 @@ pub(crate) fn pinned_caller() -> Option<std::result::Result<Process, CallerError
 
 /// One blocking connection to the daemon.
 pub(crate) struct Conn {
-    stream: BufReader<UnixStream>,
+    stream: BufReader<os::ipc::Blocking>,
     next: u64,
 }
 
@@ -591,7 +588,7 @@ impl Conn {
     }
 
     pub(crate) fn open() -> Result<Conn> {
-        let stream = UnixStream::connect(paths::socket())?;
+        let stream = os::ipc::connect_blocking(&paths::socket())?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         Ok(Conn {
             stream: BufReader::new(stream),
@@ -638,9 +635,10 @@ fn no_answer(waited: Duration) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)] // windows: task 8
     #[test]
     fn a_daemon_that_does_not_answer_is_a_sentence() {
-        let (a, _b) = UnixStream::pair().unwrap();
+        let (a, _b) = os::ipc::pair().unwrap();
         let mut conn = Conn {
             stream: BufReader::new(a),
             next: 1,
@@ -650,13 +648,14 @@ mod tests {
         assert_eq!(e, "The background service did not answer in 1 s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.");
     }
 
+    #[cfg(unix)] // windows: task 8
     #[test]
     fn capture_on_a_dead_connection_errs_and_the_wrapper_swallows_it() {
         for e in EVENTS
             .into_iter()
             .filter(|e| *e != Event::UserPromptSubmit && !e.waits())
         {
-            let (a, b) = UnixStream::pair().unwrap();
+            let (a, b) = os::ipc::pair().unwrap();
             drop(b);
             let mut conn = Conn {
                 stream: BufReader::new(a),
@@ -675,9 +674,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // windows: task 8
     #[test]
     fn a_huge_tool_input_is_cut_before_it_is_sent() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = os::ipc::pair().unwrap();
         let sent = std::thread::spawn(move || {
             let mut line = String::new();
             BufReader::new(&b).read_line(&mut line).unwrap();
@@ -705,9 +705,10 @@ mod tests {
         assert_eq!(args["file_path"], "/x/y.rs");
     }
 
+    #[cfg(unix)] // windows: task 8
     #[test]
     fn a_daemon_slow_to_answer_capture_is_not_waited_for() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = os::ipc::pair().unwrap();
         // The daemon reads the write and answers it 500 ms later.
         let held = std::thread::spawn(move || {
             let mut line = String::new();

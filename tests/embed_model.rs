@@ -1,5 +1,7 @@
 //! The local embedding model (`embed_model`). The tests that need the real model download it
 //! themselves and run only with `LIGHTBULB_TEST_MODEL=1` (CI sets it).
+#![cfg(unix)] // windows: task 12
+
 mod common;
 
 use lightbulb::{capture, embed_model, memory, paths};

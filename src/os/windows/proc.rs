@@ -1,0 +1,467 @@
+//! Starting, holding and ending processes.
+
+use super::unsupported;
+use std::fs::File;
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::Notify;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+};
+
+/// What `signal_each` is told: there are no signals here.
+pub const TERM: i32 = 15;
+pub const KILL: i32 = 9;
+
+/// `c` opens no console window.
+// windows: task 9
+pub fn quiet(c: &mut Command) -> &mut Command {
+    c
+}
+
+/// `c` outlives the caller, and what ends the caller.
+// windows: task 9
+pub fn detach(_c: &mut Command) {}
+
+/// The pid of the daemon that holds `dir`'s lock, or the last that did.
+// windows: task 9
+pub fn lock_holder(_dir: &Path) -> Option<u32> {
+    None
+}
+
+/// Writes our pid where `lock_holder` reads it; `lock` is `dir`'s `daemon.lock`, held.
+// windows: task 9
+pub fn note_holder(_dir: &Path, _lock: &File) -> io::Result<()> {
+    unsupported()
+}
+
+/// Returns once this process is asked to stop.
+// windows: task 9
+pub async fn stop_requested() {
+    std::future::pending().await
+}
+
+/// A job: a child and everything it starts. No process leaves it, and it ends when the last
+/// clone of this is dropped, or the daemon ends (its handle closes then).
+#[derive(Debug, Clone)]
+pub struct Group(Arc<Job>);
+
+#[derive(Debug)]
+struct Job {
+    handle: OwnedHandle,
+    asked: Notify,
+}
+
+/// The error of a call that answered 0.
+fn ok(answer: i32) -> io::Result<()> {
+    match answer {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+impl Group {
+    /// Starts `c` in a job of its own.
+    pub fn spawn(c: &mut tokio::process::Command) -> io::Result<(tokio::process::Child, Group)> {
+        let group = Group::new()?;
+        held(c.as_std_mut())?;
+        let mut child = c.spawn()?;
+        let put = match (child.raw_handle(), child.id()) {
+            (Some(h), Some(pid)) => group.take(h, pid),
+            _ => Err(io::Error::other("it ended before it ran")),
+        };
+        if let Err(e) = put {
+            let _ = child.start_kill(); // suspended: it has done nothing
+            return Err(e);
+        }
+        Ok((child, group))
+    }
+
+    /// `spawn`, off the async runtime.
+    pub fn spawn_std(c: &mut Command) -> io::Result<(std::process::Child, Group)> {
+        let group = Group::new()?;
+        let mut child = held(c)?.spawn()?;
+        if let Err(e) = group.take(child.as_raw_handle(), child.id()) {
+            let _ = child.kill(); // suspended: it has done nothing
+            return Err(e);
+        }
+        Ok((child, group))
+    }
+
+    fn new() -> io::Result<Group> {
+        // SAFETY: no name, and no attributes: a child that inherited the handle would keep the
+        // job open after the daemon.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: just made, and nobody else's.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the pointer and the size are `limits`', the struct this class takes.
+        ok(unsafe {
+            SetInformationJobObject(
+                handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        })?;
+        let asked = Notify::new();
+        Ok(Group(Arc::new(Job { handle, asked })))
+    }
+
+    /// Puts the suspended `process` (`pid`) in this job, then lets it run.
+    fn take(&self, process: RawHandle, pid: u32) -> io::Result<()> {
+        // SAFETY: two open handles: ours, and the one the caller's `Child` keeps.
+        ok(unsafe { AssignProcessToJobObject(self.0.handle.as_raw_handle(), process) })?;
+        resume(pid)
+    }
+
+    /// Nothing to take over: a worker ends with the daemon that started it.
+    pub fn adopt(_pid: u32) -> Option<Group> {
+        None
+    }
+
+    /// Asks it to end. A program without a window can be sent nothing here: whoever talks to it
+    /// hears this (`asked`) and closes its stdin.
+    pub fn ask(&self) {
+        self.0.asked.notify_one();
+    }
+
+    /// Returns once it is asked to end (`ask`), before this call or after; one caller hears it.
+    pub async fn asked(&self) {
+        self.0.asked.notified().await
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: an open job handle.
+        if let Err(e) = ok(unsafe { TerminateJobObject(self.0.handle.as_raw_handle(), 1) }) {
+            eprintln!("a job was not ended: {e}");
+        }
+    }
+
+    /// Whether any of it is left.
+    pub fn alive(&self) -> bool {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the pointer and the size are `info`'s, the struct this class fills.
+        let read = ok(unsafe {
+            QueryInformationJobObject(
+                self.0.handle.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        });
+        // Not readable: taken for alive, so that it is still killed.
+        read.is_err() || info.ActiveProcesses > 0
+    }
+}
+
+/// `c` starts suspended and with no console window (both flags here: `creation_flags` replaces
+/// what `quiet` set).
+///
+/// A batch file (npm's `codex.cmd`) is run by std through `cmd.exe /d /v:OFF /c`, which quotes
+/// each argument and refuses one it cannot (a line break) with `InvalidInput`. Left to us: the
+/// script's own path, where cmd would still expand a `%`; and cmd's habit of looking for a
+/// program in the working folder first, which is a repository's content.
+fn held(c: &mut Command) -> io::Result<&mut Command> {
+    let program = Path::new(c.get_program()).to_string_lossy().to_lowercase();
+    if program.ends_with(".cmd") || program.ends_with(".bat") {
+        if program.contains('%') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cmd.exe cannot run a batch file whose path holds a %",
+            ));
+        }
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+    Ok(c.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW))
+}
+
+/// Lets the suspended process `pid` run: std keeps no handle to its one thread, so it is found
+/// among the system's.
+fn resume(pid: u32) -> io::Result<()> {
+    // SAFETY: no pointers; the answer is checked before it is owned.
+    let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if list == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just made, and nobody else's.
+    let list = unsafe { OwnedHandle::from_raw_handle(list) };
+    let mut t = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = false;
+    // SAFETY: `t` is the struct both calls fill, its size set.
+    let mut more = unsafe { Thread32First(list.as_raw_handle(), &mut t) } != 0;
+    while more {
+        if t.th32OwnerProcessID == pid {
+            // SAFETY: no pointers; the answer is checked before it is owned.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) };
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: just opened, and nobody else's.
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            // SAFETY: an open thread handle with the right to resume.
+            match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                u32::MAX => return Err(io::Error::last_os_error()),
+                before => resumed |= before > 0,
+            }
+        }
+        // SAFETY: as `Thread32First`.
+        more = unsafe { Thread32Next(list.as_raw_handle(), &mut t) } != 0;
+    }
+    match resumed {
+        true => Ok(()),
+        false => Err(io::Error::other("its first thread was not found")),
+    }
+}
+
+/// Whether process `pid` exists.
+pub fn exists(pid: u32) -> bool {
+    crate::os::process(pid).is_ok()
+}
+
+/// None to name: the job (`Group`) holds them all.
+pub fn descendants(_root: u32) -> Vec<i32> {
+    vec![]
+}
+
+/// None to name: what a worker started ended with its daemon (`Group`).
+pub fn running_in(_folder: &Path) -> Vec<i32> {
+    vec![]
+}
+
+/// Nothing to send: there are no signals here.
+pub fn signal_each(_pids: &[i32], _signal: i32) {}
+
+/// Puts `new` at `dest`, which may be running.
+// windows: task 16
+pub fn replace_exe(_new: &Path, _dest: &Path) -> io::Result<()> {
+    unsupported()
+}
+
+/// Removes what `replace_exe` left beside `dest`.
+// windows: task 16
+pub fn sweep_replaced(_dest: &Path) {}
+
+/// Runs `c` and exits with its code; returns only when it did not start.
+// windows: task 16
+pub fn hand_over(_c: Command) -> io::Error {
+    io::ErrorKind::Unsupported.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    /// A process held open, so that its pid names no other.
+    struct Held(OwnedHandle);
+
+    impl Held {
+        fn open(pid: u32) -> Held {
+            // SAFETY: no pointers; the answer is checked before it is owned.
+            let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!h.is_null(), "{pid}: {}", io::Error::last_os_error());
+            // SAFETY: just opened, and nobody else's.
+            Held(unsafe { OwnedHandle::from_raw_handle(h) })
+        }
+
+        /// Whether it ends within `ms`.
+        fn ends(&self, ms: u32) -> bool {
+            // SAFETY: an open handle with the right to wait.
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    /// The `ping` that `parent` started, once there is one.
+    fn ping_of(parent: u32) -> Held {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: no pointers; the answer is checked before it is owned.
+            let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            assert_ne!(list, INVALID_HANDLE_VALUE);
+            // SAFETY: just made, and nobody else's.
+            let list = unsafe { OwnedHandle::from_raw_handle(list) };
+            let mut p = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `p` is the struct both calls fill, its size set.
+            let mut more = unsafe { Process32FirstW(list.as_raw_handle(), &mut p) } != 0;
+            while more {
+                let name = String::from_utf16_lossy(&p.szExeFile).to_lowercase();
+                if p.th32ParentProcessID == parent && name.starts_with("ping.exe") {
+                    return Held::open(p.th32ProcessID);
+                }
+                // SAFETY: as `Process32FirstW`.
+                more = unsafe { Process32NextW(list.as_raw_handle(), &mut p) } != 0;
+            }
+            assert!(Instant::now() < until, "{parent} started no ping");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A worker whose first act is to start a child: cmd, then a `ping` of a minute.
+    fn harness() -> Command {
+        let mut c = Command::new("cmd");
+        c.args(["/d", "/c", "ping -n 60 127.0.0.1"]);
+        c.stdin(Stdio::null()).stdout(Stdio::null());
+        c
+    }
+
+    #[tokio::test]
+    async fn killing_a_group_takes_grandchildren() {
+        let mut c = tokio::process::Command::from(harness());
+        let (mut child, group) = Group::spawn(&mut c).unwrap();
+        let ping = ping_of(child.id().unwrap());
+        assert!(group.alive() && !ping.ends(0));
+        group.kill();
+        assert!(ping.ends(1_000), "the grandchild outlived its group");
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        assert!(!group.alive());
+    }
+
+    #[test]
+    fn a_child_started_at_once_cannot_slip_out() {
+        for n in 0..50 {
+            let (mut child, group) = Group::spawn_std(&mut harness()).unwrap();
+            let ping = ping_of(child.id());
+            // The last handle closes: no explicit kill.
+            drop(group);
+            assert!(ping.ends(1_000), "run {n}: the grandchild slipped out");
+            child.wait().unwrap();
+        }
+    }
+
+    /// `a_dead_daemon_takes_its_workers` runs this in a process of its own, as the daemon.
+    #[test]
+    #[ignore = "a helper process"]
+    fn daemon_with_a_worker() {
+        let Some(said) = std::env::var_os("LB_TEST_WORKER_PID") else {
+            return;
+        };
+        let (child, _group) = Group::spawn_std(&mut harness()).unwrap();
+        std::fs::write(said, format!("{}\n", child.id())).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_dead_daemon_takes_its_workers() {
+        let d = tempfile::tempdir().unwrap();
+        let said = d.path().join("pid");
+        let mut daemon = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact"])
+            .arg("os::windows::proc::tests::daemon_with_a_worker")
+            .env("LB_TEST_WORKER_PID", &said)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let pid: u32 = loop {
+            let text = std::fs::read_to_string(&said).unwrap_or_default();
+            if let Some(pid) = text.strip_suffix('\n') {
+                break pid.parse().unwrap();
+            }
+            assert!(Instant::now() < until, "no worker started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (worker, ping) = (Held::open(pid), ping_of(pid));
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        assert!(
+            worker.ends(1_000) && ping.ends(1_000),
+            "a worker outlived its daemon"
+        );
+    }
+
+    #[test]
+    fn a_cmd_shim_gets_its_arguments_whole() {
+        let d = tempfile::tempdir().unwrap();
+        // A shim as npm writes one: every argument handed on with `%*`.
+        let home = d.path().join("Ana María O'Neil & (co)");
+        std::fs::create_dir_all(&home).unwrap();
+        let shim = home.join("tool.cmd");
+        std::fs::write(&shim, "@echo off\r\npython \"%~dp0tool.py\" %*\r\n").unwrap();
+        let show = "import json,sys\nprint(json.dumps(sys.argv[1:]))\n";
+        std::fs::write(home.join("tool.py"), show).unwrap();
+        let run = |args: &[&str]| {
+            let mut c = Command::new(&shim);
+            c.args(args).current_dir(d.path()).stdout(Stdio::piped());
+            Group::spawn_std(&mut c).map(|(child, _group)| {
+                let o = child.wait_with_output().unwrap();
+                serde_json::from_slice::<Vec<String>>(&o.stdout).unwrap()
+            })
+        };
+        let args = [
+            "plain",
+            "two words",
+            "",
+            r#"say "hi" twice: "ho""#,
+            r#"" & echo out> injected.txt & ""#,
+            "& echo out> injected.txt",
+            "| more",
+            "a^b <c> (d) ; , =",
+            "%PATH% %CD% 100%",
+            "!PATH!",
+            r"C:\ends in\",
+            r#"back\"slash"#,
+            "María",
+        ];
+        assert_eq!(run(&args).unwrap(), args);
+        assert!(!d.path().join("injected.txt").exists());
+        // What cmd cannot carry starts nothing.
+        for bad in ["two\nlines", "two\r\nlines", "a nul\0"] {
+            let e = run(&[bad]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_shim_never_runs_a_program_from_its_working_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let (bin, repo) = (d.path().join("bin"), d.path().join("repo"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(bin.join("tool.cmd"), "@echo off\r\nlb-no-such\r\n").unwrap();
+        std::fs::write(repo.join("lb-no-such.cmd"), "@echo planted\r\n").unwrap();
+        let mut c = Command::new(bin.join("tool.cmd"));
+        c.current_dir(&repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (child, _group) = Group::spawn_std(&mut c).unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+        // A path that cmd would expand is refused.
+        let e = Group::spawn_std(&mut Command::new(r"C:\%TEMP%\tool.cmd")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+}

@@ -1,6 +1,7 @@
 //! Admission: a candidate joins with a ticket; a listed member checks it, asks its person
 //! (or admits at once for an open link), writes the `admit` and hands over the roster. Real
 //! daemons; a test that needs a hand-built request plays the candidate over its own endpoint.
+#![cfg(unix)] // windows: task 11
 
 mod common;
 

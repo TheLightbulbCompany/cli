@@ -719,7 +719,7 @@ fn no_agent(
     walk.all(|step| step.is_ok_and(|(_, agent)| !agent))
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, unix))] // windows: task 10
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};

@@ -1,4 +1,6 @@
 //! Push into Claude Code: the daemon posts a user frame into the session's messaging socket.
+#![cfg(unix)] // windows: task 21
+
 use lightbulb::{daemon, frame, os, paths};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};

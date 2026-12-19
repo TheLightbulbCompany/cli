@@ -451,6 +451,7 @@ fn strip_jsonc_takes_out_comments_and_trailing_commas_only() {
 /// generated plugin and a fake `lightbulb` that logs each call and offers mail `m1` when asked
 /// for mail (at a session's start, a `block` with ids, which the plugin must not ack). `None`
 /// when node is not installed. Returns what it printed (JSON) and the log.
+#[cfg(unix)] // windows: task 17
 fn run_plugin(driver: &str) -> Option<(Value, String)> {
     use std::os::unix::fs::PermissionsExt;
     if std::process::Command::new("node")
@@ -499,6 +500,7 @@ fn run_plugin(driver: &str) -> Option<(Value, String)> {
 }
 
 /// OpenCode 1.x: the default export's `server()`, with a fake 1.x client.
+#[cfg(unix)] // windows: task 17
 #[test]
 fn the_opencode_plugin_runs_hooks_and_injects_their_text() {
     let driver = r#"
@@ -592,6 +594,7 @@ console.log(JSON.stringify(prompts));
 
 /// OpenCode 2.x: loaded the way 2.x loads it (a default `{id, setup}`), driven by a fake 2.x
 /// context: events from `ctx.event.subscribe`, `ctx.session.get` and `ctx.session.prompt`.
+#[cfg(unix)] // windows: task 17
 #[test]
 fn the_opencode_plugin_runs_under_opencode_2() {
     let driver = r#"
@@ -682,6 +685,7 @@ console.log(JSON.stringify({ prompts, subscriptions }));
 /// OpenCode 1.x: before each request of a session the plugin adds the block its start hook
 /// offered to the system prompt; the hook runs once per session and nothing is acked (the start
 /// offers no mail). A subagent's session, or a request with no session, gets none.
+#[cfg(unix)] // windows: task 17
 #[test]
 fn the_opencode_plugin_adds_the_start_block_to_the_system_prompt() {
     let driver = r#"
@@ -726,6 +730,7 @@ console.log(JSON.stringify(systems));
 
 /// OpenCode 2.x: the same through `ctx.session.hook("context")`, which runs before each of a
 /// session's requests with its system parts; the registration is disposed at cleanup.
+#[cfg(unix)] // windows: task 17
 #[test]
 fn the_opencode_plugin_adds_the_start_block_under_opencode_2() {
     let driver = r#"
@@ -962,6 +967,7 @@ fn hook_command_quotes_the_executable() {
     assert!(!ctx.is_ours(&format!("'{APP}' local-session-hook grok stop")));
 }
 
+#[cfg(unix)] // windows: task 17
 #[test]
 fn backups_and_rewrites_keep_the_source_mode() {
     use std::os::unix::fs::PermissionsExt;

@@ -3,10 +3,11 @@
 //! stdin) and relayed to the person as holds.
 
 use super::driver::{
-    converse, executable, failed, on_path, registered, send, Decision, Driver, Line, Outcome,
-    PermissionRequest, Relay, Run, INIT_WAIT,
+    converse, executable, failed, named, on_path, registered, send, Decision, Driver, Line,
+    Outcome, PermissionRequest, Relay, Run, INIT_WAIT,
 };
 use crate::frame;
+use crate::os::{self, proc::Group};
 use crate::store::Store;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -25,9 +26,6 @@ pub const NOT_INSTALLED: &str = "Claude Code is not installed where the daemon c
 /// The start's failure when the person's Claude Code skips its prompts (`bypass_mode`).
 pub const BYPASS_MODE: &str = "this computer's Claude Code runs in bypass mode; a worker needs \
      prompts to reach a person (set permissions.defaultMode in ~/.claude/settings.json)";
-
-/// Where installers put Claude Code outside a home.
-const SYSTEM: [&str; 2] = ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"];
 
 /// Claude Code at `program`.
 pub struct Claude {
@@ -55,7 +53,13 @@ impl Claude {
 /// part of the start that reads the store.
 pub fn installed(knob: Option<&Path>, home: &Path, store: &Store) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
-    program(knob, home, &SYSTEM.map(Path::new), store, path.as_deref())
+    program(
+        knob,
+        home,
+        &os::tool_paths(home, "claude"),
+        store,
+        path.as_deref(),
+    )
 }
 
 /// `here` once the program is found (`installed`, `None`: not found): the person's config is
@@ -78,23 +82,23 @@ pub fn hosting(program: Option<PathBuf>, home: &Path) -> Result<Claude, &'static
 pub fn program(
     knob: Option<&Path>,
     home: &Path,
-    system: &[&Path],
+    system: &[impl AsRef<Path>],
     store: &Store,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
     if let Some(k) = knob {
         return executable(k).then(|| k.into());
     }
-    let homes = [".local/bin/claude", ".claude/local/claude"].map(|p| home.join(p));
-    let system = system.iter().map(|p| p.to_path_buf());
+    let homes = [".local/bin/claude", ".claude/local/claude"]
+        .iter()
+        .flat_map(|p| os::program_files(&home.join(p)));
+    let system = system.iter().map(|p| p.as_ref().to_path_buf());
     // Registered executables that are Claude Code's.
     let registered = registered(store, "claude").into_iter().filter(|p| {
-        p.file_name() == Some(OsStr::new("claude"))
-            || p.to_string_lossy()
-                .contains(".local/share/claude/versions/")
+        let mut folders = p.ancestors().skip(1);
+        named(p, &["claude"]) || folders.any(|f| f.ends_with(".local/share/claude/versions"))
     });
     homes
-        .into_iter()
         .chain(system)
         .chain(registered)
         .chain(on_path(path, "claude"))
@@ -140,9 +144,11 @@ impl Driver for Claude {
         argv
     }
 
-    fn run(self: Box<Self>, child: Child, first_prompt: String, relay: Relay) -> Run {
+    fn run(self: Box<Self>, child: Child, group: Group, first_prompt: String, relay: Relay) -> Run {
         let session = self.session.get().cloned().unwrap_or_default();
-        Box::pin(run(child, session, first_prompt, relay))
+        Box::pin(converse(child, group, |stdin, lines| {
+            talk(stdin, lines, session, first_prompt, relay)
+        }))
     }
 }
 
@@ -169,17 +175,10 @@ fn reply(request_id: &str, response: Value) -> Value {
         "response": {"subtype": "success", "request_id": request_id, "response": response}})
 }
 
-/// Speaks stream-json with `child` until its `result` (or its stdout ends): the handshake (30 s),
-/// the first prompt as the user turn of `session`, then each `can_use_tool` relayed (answered
-/// when the person answers; a withdrawn one drops its relay, which closes its hold).
-async fn run(child: Child, session: String, prompt: String, relay: Relay) -> Outcome {
-    converse(child, |stdin, lines| {
-        talk(stdin, lines, session, prompt, relay)
-    })
-    .await
-}
-
-/// `run`'s conversation over `stdin` and the harness's `lines`.
+/// Speaks stream-json over `stdin` and the harness's `lines` until its `result` (or its stdout
+/// ends): the handshake (30 s), the first prompt as the user turn of `session`, then each
+/// `can_use_tool` relayed (answered when the person answers; a withdrawn one drops its relay,
+/// which closes its hold).
 async fn talk(
     mut stdin: ChildStdin,
     mut lines: mpsc::Receiver<Line>,
@@ -316,7 +315,6 @@ async fn talk(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn argv_runs_headless_with_prompts_to_the_host_and_a_fixed_session_id() {
@@ -387,10 +385,11 @@ mod tests {
 
     /// An executable file at `p`.
     fn exe(p: &Path) -> PathBuf {
+        let p = crate::os::program_files(p).remove(0);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p.into()
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        crate::os::files::make_executable(&p).unwrap();
+        p
     }
 
     fn session(s: &Store, key: &str, exe: &str, seen_at: i64) {
@@ -426,7 +425,7 @@ mod tests {
         );
         let s = Store::open(&d.path().join("state.db")).unwrap();
         let system_exe = sys.join("claude");
-        let system = [system_exe.as_path()];
+        let system = os::program_files(&system_exe);
         let path = std::env::join_paths([&bin]).unwrap();
         let find = || program(None, &home, &system, &s, Some(&path));
         assert_eq!(find(), None);
@@ -451,12 +450,16 @@ mod tests {
         let first = exe(&home.join(".local/bin/claude"));
         assert_eq!(find(), Some(first));
         // A file that is not executable is passed over.
-        std::fs::set_permissions(
-            home.join(".local/bin/claude"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert_eq!(find(), Some(home.join(".claude/local/claude")));
+        #[cfg(unix)] // unix only: a file needs no permission to run on Windows
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                home.join(".local/bin/claude"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            assert_eq!(find(), Some(home.join(".claude/local/claude")));
+        }
         // The debug knob, when set, is the only one.
         let fake = exe(&d.path().join("fake"));
         assert_eq!(

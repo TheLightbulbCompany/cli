@@ -19,12 +19,12 @@ use crate::daemon::{ipc, Daemon, TeamState};
 use crate::holds::{self, signed_record};
 use crate::identity::Identity;
 use crate::mail::{self, Meta, State};
+use crate::os::{self, proc::Group};
 use crate::sessions::{self, Key, PROVIDERS};
 use crate::store::{Message, Store, Worker};
 use crate::{frame, label, Result};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -183,10 +183,10 @@ pub struct Registry {
 /// Why a worker is stopped, and by whom.
 type Stop = (&'static str, String);
 
-/// A running worker: its process (group) and the channel that tells its task why it stops.
+/// A running worker: its process, its group and the channel that tells its task why it stops.
 pub struct Running {
     pub pid: u32,
-    pub pgid: i32,
+    pub group: Group,
     /// Taken by the first `stop`.
     stop: Option<oneshot::Sender<Stop>>,
 }
@@ -205,12 +205,12 @@ impl Registry {
         });
     }
 
-    fn insert(&self, id: i64, pid: u32) -> oneshot::Receiver<Stop> {
+    fn insert(&self, id: i64, pid: u32, group: Group) -> oneshot::Receiver<Stop> {
         debug_assert!(pid != 0, "a worker's pid is never 0");
         let (tx, rx) = oneshot::channel();
         let run = Running {
             pid,
-            pgid: pid as i32, // `process_group(0)`: the child leads its own group
+            group,
             stop: Some(tx),
         };
         self.running.lock().unwrap().insert(id, run);
@@ -243,21 +243,10 @@ pub fn log_for(base: &Path, assign_id: &str) -> PathBuf {
     base.join(format!("{assign_id}.log"))
 }
 
-/// Kills process group `pgid` (`signal`); never group 0 (the daemon's own).
-fn kill_group(pgid: i32, signal: i32) {
-    if pgid > 0 {
-        // SAFETY: a plain syscall on a process group id.
-        unsafe { libc::killpg(pgid, signal) };
-    }
-}
-
 /// Creates `dir` (and its parents) `0700` when it does not exist.
 fn private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        os::files::private_dir(dir)?;
     }
     Ok(())
 }
@@ -285,7 +274,7 @@ pub fn workspace(base: &Path, id: &str, meta: &Meta) -> Result<(PathBuf, bool)> 
     let mut made = false;
     if let Some(clone) = clone {
         let add = |branch: &str, from: Option<&str>| {
-            std::process::Command::new("git")
+            os::proc::quiet(&mut std::process::Command::new("git"))
                 .arg("-C")
                 .arg(&clone)
                 .args(["worktree", "add", "-q", "-b", branch])
@@ -307,9 +296,9 @@ pub fn workspace(base: &Path, id: &str, meta: &Meta) -> Result<(PathBuf, bool)> 
         }
     }
     if !dir.exists() {
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        os::files::new_private_dir(&dir)?;
     }
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    os::files::make_private(&dir)?;
     Ok((dir, meta.repo.is_some() && !made))
 }
 
@@ -477,7 +466,7 @@ impl Launch {
                 bare.then_some(NO_WORKTREE),
             ))
         });
-        let (child, dir, argv, note) = match spawned {
+        let ((child, group), dir, argv, note) = match spawned {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("worker {}: not started: {e}", w.id);
@@ -493,9 +482,9 @@ impl Launch {
         let now = ipc::now() as i64;
         let stop = {
             let store = d.store.lock().unwrap();
-            let Some(stop) = register(&store, &d.workers, &w, pid).unwrap_or_else(|e| {
+            let Some(stop) = register(&store, &d.workers, &w, pid, &group).unwrap_or_else(|e| {
                 eprintln!("worker {}: not registered: {e}", w.id);
-                kill_group(pid as i32, libc::SIGKILL);
+                group.kill();
                 None
             }) else {
                 // Cancelled while it started: killed, and the cancel already closed it.
@@ -536,11 +525,11 @@ impl Launch {
         if let Some(n) = note {
             prompt = format!("{prompt}\n({n}.)");
         }
-        drive(d, w, driver, child, prompt, stop, note).await;
+        drive(d, w, driver, (child, group), prompt, stop, note).await;
     }
 }
 
-/// Registers spawned worker `w` (process `pid`, its group's leader): its registry entry, then
+/// Registers spawned worker `w` (process `pid`, `group`'s leader): its registry entry, then
 /// its row `running`. When the row ended meanwhile (a cancel during the start) its process
 /// group is killed, the entry removed, and `None` returned: nothing is to drive or report.
 pub fn register(
@@ -548,11 +537,12 @@ pub fn register(
     reg: &Registry,
     w: &Worker,
     pid: u32,
+    group: &Group,
 ) -> Result<Option<oneshot::Receiver<Stop>>> {
     if pid == 0 {
         return Err("the harness exited at once".into());
     }
-    let stop = reg.insert(w.id, pid);
+    let stop = reg.insert(w.id, pid, group.clone());
     let running = store.set_worker_running(w.id, pid);
     if let Ok(true) = running {
         return Ok(Some(stop));
@@ -560,7 +550,7 @@ pub fn register(
     // Ended meanwhile, or not marked: no entry stays behind (the caller kills on an error).
     reg.running.lock().unwrap().remove(&w.id);
     running?;
-    kill_group(pid as i32, libc::SIGKILL);
+    group.kill();
     Ok(None)
 }
 
@@ -571,7 +561,7 @@ async fn drive(
     d: Arc<Daemon>,
     mut w: Worker,
     driver: Box<dyn Driver>,
-    child: tokio::process::Child,
+    (child, group): (tokio::process::Child, Group),
     first_prompt: String,
     mut stop: oneshot::Receiver<Stop>,
     note: Option<&str>,
@@ -580,6 +570,7 @@ async fn drive(
     let (session, mut named) = oneshot::channel();
     let run = driver.run(
         child,
+        group,
         first_prompt,
         Relay {
             permission,
@@ -976,39 +967,34 @@ pub fn op(
 }
 
 /// Stops worker `worker_id` for `reason` (`stopped`, `cancelled`, `timed_out`) by `by`: its
-/// task is told why, its process group gets SIGTERM, and SIGKILL 5 s later if any of it is
-/// left. A second stop of the same worker does nothing; one not running here is an error.
+/// task is told why, its process group is asked to end (SIGTERM; on Windows its stdin closes),
+/// and killed 5 s later if any of it is left. A second stop of the same worker does nothing; one not running here is an error.
 pub fn stop(d: &Arc<Daemon>, worker_id: i64, reason: &'static str, by: &str) -> Result<()> {
     stop_in(&d.workers, worker_id, reason, by)
 }
 
 /// `stop` in registry `reg`.
 fn stop_in(reg: &Registry, worker_id: i64, reason: &'static str, by: &str) -> Result<()> {
-    let (pgid, tell) = {
+    let (pid, group, tell) = {
         let mut running = reg.running.lock().unwrap();
         let Some(r) = running.get_mut(&worker_id) else {
             return Err(format!("worker {worker_id} is not running here").into());
         };
-        (r.pgid, r.stop.take())
+        (r.pid, r.group.clone(), r.stop.take())
     };
     let Some(tell) = tell else {
         return Ok(());
     };
     let _ = tell.send((reason, by.into()));
-    let below = u32::try_from(pgid)
-        .map(driver::descendants)
-        .unwrap_or_default();
-    driver::signal_each(&below, libc::SIGTERM);
-    kill_group(pgid, libc::SIGTERM);
+    let below = driver::descendants(pid);
+    driver::signal_each(&below, os::proc::TERM);
+    group.ask();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        driver::signal_each(&below, libc::SIGKILL);
+        driver::signal_each(&below, os::proc::KILL);
         // ponytail: a group id is reused only once all of its processes are gone and a new
         // leader gets that pid; within 5 s that is not a risk worth a pidfd.
-        // SAFETY: signal 0 only asks whether the group exists.
-        if pgid > 0 && unsafe { libc::killpg(pgid, 0) } == 0 {
-            kill_group(pgid, libc::SIGKILL);
-        }
+        driver::end_group(&group);
     });
     eprintln!("worker {worker_id}: stopping ({reason})");
     Ok(())
@@ -1093,8 +1079,11 @@ fn cancel_worker(store: &Store, reg: &Registry, assign_id: &str, by: &str, now: 
     if w.ended_at.is_none() && !reg.running.lock().unwrap().contains_key(&w.id) && alive(store, &w)
     {
         if let Some(pid) = w.pid {
-            driver::signal_each(&driver::descendants(pid), libc::SIGTERM);
-            kill_group(pid as i32, libc::SIGTERM);
+            driver::signal_each(&driver::descendants(pid), os::proc::TERM);
+            match Group::adopt(pid) {
+                Some(g) => g.ask(),
+                None => eprintln!("worker {}: pid={pid} is not ours to stop", w.id),
+            }
         }
         store.end_worker(w.id, "cancelled", Some(by), now)?;
         return Ok(());
@@ -1138,12 +1127,13 @@ fn alive(store: &Store, w: &Worker) -> bool {
 }
 
 /// `reap`'s store half: the unended workers whose process is gone (to `finish` as failed),
-/// and those still alive (to re-adopt). Nothing is written.
+/// and those still alive (to re-adopt: none on Windows, where a worker ends with its daemon).
+/// Nothing is written.
 pub fn reaped(store: &Store) -> Result<(Vec<Worker>, Vec<Worker>)> {
     Ok(store
         .workers(true)?
         .into_iter()
-        .partition(|w| !alive(store, w)))
+        .partition(|w| !alive(store, w) || w.pid.and_then(Group::adopt).is_none()))
 }
 
 /// At daemon start: each worker whose process is gone ends `failed`/`error` and its asker is
@@ -1165,16 +1155,18 @@ pub fn reap(d: &Arc<Daemon>) {
         };
         // The job must not keep running with no one able to stop it: a tool in its own session
         // outlived the harness (`driver::descendants`), and only its folder still names it.
-        driver::signal_each(&driver::running_in(&w.folder), libc::SIGTERM);
+        driver::signal_each(&driver::running_in(&w.folder), os::proc::TERM);
         finish(d, &w, o, None);
     }
     for w in adopted {
-        let Some(pid) = w.pid else { continue };
-        let mut stop = d.workers.insert(w.id, pid);
+        let Some((pid, group)) = w.pid.and_then(|p| Some((p, Group::adopt(p)?))) else {
+            continue; // `reaped` left it with the dead
+        };
+        let mut stop = d.workers.insert(w.id, pid, group);
         eprintln!("worker {}: re-adopted pid={pid}", w.id);
         let d = d.clone();
         tokio::spawn(async move {
-            let gone = || unsafe { libc::kill(pid as i32, 0) } != 0;
+            let gone = || !os::proc::exists(pid);
             let stopped = loop {
                 tokio::select! {
                     r = &mut stop => break r.ok(),
@@ -1252,7 +1244,9 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // unix only: there are no modes on Windows
     fn mode(p: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
@@ -1274,7 +1268,9 @@ mod tests {
         let (f, bare) = workspace(&base, "a1", &Meta::default()).unwrap();
         assert_eq!((f, bare), (base.join("a1"), false));
         let f = base.join("a1");
+        #[cfg(unix)] // unix only: there are no modes on Windows
         assert_eq!((mode(&base), mode(&f)), (0o700, 0o700));
+        assert!(os::files::is_private(&base).unwrap() && os::files::is_private(&f).unwrap());
         // A second assignment gets its own folder.
         let (g, _) = workspace(&base, "a2", &Meta::default()).unwrap();
         assert_eq!(g, base.join("a2"));
@@ -1294,9 +1290,15 @@ mod tests {
         };
         let (f, bare) = workspace(&base, "a1", &hint("app")).unwrap();
         assert!(!bare);
+        #[cfg(unix)] // unix only: there are no modes on Windows
         assert_eq!(mode(&f), 0o700);
+        assert!(os::files::is_private(&f).unwrap());
         let list = git(&clone, &["worktree", "list"]);
+        // Git may write a Windows path its own way (`C:/`, a long name for a short one).
+        assert!(list.lines().any(|l| l.ends_with("[lb/a1]")), "{list}");
+        #[cfg(unix)] // unix only: see above
         let shown = f.canonicalize().unwrap();
+        #[cfg(unix)]
         assert!(
             list.lines()
                 .any(|l| l.starts_with(&*shown.to_string_lossy()) && l.ends_with("[lb/a1]")),
@@ -1357,6 +1359,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancel_during_the_start_window_kills_the_worker() {
+        #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(&dir.path().join("state.db")).unwrap();
@@ -1367,16 +1370,18 @@ mod tests {
         // The cancel lands after the claim, before the spawned worker registers.
         s.end_worker(w.id, "cancelled", Some("p/codex:a"), 11)
             .unwrap();
-        let argv: Vec<String> = ["sleep", "30"].map(String::from).into();
+        let argv = driver::tests::sleeper(30);
         let log = dir.path().join("w.log");
-        let mut child = driver::spawn(&argv, &[], dir.path(), &log).unwrap();
+        let (mut child, group) = driver::spawn(&argv, &[], dir.path(), &log).unwrap();
         let pid = child.id().unwrap();
-        assert!(register(&s, &reg, &w, pid).unwrap().is_none());
+        assert!(register(&s, &reg, &w, pid, &group).unwrap().is_none());
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("the worker's process is killed")
             .unwrap();
+        #[cfg(unix)] // unix only: there are no signals on Windows
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(!status.success());
         assert!(reg.running.lock().unwrap().is_empty());
         let row = s.worker_by_assignment("a1").unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.pid), ("cancelled", None));
@@ -1384,11 +1389,11 @@ mod tests {
         // Not cancelled: registered and running; a pid 0 is never registered (nor killed).
         let b = assign("a2", "r2", "p/codex:a", 100);
         let w = claim(&s, &config, &b, "m/claude:w2", 10).unwrap().unwrap();
-        let mut child = driver::spawn(&argv, &[], dir.path(), &log).unwrap();
+        let (mut child, group) = driver::spawn(&argv, &[], dir.path(), &log).unwrap();
         let pid = child.id().unwrap();
-        assert!(register(&s, &reg, &w, pid).unwrap().is_some());
+        assert!(register(&s, &reg, &w, pid, &group).unwrap().is_some());
         assert_eq!(s.workers(true).unwrap()[0].state, "running");
-        assert!(register(&s, &reg, &w, 0).is_err());
+        assert!(register(&s, &reg, &w, 0, &group).is_err());
         child.kill().await.unwrap();
     }
 
@@ -1401,21 +1406,27 @@ mod tests {
         let w = claim(&s, &offering(), &a, "m/claude:w1", 10)
             .unwrap()
             .unwrap();
-        let argv: Vec<String> = ["sleep", "30"].map(String::from).into();
-        let mut child = driver::spawn(&argv, &[], dir.path(), &dir.path().join("w.log")).unwrap();
+        let argv = driver::tests::sleeper(30);
+        let (mut child, group) =
+            driver::spawn(&argv, &[], dir.path(), &dir.path().join("w.log")).unwrap();
         // Registered first: the cancel stops it (its task hears why) and leaves the row live
         // for the task's own end.
-        let mut stop = register(&s, &reg, &w, child.id().unwrap())
+        let mut stop = register(&s, &reg, &w, child.id().unwrap(), &group)
             .unwrap()
             .unwrap();
         cancel_worker(&s, &reg, "a1", "p/codex:a", 11).unwrap();
         assert_eq!(stop.try_recv().unwrap(), ("cancelled", "p/codex:a".into()));
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        // On Windows this one hears no ask (no driver closes its stdin): it is killed after 5 s.
+        let wait = Duration::from_secs(if cfg!(windows) { 10 } else { 5 });
+        let status = tokio::time::timeout(wait, child.wait())
             .await
             .expect("the worker's process is stopped")
             .unwrap();
+        #[cfg(unix)] // unix only: there are no signals on Windows
         use std::os::unix::process::ExitStatusExt;
+        #[cfg(unix)]
         assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(!status.success());
         assert_eq!(
             s.worker_by_assignment("a1").unwrap().unwrap().ended_at,
             None
@@ -1428,12 +1439,15 @@ mod tests {
         cancel_worker(&s, &reg, "a2", "p/codex:a", 12).unwrap();
         let row = s.worker_by_assignment("a2").unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.ended_at), ("cancelled", Some(12)));
-        let mut child = driver::spawn(&argv, &[], dir.path(), &dir.path().join("w.log")).unwrap();
-        assert!(register(&s, &reg, &w, child.id().unwrap())
+        let (mut child, group) =
+            driver::spawn(&argv, &[], dir.path(), &dir.path().join("w.log")).unwrap();
+        assert!(register(&s, &reg, &w, child.id().unwrap(), &group)
             .unwrap()
             .is_none());
         let status = child.wait().await.unwrap();
+        #[cfg(unix)] // unix only: there are no signals on Windows
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(!status.success());
         // A finished row is never ended twice: the second end changes nothing.
         assert!(!s.end_worker(w.id, "failed", None, 13).unwrap());
         assert_eq!(
@@ -1498,6 +1512,28 @@ mod tests {
         .unwrap()
     }
 
+    /// Nothing is taken over where a worker ends with its daemon, not even a live pid.
+    #[test]
+    fn a_restarted_daemon_reports_a_lost_worker_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("state.db")).unwrap();
+        worker_row(&s, "a1", "m/claude:w1", false);
+        worker_row(&s, "a2", "m/claude:w2", true);
+        let (dead, adopted) = reaped(&s).unwrap();
+        let ids = |v: &[Worker]| v.iter().map(|w| w.assignment.clone()).collect::<Vec<_>>();
+        match Group::adopt(std::process::id()) {
+            None => assert_eq!(
+                (ids(&dead), adopted.len()),
+                (vec!["a1".into(), "a2".into()], 0)
+            ),
+            Some(_) => assert_eq!(
+                (ids(&dead), ids(&adopted)),
+                (vec!["a1".into()], vec!["a2".into()])
+            ),
+        }
+    }
+
+    #[cfg(unix)] // unix only: nothing is re-adopted on Windows (the test above)
     #[test]
     fn a_restarted_daemon_reaps_a_worker_whose_process_is_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1547,7 +1583,13 @@ mod tests {
         fn argv(&self, _folder: &Path, _session_id: &str) -> Vec<String> {
             self.0.clone()
         }
-        fn run(self: Box<Self>, _c: tokio::process::Child, _p: String, _r: Relay) -> Run {
+        fn run(
+            self: Box<Self>,
+            _c: tokio::process::Child,
+            _g: Group,
+            _p: String,
+            _r: Relay,
+        ) -> Run {
             Box::pin(async {
                 Outcome {
                     status: "done",
@@ -1555,6 +1597,79 @@ mod tests {
                     body: String::new(),
                 }
             })
+        }
+    }
+
+    /// Each tool's driver over its fake, started as the tool is (on Windows through a `.cmd`
+    /// shim) from a home with a space, an accent and an apostrophe: it asks, is allowed, and
+    /// answers.
+    #[tokio::test]
+    async fn a_worker_runs_under_a_home_with_a_space_and_an_accent() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("Ana María O'Neil");
+        let folder = home.join("work/a1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let s = Store::open(&d.path().join("state.db")).unwrap();
+        fn no<T>(why: &str) -> T {
+            panic!("{why}")
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workers");
+        let bash = serde_json::json!({"tool": "Bash", "input": {"command": "ls"}});
+        let acp = serde_json::json!({"kind": "execute", "title": "ls"});
+        let opencode = serde_json::json!({"type": "bash", "pattern": "ls", "title": "ls"});
+        for (provider, fake, ask, allowed) in [
+            ("claude", "claude", bash, "allow"),
+            ("codex", "codex", "ls".into(), "accept"),
+            ("cursor", "acp", acp.clone(), "allow_once"),
+            ("grok", "acp", acp, "allow_once"),
+            ("opencode", "opencode", opencode, "once"),
+        ] {
+            let name = |ext: &str| format!("fake-{fake}.{ext}");
+            for file in [name("py"), name("cmd")] {
+                let (from, to) = (fixtures.join(&file), home.join(&file));
+                match cfg!(windows) {
+                    true => drop(std::fs::copy(from, to).unwrap()),
+                    // A link: a file this process wrote may not exec yet on Linux (ETXTBSY).
+                    false => drop(os::files::symlink(&from, &to)),
+                }
+            }
+            let program = home.join(name(if cfg!(windows) { "cmd" } else { "py" }));
+            let steps = serde_json::json!([{"ask": ask}, {"result": "héllo {last}"}]).to_string();
+            let p = Some(program.as_path());
+            let driver: Box<dyn Driver> = match provider {
+                "claude" => Box::new(claude::Claude::here(p, &home, &s).unwrap_or_else(no)),
+                "codex" => Box::new(codex::Codex::here(p, &home, &s).unwrap_or_else(no)),
+                "cursor" => Box::new(cursor::here(p, &home, &s).unwrap_or_else(no)),
+                "grok" => Box::new(grok::here(p, &home, &s).unwrap_or_else(no)),
+                _ => Box::new(opencode::here(p, &home, &s).unwrap_or_else(no)),
+            };
+            let mut env = driver.env();
+            env.extend([
+                ("FAKE_CLAUDE_SCRIPT", Some(steps.clone())),
+                ("FAKE_CODEX_SCRIPT", Some(steps.clone())),
+                ("FAKE_OPENCODE_SCRIPT", Some(steps.clone())),
+                ("FAKE_ACP_SCRIPT", Some(steps)),
+                ("FAKE_ACP_HARNESS", Some(provider.into())),
+            ]);
+            let argv = driver.argv(&folder, "s1");
+            let log = home.join(format!("{provider}.log"));
+            let (child, group) = driver::spawn(&argv, &env, &folder, &log).unwrap();
+            let (permission, mut asks) = tokio::sync::mpsc::channel::<PermissionRequest>(8);
+            let person = tokio::spawn(async move {
+                let ask = asks.recv().await.unwrap();
+                ask.reply.send(Decision::Allow).unwrap();
+            });
+            let relay = Relay {
+                permission,
+                session: oneshot::channel().0,
+            };
+            let run = driver.run(child, group.clone(), "do it".into(), relay);
+            let o = tokio::time::timeout(Duration::from_secs(40), run).await;
+            let said = || std::fs::read_to_string(&log).unwrap_or_default();
+            let o = o.unwrap_or_else(|_| panic!("{provider}: {}", said()));
+            assert_eq!(o.body, format!("héllo {allowed}"), "{provider}: {}", said());
+            assert_eq!(o.status, "done", "{provider}");
+            person.await.unwrap();
         }
     }
 
@@ -1731,6 +1846,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)] // unix only: no worker survives its daemon on Windows
     #[tokio::test]
     async fn ordinary_cancel_stops_a_verified_survivor_and_closes_its_hold() {
         use std::os::unix::process::ExitStatusExt;
@@ -1768,7 +1884,7 @@ mod tests {
             listing: Default::default(),
         });
         let argv: Vec<String> = ["/bin/sleep", "30"].map(String::from).into();
-        let mut child =
+        let (mut child, _group) =
             driver::spawn(&argv, &[], dir.path(), &dir.path().join("worker.log")).unwrap();
         let pid = child.id().unwrap();
         let mut events = d.events.subscribe();

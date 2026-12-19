@@ -18,11 +18,8 @@ const MAX_MESSAGE: usize = 64 * 1024;
 /// `exe` (resolved) when it is a release of Codex's app-server daemon under `home`; that
 /// process serves its threads, so its binary can queue into them.
 pub fn daemon_program(home: &Path, exe: &Path) -> Option<PathBuf> {
-    let root = home
-        .join(".codex/packages/app-server-daemon/releases")
-        .canonicalize()
-        .ok()?;
-    let exe = exe.canonicalize().ok()?;
+    let root = crate::os::resolve(&home.join(".codex/packages/app-server-daemon/releases")).ok()?;
+    let exe = crate::os::resolve(exe).ok()?;
     (exe.starts_with(&root) && exe.is_file()).then_some(exe)
 }
 
@@ -51,7 +48,9 @@ pub async fn push(session: &Session, framed: &str) -> Result<(), PushError> {
         return Err(PushError("message too long for codex queue"));
     }
     let run = async {
-        let mut child = tokio::process::Command::new(program)
+        let mut command = tokio::process::Command::new(program);
+        crate::os::proc::quiet(command.as_std_mut());
+        let mut child = command
             .args([
                 "queue",
                 "--thread",

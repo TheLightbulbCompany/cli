@@ -1,0 +1,59 @@
+name: windows
+on:
+  push:
+    branches: [prasiddha/windows, prasiddha/windows-release]
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: lightbulb-windows-x86_64.zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: lightbulb-windows-arm64.zip
+    name: windows (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # `Windows-Test: <cargo test args>` in the commit message limits the run.
+      - name: Test
+        shell: bash
+        env:
+          MSG: ${{ github.event.head_commit.message }}
+        run: |
+          args=$(printf '%s\n' "$MSG" | sed -n 's/^Windows-Test: *//p' | head -n1)
+          if [[ "$args" =~ [^A-Za-z0-9_:.\ -] ]]; then
+            echo "Windows-Test trailer may hold only letters, digits, _ : . - and spaces"
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          cargo test $args
+      # The release script builds with crt-static and checks its own zips; no trial v* tag is ever pushed.
+      - name: Package
+        run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+      - name: install.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        timeout-minutes: 10
+        run: ./scripts/test-install-windows.ps1 -Dir .
+      - name: install.ps1 (PowerShell 7)
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./scripts/test-install-windows.ps1 -Dir .

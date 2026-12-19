@@ -1,5 +1,6 @@
 //! Files between two computers: fetched over the member connection once the message is stored,
 //! checked by sha256, and served only to the member they were sent to.
+#![cfg(unix)] // windows: task 13
 
 use lightbulb::files::{FileRef, MAX_FILE_BYTES};
 use lightbulb::net::frames::{self, Frame};

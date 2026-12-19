@@ -120,7 +120,7 @@ pub fn install(dir: &Path) -> Result<()> {
         if !done() {
             let _ = fs::remove_dir_all(&dest);
         }
-        Ok(fs::rename(&tmp, &dest)?)
+        Ok(crate::os::files::rename(&tmp, &dest)?)
     });
     let _ = fs::remove_dir_all(&tmp);
     // Another setup may have renamed its copy in first.

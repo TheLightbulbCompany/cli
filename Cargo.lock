@@ -2051,6 +2051,7 @@ dependencies = [
  "tokio",
  "toml_edit",
  "ulid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

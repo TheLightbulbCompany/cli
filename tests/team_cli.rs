@@ -1,5 +1,6 @@
 //! The team verbs against the built binary: `invite`, `remove`, `leave`, and the roster the
 //! daemon keeps across restarts.
+#![cfg(unix)] // windows: task 11
 
 use lightbulb::daemon::net_ops;
 use lightbulb::identity::Identity;
