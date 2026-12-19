@@ -505,13 +505,26 @@ async fn auto_update(daemon: Arc<Daemon>, dir: PathBuf) {
         if on {
             let dir = dir.clone();
             match tokio::task::spawn_blocking(move || cli::auto_update(&dir)).await {
-                Ok(Ok(true)) => return daemon.shutdown.notify_one(),
+                Ok(Ok(true)) => {
+                    idle(&daemon, os::WORKERS_OUTLIVE_THE_DAEMON).await;
+                    return daemon.shutdown.notify_one();
+                }
                 Ok(Ok(false)) => {}
                 Ok(Err(e)) => eprintln!("auto-update: {e}"),
                 Err(_) => eprintln!("auto-update: the check failed"),
             }
         }
         tokio::time::sleep(Duration::from_secs(86_400)).await;
+    }
+}
+
+/// Returns once ending the daemon ends no worker: at once where they outlive it, else when none
+/// runs.
+async fn idle(daemon: &Daemon, workers_outlive_us: bool) {
+    // Unreadable is taken for busy: the new program also starts at the next sign-in.
+    let busy = || (daemon.store.lock().unwrap().workers(true)).map_or(true, |w| !w.is_empty());
+    while !workers_outlive_us && busy() {
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -694,6 +707,32 @@ mod tests {
         };
         let (d, net) = boot(dir.path(), config).await.unwrap();
         (dir, d, net)
+    }
+
+    #[tokio::test]
+    async fn the_daily_update_waits_for_a_running_worker() {
+        let (_dir, d, _net) = booted().await;
+        let soon = Duration::from_millis(200);
+        let ready = |outlive| tokio::time::timeout(soon, idle(&d, outlive));
+        assert!(ready(false).await.is_ok(), "none runs");
+        let w = crate::store::Worker {
+            id: 0,
+            assignment: "a1".into(),
+            session: "m/claude:w1".into(),
+            provider: "claude".into(),
+            folder: "/f".into(),
+            pid: None,
+            started_at: 1,
+            ended_at: None,
+            state: "running".into(),
+            by: None,
+        };
+        let id = d.store.lock().unwrap().insert_worker(&w).unwrap();
+        assert!(ready(false).await.is_err(), "one runs");
+        assert!(ready(true).await.is_ok(), "it goes on without the daemon");
+        let ended = d.store.lock().unwrap().end_worker(id, "done", None, 2);
+        assert!(ended.unwrap());
+        assert!(ready(false).await.is_ok(), "it ended");
     }
 
     /// Message `id` from teammate `bbbbbbbbbbbb` to `d`'s Spark, listing `f`, stored at `at`.

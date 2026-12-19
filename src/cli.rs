@@ -1556,12 +1556,14 @@ pub(crate) fn curl(url: &str, head: bool) -> Result<Vec<u8>> {
 
 /// `curl` that gives up after `secs` seconds.
 pub(crate) fn curl_for(url: &str, head: bool, secs: u64) -> Result<Vec<u8>> {
-    let mut c = Command::new("curl");
+    let mut c = Command::new(os::system_program("curl"));
     // -q first: ignore ~/.curlrc. Bounded, so a stalled download cannot hang the daemon's daily check.
     c.arg("-q");
     c.args(["--connect-timeout", "30", "--max-time", &secs.to_string()]);
     c.arg(if head { "-fsSI" } else { "-fsSL" }).arg(url);
-    let out = c.output().map_err(|e| format!("curl: {e}"))?;
+    let out = os::proc::quiet(&mut c)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("Could not download {url}; nothing changed.").into());
     }
@@ -1588,8 +1590,8 @@ fn latest_tag(base: Option<&str>) -> Result<String> {
 }
 
 /// The release-signing public key (Ed25519, 32 bytes). Its private half lives only on the
-/// signing Mac, which signs every Linux asset's `.sha256` (`docs/releasing.md`); a Linux or WSL
-/// update installs nothing else.
+/// signing Mac, which signs every Linux and Windows asset's `.sha256` (`docs/releasing.md`); an
+/// update there installs nothing else.
 const RELEASE_KEY: [u8; 32] = [
     0x5f, 0x56, 0xf6, 0x7c, 0xef, 0x03, 0x59, 0x00, 0xbf, 0xae, 0x7b, 0xca, 0x33, 0xe1, 0xee, 0x56,
     0x12, 0xda, 0xb8, 0x2f, 0xb8, 0xd9, 0xae, 0x3e, 0x31, 0x76, 0x82, 0xd0, 0x9a, 0x6a, 0x78, 0xdf,
@@ -1648,16 +1650,17 @@ fn install_release(home: &Path, base: &str, tag: &str) -> Result<bool> {
         }
         fs::write(dir.join(ASSET), &tarball)?;
         // `--no-same-owner`: as root in a VM's user namespace, keeping the archive's owner fails.
-        let ok = Command::new("tar")
-            .arg("--no-same-owner")
-            .arg("-xzf")
-            .arg(dir.join(ASSET))
-            .arg("-C")
-            .arg(&dir)
-            .status()
-            .is_ok_and(|s| s.success());
-        let new = dir.join("lightbulb");
-        if !ok || !fs::symlink_metadata(&new).is_ok_and(|m| m.is_file()) {
+        // Run in the folder, with only plain names to read (Windows' tar garbles a home folder's
+        // accents), and told what to unpack: nothing else in the archive is written.
+        let mut tar = Command::new(os::system_program("tar"));
+        tar.args(["--no-same-owner", "-xzf", ASSET, os::PROGRAM])
+            .args(os::HELPERS)
+            .current_dir(&dir);
+        let ok = (os::proc::quiet(&mut tar).status()).is_ok_and(|s| s.success());
+        let new = dir.join(os::PROGRAM);
+        let whole = (os::HELPERS.iter().chain([&os::PROGRAM]))
+            .all(|p| fs::symlink_metadata(dir.join(p)).is_ok_and(|m| m.is_file()));
+        if !ok || !whole {
             return Err(
                 format!("The {tag} download holds no lightbulb binary; nothing changed.").into(),
             );
@@ -1705,23 +1708,30 @@ fn setup_due(last: Option<&str>, current: &str) -> bool {
 
 /// At a daemon's start on the real install: after a version change (an auto-update), runs the
 /// canonical binary's `setup` once so hooks, MCP entries and the skill follow it. The marker is
-/// written first, so a failing setup is not retried on every start.
+/// written first, so a failing setup is not retried on every start. Every start also clears what
+/// the last update put aside.
 pub fn refresh_setup(dir: &Path) {
     let Ok(home) = home() else { return };
     if !is_installed_exe(&home) {
         return;
+    }
+    let canon = canonical(&home);
+    os::proc::sweep_replaced(&canon);
+    for h in os::HELPERS {
+        os::proc::sweep_replaced(&canon.with_file_name(h));
     }
     let last = fs::read_to_string(dir.join(SETUP_VERSION)).ok();
     if !setup_due(last.as_deref(), VERSION) || fs::write(dir.join(SETUP_VERSION), VERSION).is_err()
     {
         return;
     }
-    let child = Command::new(canonical(&home))
+    let mut setup = Command::new(canonical(&home));
+    setup
         .args(["setup", "--refresh"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    let child = os::proc::quiet(&mut setup).spawn();
     if let Ok(mut c) = child {
         std::thread::spawn(move || c.wait());
     }
@@ -1941,13 +1951,12 @@ pub fn install_running(home: &Path, no_downgrade: bool) -> Result<bool> {
 /// copy, say); it is left as it is and the run is tried again.
 fn installed_version(exe: &Path) -> Result<Option<String>> {
     use std::io::Read;
-    let Ok(mut c) = Command::new(exe)
-        .arg("--version")
+    let mut c = Command::new(exe);
+    c.arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+        .stderr(std::process::Stdio::null());
+    let Ok(mut c) = os::proc::quiet(&mut c).spawn() else {
         return Ok(None);
     };
     let end = std::time::Instant::now() + Duration::from_secs(15);
@@ -2312,7 +2321,7 @@ pub fn setup(
     let home = home()?;
     if !remove && install_running(&home, no_downgrade)? {
         // The newer copy's hooks and skill are the ones to write: it runs this setup. It is not
-        // newer than itself, so it cannot come back here.
+        // newer than itself, so it cannot come back here. It shares this terminal: not `quiet`.
         let mut c = Command::new(canonical(&home));
         c.arg("setup");
         if let Some(e) = &executable {
