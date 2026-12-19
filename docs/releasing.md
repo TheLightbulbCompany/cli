@@ -16,8 +16,8 @@
      the zip needs the Visual C++ runtime, has the wrong machine type, has a GUI program other than
      `lightbulbw.exe`, or its `lightbulb.exe --version` differs from `Cargo.toml`. It uploads
      `lightbulb-windows-x86_64.zip` and `lightbulb-windows-arm64.zip` (each with a `.sha256`); `install.ps1`
-     is uploaded by the macOS job. `windows.yml` runs the same script on every push to the Windows branches
-     and keeps the zips as workflow artifacts, so never push a trial `v*` tag (it also publishes to npm and
+     is uploaded by the macOS job. `windows.yml` runs the same script on every pull request and every push to
+     `main` or a Windows branch, and keeps the zips as workflow artifacts, so never push a trial `v*` tag (it also publishes to npm and
      Homebrew). npm and Homebrew stay macOS-only.
    - `publish-npm` sets `npm/package.json` (package `lightbulb-cli`) to the tag's version and runs
      `npm publish --provenance --access public` through npm trusted publishing (the package on
