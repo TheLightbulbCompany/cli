@@ -11,13 +11,15 @@
      `lightbulb-linux-arm64.tar.gz` and `lightbulb-linux-x86_64.tar.gz` (each with a `.sha256`) to
      that release; `install.sh` picks the asset by `uname`. Until both jobs end, a Linux install of
      `latest` fails with a 404 (curl names the missing asset). npm and Homebrew stay macOS-only.
-   - `windows` (x64 on `windows-2025`, arm64 on `windows-11-arm`) runs `scripts/package-windows.ps1`, which
+   - `windows` is off (`if: false`), and `install.ps1` is not uploaded, until Windows has been tried by
+     hand; turn both on in `release.yml` then. The job (x64 on `windows-2025`, arm64 on
+     `windows-11-arm`) runs `scripts/package-windows.ps1`, which
      builds with `crt-static`, zips `lightbulb.exe` and `lightbulbw.exe`, writes the `.sha256`, and fails if
      the zip needs the Visual C++ runtime, has the wrong machine type, has a GUI program other than
      `lightbulbw.exe`, or its `lightbulb.exe --version` differs from `Cargo.toml`. It uploads
-     `lightbulb-windows-x86_64.zip` and `lightbulb-windows-arm64.zip` (each with a `.sha256`); `install.ps1`
-     is uploaded by the macOS job. `windows.yml` runs the same script on every pull request and every push to
-     `main` or a Windows branch, and keeps the zips as workflow artifacts, so never push a trial `v*` tag (it also publishes to npm and
+     `lightbulb-windows-x86_64.zip` and `lightbulb-windows-arm64.zip` (each with a `.sha256`); the macOS job
+     then uploads `install.ps1`. `windows.yml` runs the same script on every pull request and every push to
+     `main`, and keeps the zips as workflow artifacts, so never push a trial `v*` tag (it also publishes to npm and
      Homebrew). npm and Homebrew stay macOS-only.
    - `publish-npm` sets `npm/package.json` (package `lightbulb-cli`) to the tag's version and runs
      `npm publish --provenance --access public` through npm trusted publishing (the package on

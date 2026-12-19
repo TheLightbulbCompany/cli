@@ -75,7 +75,8 @@ fn agent_named(name: &str, full: &str) -> Option<&'static str> {
         "spark-agent" => Some("spark"),
         // The npm install's native binary is `.../opencode-ai/bin/opencode.exe`, on macOS too.
         // Scoop has version 2 beside the first as `opencode2`.
-        "opencode" | "opencode.exe" | "opencode2" => Some("opencode"),
+        // Version 2 runs shell commands in `opencode-pty`, which outlives the server that began it.
+        "opencode" | "opencode.exe" | "opencode2" | "opencode-pty" => Some("opencode"),
         // Cursor's CLI runs as `.../cursor-agent/versions/<v>/node`; Homebrew and Scoop keep it in
         // `.../cursor-cli/<v>/`.
         "node" if full.contains("/cursor-agent/") || full.contains("/cursor-cli/") => {
@@ -343,6 +344,7 @@ mod tests {
             ("codex-exec-server-x86_64-unknown-linux-musl", Some("codex")),
             ("codex-code-mode-host-aarch64-apple-darwin", Some("codex")),
             ("codex-app-serve", Some("codex")),
+            ("opencode-pty", Some("opencode")),
             ("grok-macos-aarch64", Some("grok")),
             ("grok-linux-x86_64", Some("grok")),
             ("grok-linux-x86_", Some("grok")),

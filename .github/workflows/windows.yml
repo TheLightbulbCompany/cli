@@ -1,17 +1,13 @@
 name: windows
 on:
   push:
-    branches: [main, prasiddha/windows, prasiddha/windows-release]
-  # No step here uses a secret. Not for our own Windows branches above: their push has run already.
+    branches: [main]
+  # No step here uses a secret.
   pull_request:
 permissions:
   contents: read
 jobs:
   windows:
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.pull_request.head.repo.full_name != github.repository
-      || !contains(fromJSON('["prasiddha/windows","prasiddha/windows-release"]'), github.head_ref)
     strategy:
       fail-fast: false
       matrix:
@@ -46,28 +42,12 @@ jobs:
           if ($w -ne [IntPtr]::Zero) {
             [uint32]$id = 0
             [void][W.U]::GetWindowThreadProcessId($w, [ref]$id)
-            Get-Process -Id $id
-            Stop-Process -Id $id -Force
+            Get-Process -Id $id -ErrorAction SilentlyContinue
+            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
           }
-      # `Windows-Test: <cargo test args>` in the commit message limits the run. Never on main: a
-      # squash merge carries the text of every commit.
-      - name: Test
-        id: test
-        shell: bash
-        env:
-          MSG: ${{ github.ref != 'refs/heads/main' && github.event.head_commit.message || '' }}
-        run: |
-          args=$(printf '%s\n' "$MSG" | sed -n 's/^Windows-Test: *//p' | head -n1)
-          if [[ "$args" =~ [^A-Za-z0-9_:.\ -] ]]; then
-            echo "Windows-Test trailer may hold only letters, digits, _ : . - and spaces"
-            exit 1
-          fi
-          echo "args=$args" >> "$GITHUB_OUTPUT"
-          # shellcheck disable=SC2086
-          cargo test $args
-      # The real memory model (one download), as in ci.yml; not on a limited run.
-      - if: steps.test.outputs.args == ''
-        run: cargo test --test embed_model --test memory_store -- --include-ignored
+      - run: cargo test
+      # The real memory model (one download), as in ci.yml.
+      - run: cargo test --test embed_model --test memory_store -- --include-ignored
         env:
           LIGHTBULB_TEST_MODEL: "1"
       # As in ci.yml.

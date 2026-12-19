@@ -124,7 +124,7 @@ The Spark app process is a person: it has no agent above it. These executables a
 - `cursor-agent`, and `node` under `/cursor-agent/` or `/cursor-cli/`
 - `grok`, `grok-native`, `grok-thin`, any name that starts with `grok-macos-`, `grok-linux-` or
   `grok-windows-`, and `grok-` or `agent-host-` before a version (`grok-1.0.67`)
-- `opencode`, `opencode.exe`, `opencode2`
+- `opencode`, `opencode.exe`, `opencode2`, `opencode-pty`
 - `spark-agent`
 - `node` under `/claude-agent-sdk/` (the Agent SDK's bundled CLI)
 
