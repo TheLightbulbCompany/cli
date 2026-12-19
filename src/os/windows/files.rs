@@ -480,7 +480,6 @@ pub fn is_ours(_p: &Path) -> io::Result<bool> {
 }
 
 /// A link needs a privilege here: the install folder goes on PATH instead.
-// windows: task 14
 pub fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
     unsupported()
 }

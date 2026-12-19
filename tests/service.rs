@@ -61,8 +61,14 @@ fn tasks() -> Vec<String> {
         .output()
         .unwrap();
     let all = String::from_utf8_lossy(&o.stdout).into_owned();
-    let ours = all.lines().filter(|l| l.contains(r"\Lightbulb S-1-"));
-    ours.map(String::from).collect()
+    // One line a trigger: the name is the first field.
+    let mut names: Vec<_> = (all.lines())
+        .filter_map(|l| l.split('"').nth(1))
+        .filter(|n| n.starts_with(r"\Lightbulb S-1-"))
+        .map(String::from)
+        .collect();
+    names.dedup();
+    names
 }
 
 fn canonical(home: &Path) -> PathBuf {
