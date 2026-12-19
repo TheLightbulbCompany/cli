@@ -1,8 +1,8 @@
 name: fresh-install
 
 # A first run on a machine with nothing installed: the public install line, then two people on
-# one runner (two home folders, two background services) going invite → join by code → Allow →
-# message → reply. It uses the released CLI only and needs no secret. Run it after each release.
+# one runner (two home folders, two background services) going invite → join by code →
+# message → receipt (an invite is the approval: nothing waits for an Allow). It uses the released CLI only and needs no secret. Run it after each release.
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
           echo "LB=$HOME/.lightbulb/connect/bin/lightbulb" >> "$GITHUB_ENV"
           echo "B=$RUNNER_TEMP/b" >> "$GITHUB_ENV"
 
-      - name: Invite, join by code, Allow, message, reply
+      - name: Invite, join by code, message, receipt
         run: |
           set -euo pipefail
           mkdir -p "$B"
@@ -50,34 +50,28 @@ jobs:
           echo "::add-mask::$code"
           printf '%s\n' "$inv" | grep -q 'the code works for 10 minutes'
 
-          # The second person joins with the code and waits for the Allow.
-          (HOME="$B" person "$LB" join "$code" --name ci-b > "$RUNNER_TEMP/join.txt" 2>&1; echo "exit $?" >> "$RUNNER_TEMP/join.txt") &
-          for _ in $(seq 1 120); do
-            held=$(person "$LB" held | tr -d '\r')
-            j=$(printf '%s\n' "$held" | grep -oE '\bJ[0-9]+\b' | head -1 || true)
-            [ -n "$j" ] && break
-            sleep 1
-          done
-          [ -n "$j" ] || { echo "no join request reached the inviter"; cat "$RUNNER_TEMP/join.txt"; exit 1; }
-          person "$LB" approve "$j"
-          wait
+          # The second person's key needs a login keychain of its own in that home folder.
+          if [ "$(uname -s)" = Darwin ]; then
+            mkdir -p "$B/Library/Keychains" "$B/Library/Preferences"
+            HOME="$B" security create-keychain -p ci "$B/Library/Keychains/login.keychain-db"
+            HOME="$B" security default-keychain -d user -s "$B/Library/Keychains/login.keychain-db"
+            HOME="$B" security unlock-keychain -p ci "$B/Library/Keychains/login.keychain-db"
+          fi
+          HOME="$B" person "$LB" join "$code" --name ci-b > "$RUNNER_TEMP/join.txt" 2>&1 || { cat "$RUNNER_TEMP/join.txt"; tail -5 "$B/.lightbulb/connect/daemon.log"; exit 1; }
           cat "$RUNNER_TEMP/join.txt"
           grep -q 'Connected as ci-b' "$RUNNER_TEMP/join.txt"
           echo "JOIN_S=$(( $(date +%s) - t0 ))" >> "$GITHUB_ENV"
 
-          # The second person's first message to the first is held, then allowed and read.
+          # The second person's first message to the first arrives and is read.
           t1=$(date +%s)
           me=$(whoami)
           sent=$(HOME="$B" person "$LB" send "$me/inbox" "hello from a fresh install" | tr -d '\r')
           echo "$sent"
           rid=$(printf '%s\n' "$sent" | grep -oE 'receipt [0-9A-Z]{26}' | cut -d' ' -f2)
           for _ in $(seq 1 60); do
-            h=$(person "$LB" held | tr -d '\r' | grep -oE '\bH[0-9]+\b' | head -1 || true)
-            [ -n "$h" ] && break
+            HOME="$B" "$LB" receipt "$rid" | grep -qE '^(Delivered|Read)' && break
             sleep 1
           done
-          [ -n "$h" ] || { echo "the first message was not held"; exit 1; }
-          person "$LB" approve "$h"
           read=$(person "$LB" listen --as inbox --once | tr -d '\r')
           echo "$read"
           printf '%s\n' "$read" | grep -q 'hello from a fresh install'
@@ -99,6 +93,6 @@ jobs:
             echo "| step | seconds |"
             echo "|---|---|"
             echo "| install from the public line | ${INSTALL_S:-} |"
-            echo "| invite → join by code → Allow → connected | ${JOIN_S:-} |"
-            echo "| first message → held → Allow → read → receipt | ${MESSAGE_S:-} |"
+            echo "| invite → join by code → connected | ${JOIN_S:-} |"
+            echo "| first message → read → receipt | ${MESSAGE_S:-} |"
           } >> "$GITHUB_STEP_SUMMARY"
