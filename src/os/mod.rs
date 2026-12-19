@@ -30,7 +30,7 @@ pub const WINDOWS: bool = cfg!(windows);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Process {
     pub pid: u32,
-    /// Start time in microseconds: since the Unix epoch on macOS, since boot on Linux (whose
+    /// Start time in microseconds: since the Unix epoch on macOS and Windows, since boot on Linux (whose
     /// boot time, `/proc/stat`'s `btime`, moves with every clock step: an epoch birth read
     /// later would no longer match). With the pid it names one process for good: a reused pid
     /// has a different birth. Never a wall-clock time: that is `started_ms`.
@@ -85,7 +85,7 @@ mod tests {
         assert!(!dir.path().join("b").exists());
     }
 
-    #[cfg(unix)] // windows: task 4
+    #[cfg(unix)] // on Windows: the tests of `windows::process`
     #[test]
     fn own_process_and_parent_are_found() {
         let me = process(std::process::id()).unwrap();

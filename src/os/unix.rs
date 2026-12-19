@@ -11,6 +11,11 @@ pub fn parent(pid: u32) -> Result<Process> {
     process(imp::info(pid)?.ppid)
 }
 
+/// The parent of `p`.
+pub fn parent_of(p: &Process) -> Result<Process> {
+    parent(p.pid)
+}
+
 /// `pid`'s facts; readable for any uid's process (root-owned `login`, `sshd` included).
 pub fn process(pid: u32) -> Result<Process> {
     Ok(Process {

@@ -108,7 +108,7 @@ pub(crate) fn ancestors_pinned(
             Err(e) => return Some(Err(CallerError::Lookup(e.to_string()))),
         };
         if p.pid > 1 {
-            next = Some(os::parent(p.pid));
+            next = Some(os::parent_of(&p));
         }
         let agent = classify(&p.executable).is_some()
             || pinned
