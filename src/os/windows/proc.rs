@@ -100,25 +100,20 @@ pub fn note_holder(dir: &Path, _lock: &File) -> io::Result<()> {
     std::fs::write(pid_path(dir), format!("{}\n", std::process::id()))
 }
 
-/// Returns once this process is asked to stop: Ctrl-C or Ctrl-Break, its console closing, or the
-/// person signing out or shutting down (Windows ends it soon after those).
+/// Returns once this process is asked to stop: Ctrl-C or Ctrl-Break, or its console closing.
+/// Signing out and shutting down ask nothing: Windows does not tell a console program that has
+/// loaded user32, as ours has, and just ends it. The next start copes, as after a crash: the lock
+/// and the workers went with the process, `run` removes the old `sock`, SQLite rolls back what was
+/// not committed.
 pub async fn stop_requested() {
-    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
-    let (Ok(mut c), Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = (
-        ctrl_c(),
-        ctrl_break(),
-        ctrl_close(),
-        ctrl_logoff(),
-        ctrl_shutdown(),
-    ) else {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let (Ok(mut c), Ok(mut brk), Ok(mut close)) = (ctrl_c(), ctrl_break(), ctrl_close()) else {
         return std::future::pending().await;
     };
     tokio::select! {
         _ = c.recv() => {}
         _ = brk.recv() => {}
         _ = close.recv() => {}
-        _ = logoff.recv() => {}
-        _ = shutdown.recv() => {}
     }
 }
 
