@@ -26,6 +26,9 @@ pub use windows::*;
 compile_error!("Lightbulb builds for macOS, Linux and Windows only");
 
 pub const WINDOWS: bool = cfg!(windows);
+/// Whether an agent's `team.join` waits for its person's yes: where the Spark app runs, whose
+/// agents a hosted page can drive.
+pub const ASKS_BEFORE_JOIN: bool = cfg!(any(target_os = "macos", windows));
 /// Whether this system's disks ignore the case of file names.
 pub const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
 

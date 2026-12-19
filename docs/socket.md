@@ -16,7 +16,9 @@ Every field, limit and error below is read from the code.
 
 ## Transport
 
-- A Unix socket at `~/.lightbulb/connect/sock`, or `$LIGHTBULB_CONNECT_HOME/sock`. Mode `0600`.
+- macOS and Linux: a Unix socket at `~/.lightbulb/connect/sock`, or `$LIGHTBULB_CONNECT_HOME/sock`.
+  Mode `0600`.
+- Windows: a named pipe, see [The pipe on Windows](#the-pipe-on-windows).
 - One JSON object per line, both ways.
 - Request: `{"id": <u64>, "op": "<op>", ...fields}`.
 - Answer: `{"id", "ok": true, ...fields}`, or `{"id", "ok": false, "error": "<code>", "reason"?: "<why>"}`. The `id` is yours, echoed back.
@@ -24,6 +26,27 @@ Every field, limit and error below is read from the code.
 - A call that waits (`inbox` with `wait_secs`) holds its connection, and so does a connection
   that did `subscribe` (events are written between answers). Open one connection for events, one
   for the long `inbox`, and one for everything else.
+
+### The pipe on Windows
+
+`%USERPROFILE%\.lightbulb\connect\sock`, or `%LIGHTBULB_CONNECT_HOME%\sock`, is a text file. It holds
+the name of the pipe and nothing else, not even a line end: `\\.\pipe\lightbulb-` and 32 digits of
+`0` to `9` and `a` to `f`. Open that name as a file or with Node's `net.connect(name)`; lines, requests
+and answers are the same as on a Unix socket.
+
+- Read the file again at every connect. The name is new at each start of the service.
+- Open the name only when it has exactly that form. Any other text could name a file or another
+  computer.
+- No file, or no pipe of that name (Windows error 2, `ENOENT` in Node): the service is not running. It
+  removes the file when it stops, and leaves it behind when it crashes.
+- Error 231 (all pipe instances are busy): someone else connected at the same moment. Try again; the
+  `lightbulb` command does, every 50 ms for 2 seconds.
+- Only the Windows account that runs the service can open the pipe. Another account, an administrator's
+  included, gets error 5 (access denied), and so does every connection over the network, from the same
+  computer too (`\\localhost\pipe\...`).
+- The `lightbulb` command also checks that its own account owns the pipe before it sends anything.
+  Node cannot. What is left for an app that does not check: after a crash, another account on this
+  computer that learned the old name could make a pipe of that name and be sent what the app writes.
 
 ### Errors
 
@@ -48,6 +71,17 @@ walks up its parents to pid 1. The caller is a person when no process on the way
 It fails closed: a lookup that fails, or a caller whose pid the system will not give, is not a
 person. The limit: a program an agent detached from itself (its parent is pid 1) counts as a person.
 
+On Windows there is no pid 1, and a process keeps the pid of a parent that has exited. There the
+walk ends, with nothing more to find, at a parent that
+
+- has exited, or whose pid now belongs to a process that started later than its child, or
+- may not be opened and runs in session 0, where Windows keeps its services.
+
+Any other failure is no person, as above: a parent that may not be opened in a person's own
+session, for one. So is a caller that has exited since it connected, even if another process holds its
+connection. The limit is the same: a program whose agent has exited, or that stands below any
+process that has, counts as a person.
+
 The Spark app process is a person: it has no agent above it. These executables are agents
 (`caller::classify`), found by file name or install path:
 
@@ -59,7 +93,12 @@ The Spark app process is a person: it has no agent above it. These executables a
 - `spark-agent`
 - `node` under `/claude-agent-sdk/` (the Agent SDK's bundled CLI)
 
-So Spark must run every shell command its brains start under an executable named `spark-agent`.
+On Windows the same names count with `.exe`, in any case (`CLAUDE.EXE`), and with anything after
+`.exe` (`claude.exe.old.1`, as a program that updates itself is renamed). `/` in the folders above
+stands for `\` too. Two more are agents there: `agent.exe` and `gork.exe` under `\.grok\bin\`.
+
+So Spark must run every shell command its brains start under an executable named `spark-agent`
+(`spark-agent.exe` on Windows).
 Its Claude brain's process is caught by the Agent SDK rule, and its Codex brain by the `codex`
 names. Check the real process names of both against `caller::classify` when they change.
 `op: "person"` answers `{person: true|false}` for the connection you ask on.
@@ -146,7 +185,7 @@ should be told `no_worker` instead.
 - An agent's `team.invite` first asks its person in a dialog on this computer: `<agent> wants to
   invite someone to your team.`, with Don't invite (the default) and Invite. Invite gives it a `once`
   link whatever it asked for, and its person is told when it is used. Don't invite, no answer in 10
-  minutes, a second ask while one is on screen, or no dialog (Linux, no screen) is refused
+  minutes, a second ask while one is on screen, or no dialog (Linux, Windows, no screen) is refused
   `not_a_person`: nothing is made, and no live link is shown.
 - `team.get`'s `live_invites` are the `invite_id`s of this computer's invites that still work: not
   used, ended or expired. Never the links. The four-word code of a `once` invite is that same invite:
@@ -174,7 +213,8 @@ should be told `no_worker` instead.
 - `team.remove` ends a member's access, and with it the right to ask this team's Sparks. It mints a
   new link (`line`) because every live link ended.
 - `team.join` on macOS asks the person in a dialog when an agent runs it; a person (Spark) is not
-  asked.
+  asked. On Windows there is no dialog yet: an agent's join is answered `state: "refused"` with
+  `reason: "needs_a_person"`, and nothing is joined.
 
 ### Sessions and directory
 

@@ -344,11 +344,12 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             }
         }
         // An agent fed a hostile link must not move this computer into another network: on
-        // macOS its person confirms (`admission::join`). A caller that cannot be traced (a
-        // sandboxed agent) counts as an agent. The threat is a hosted page driving the desktop
-        // app, which exists only on macOS; elsewhere the signed invite is the approval.
+        // macOS and Windows its person confirms (`admission::join`), and while Windows has no
+        // dialog to ask in, the answer is no. A caller that cannot be traced (a sandboxed agent)
+        // counts as an agent. The threat is a hosted page driving the desktop app, which Linux
+        // does not have: there the signed invite is the approval.
         "team.join" => {
-            let agent = cfg!(target_os = "macos") && !caller.is_person();
+            let agent = os::ASKS_BEFORE_JOIN && !caller.is_person();
             crate::admission::join(id, body, daemon, agent).await
         }
         // `mark_read {key}` -> `{}`: `key`'s session took a step (an MCP tool call), so the mail
