@@ -12,17 +12,59 @@ pub enum CallerError {
 }
 
 const SKIPPED: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "env"];
+/// Windows' own shells, and the programs that only hold a console for one.
+const SKIPPED_ON_WINDOWS: [&str; 6] = [
+    "cmd",
+    "powershell",
+    "pwsh",
+    "conhost",
+    "openconsole",
+    "winpty",
+];
 
 fn skipped(path: &Path) -> bool {
+    skipped_as(path, os::WINDOWS)
+}
+
+fn skipped_as(path: &Path, windows: bool) -> bool {
+    if windows {
+        let name = &*names(path).0;
+        return SKIPPED.contains(&name) || SKIPPED_ON_WINDOWS.contains(&name);
+    }
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| SKIPPED.contains(&n))
 }
 
+/// A Windows path's file name without `.exe`, and the whole path with `/` for `\`, both
+/// lowercase (Windows ignores case). What follows `.exe` goes too: a program that updates itself
+/// while it runs is renamed aside (`claude.exe.old.1`) and is still that program.
+fn names(path: &Path) -> (String, String) {
+    let full = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let file = full.rsplit('/').next().unwrap_or_default();
+    let name = file.split(".exe").next().unwrap_or_default().to_string();
+    (name, full)
+}
+
 /// The agent an executable is, by file name or install path.
 pub fn classify(path: &Path) -> Option<&'static str> {
-    let name = path.file_name()?.to_str()?;
-    let full = path.to_string_lossy();
+    classify_as(path, os::WINDOWS)
+}
+
+fn classify_as(path: &Path, windows: bool) -> Option<&'static str> {
+    if windows {
+        let (name, full) = names(path);
+        // Grok also installs itself under these two names; elsewhere `agent.exe` is anyone's.
+        if matches!(&*name, "agent" | "gork") && full.contains("/.grok/bin/") {
+            return Some("grok");
+        }
+        return agent_named(&name, &full);
+    }
+    agent_named(path.file_name()?.to_str()?, &path.to_string_lossy())
+}
+
+/// The agent of a file name and the path it is in.
+fn agent_named(name: &str, full: &str) -> Option<&'static str> {
     match name {
         // The npm install's native binary is `.../claude-code/bin/claude.exe`, on Linux too.
         "claude" | "claude.exe" => Some("claude"),
@@ -58,12 +100,18 @@ pub fn identify_any() -> Result<Process, CallerError> {
 }
 
 /// Whether the walk up from here ended at a real program that is not an agent, and not at
-/// pid 1 (a detached command reparented to launchd shows nothing about who started it) or a
-/// failed lookup. Only then is a person at a terminal the likely caller.
+/// pid 1 (a detached command reparented to launchd shows nothing about who started it; on
+/// Windows its parent is gone, which the walk gives as pid 0) or a failed lookup. Only then is
+/// a person at a terminal the likely caller.
 // ponytail: this gate stops accidents, not a hostile agent (same-uid ceiling: it can detach,
 // rename a wrapper, or edit this binary's environment).
 pub fn walked_to_a_person() -> bool {
-    for step in ancestors_from(std::process::id()).skip(1) {
+    reaches_a_person(ancestors_from(std::process::id()).skip(1))
+}
+
+/// `walked_to_a_person` over a given walk, nearest first.
+fn reaches_a_person(walk: impl Iterator<Item = Result<(Process, bool), CallerError>>) -> bool {
+    for step in walk {
         let Ok((p, agent)) = step else { return false };
         if agent || p.pid <= 1 {
             return false;
@@ -120,7 +168,16 @@ pub(crate) fn ancestors_pinned(
 
 /// Whether `path` is Cursor: its CLI (`classify`) or the editor app and its helpers.
 pub fn is_cursor(path: &Path) -> bool {
-    classify(path) == Some("cursor") || path.to_string_lossy().contains("/Cursor.app/")
+    is_cursor_as(path, os::WINDOWS)
+}
+
+fn is_cursor_as(path: &Path, windows: bool) -> bool {
+    classify_as(path, windows) == Some("cursor")
+        || if windows {
+            names(path).0 == "cursor"
+        } else {
+            path.to_string_lossy().contains("/Cursor.app/")
+        }
 }
 
 /// Whether the program that ran this hook is Cursor, which also runs `~/.claude/settings.json`
@@ -158,6 +215,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Mac paths; Windows' are in `cursor_is_its_cli_or_its_app_on_windows`
     #[test]
     fn cursor_is_its_cli_or_its_app() {
         for path in [
@@ -214,6 +272,106 @@ mod tests {
         ] {
             assert_eq!(classify(Path::new(path)), agent, "{path}");
         }
+    }
+
+    /// Every agent by its Windows path, on any system.
+    #[test]
+    fn classify_table_on_windows() {
+        for (path, agent) in [
+            (r"C:\Users\a\.local\bin\claude.exe", Some("claude")),
+            (r"C:\x\CLAUDE.EXE", Some("claude")),
+            (r"C:\Users\a\.local\bin\claude.exe.old.1766", Some("claude")),
+            (r"C:\Users\a\.codex\x\codex.exe", Some("codex")),
+            (
+                r"C:\Users\a\AppData\Local\cursor-agent\versions\1\node.exe",
+                Some("cursor"),
+            ),
+            (r"C:\Users\a\.grok\bin\grok.exe", Some("grok")),
+            (r"C:\Users\a\.grok\bin\agent.exe", Some("grok")),
+            (r"C:\Users\a\.grok\bin\gork.exe", Some("grok")),
+            (r"C:\x\opencode.exe", Some("opencode")),
+            (
+                r"C:\Program Files\Spark\resources\spark-agent.exe",
+                Some("spark"),
+            ),
+            (
+                r"C:\x\node_modules\@anthropic-ai\claude-agent-sdk\node.exe",
+                Some("claude"),
+            ),
+            (r"C:\Program Files\nodejs\node.exe", None),
+            (r"C:\x\agent.exe", None),
+            (r"C:\Windows\explorer.exe", None),
+            (r"C:\Users\a\AppData\Local\Programs\cursor\Cursor.exe", None),
+            // The end of a chain.
+            ("", None),
+        ] {
+            assert_eq!(classify_as(Path::new(path), true), agent, "{path}");
+        }
+        // Only Windows reads a path so.
+        assert_eq!(classify_as(Path::new("/x/CLAUDE.EXE"), false), None);
+        assert_eq!(classify_as(Path::new("/x/.grok/bin/agent"), false), None);
+    }
+
+    #[test]
+    fn windows_shells_are_skipped() {
+        for name in [
+            "cmd",
+            "powershell",
+            "pwsh",
+            "conhost",
+            "openconsole",
+            "winpty",
+            "sh",
+            "bash",
+            "zsh",
+            "dash",
+            "env",
+        ] {
+            for file in [
+                format!(r"C:\x y\{name}.exe"),
+                format!(r"C:\x y\{}.EXE", name.to_uppercase()),
+            ] {
+                assert!(skipped_as(Path::new(&file), true), "{file}");
+            }
+        }
+        for file in ["WindowsTerminal.exe", "Code.exe", ""] {
+            assert!(!skipped_as(Path::new(file), true), "{file}");
+        }
+        assert!(!skipped_as(Path::new("/bin/cmd"), false));
+        assert!(!skipped_as(Path::new("/bin/BASH"), false));
+    }
+
+    #[test]
+    fn cursor_is_its_cli_or_its_app_on_windows() {
+        for path in [
+            r"C:\Users\a\AppData\Local\Programs\Cursor\Cursor.exe",
+            r"C:\Users\a\AppData\Local\cursor-agent\versions\1\node.exe",
+        ] {
+            assert!(is_cursor_as(Path::new(path), true), "{path}");
+        }
+        for path in [
+            r"C:\Users\a\.local\bin\claude.exe",
+            r"C:\x\WindowsTerminal.exe",
+        ] {
+            assert!(!is_cursor_as(Path::new(path), true), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_a_program_above_the_shells_is_a_person() {
+        let step = |pid, exe| Ok((p(pid, exe), false));
+        let failed = || Err(CallerError::Lookup("refused".into()));
+        let person =
+            |walk: Vec<Result<(Process, bool), CallerError>>| reaches_a_person(walk.into_iter());
+        assert!(person(vec![step(10, "/bin/bash"), step(11, "/x/Terminal")]));
+        // Only shells, and then the end: nothing says who started them.
+        for end in [0, 1] {
+            assert!(!person(vec![step(10, "/bin/bash"), step(end, "")]));
+        }
+        assert!(!person(vec![step(10, "/bin/bash")]));
+        assert!(!person(vec![step(10, "/bin/bash"), failed()]));
+        assert!(!person(vec![failed()]));
+        assert!(!person(vec![Ok((p(10, "/x/claude"), true))]));
     }
 
     #[test]
@@ -274,7 +432,7 @@ mod tests {
         assert_eq!(identify_in("cursor", &chain), Ok(chain[0].clone()));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn identify_walks_the_real_tree() {
         // The test runner is no agent.
