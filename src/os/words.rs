@@ -20,29 +20,29 @@ pub const FIREWALL_BLOCKS: &str = "Windows Firewall blocks lightbulb.exe, so tea
 /// `--help` text that names the service.
 #[cfg(not(windows))]
 pub const HELP_DAEMON: &str =
-    "Run the per-computer daemon in the foreground, or install/remove its launchd job.";
+    "Run the per-computer daemon in the foreground, or install/remove its launchd job";
 #[cfg(windows)]
 pub const HELP_DAEMON: &str =
-    "Run the per-computer daemon in the foreground, or install/remove its scheduled task.";
+    "Run the per-computer daemon in the foreground, or install/remove its scheduled task";
 #[cfg(not(windows))]
-pub const HELP_INSTALL: &str = "Write the launchd job (and the `lightbulb` alias) and load it.";
+pub const HELP_INSTALL: &str = "Write the launchd job (and the `lightbulb` alias) and load it";
 #[cfg(windows)]
 pub const HELP_INSTALL: &str =
-    "Make the scheduled task that starts the service at sign-in, and start it.";
+    "Make the scheduled task that starts the service at sign-in, and start it";
 #[cfg(not(windows))]
-pub const HELP_UNINSTALL: &str = "Stop the daemon and remove the launchd job; state is kept.";
+pub const HELP_UNINSTALL: &str = "Stop the daemon and remove the launchd job; state is kept";
 #[cfg(windows)]
-pub const HELP_UNINSTALL: &str = "Stop the daemon and remove the scheduled task; state is kept.";
+pub const HELP_UNINSTALL: &str = "Stop the daemon and remove the scheduled task; state is kept";
 #[cfg(not(windows))]
 pub const HELP_DOCTOR: &str =
-    "Check the daemon, state permissions, agent wiring, alias and launchd job.";
+    "Check the daemon, state permissions, agent wiring, alias and launchd job";
 #[cfg(windows)]
 pub const HELP_DOCTOR: &str =
-    "Check the daemon, key, state folder, agent wiring, command name and scheduled task.";
+    "Check the daemon, key, state folder, agent wiring, command name and scheduled task";
 #[cfg(not(windows))]
-pub const HELP_EXECUTABLE: &str = "The engine binary the hooks, MCP entries and launchd job run (default: the canonical copy, ~/.lightbulb/connect/bin/lightbulb, which setup installs from this one).";
+pub const HELP_EXECUTABLE: &str = "The engine binary the hooks, MCP entries and launchd job run (default: the canonical copy, ~/.lightbulb/connect/bin/lightbulb, which setup installs from this one)";
 #[cfg(windows)]
-pub const HELP_EXECUTABLE: &str = "The engine binary the hooks, MCP entries and scheduled task run (default: the canonical copy, %USERPROFILE%\\.lightbulb\\connect\\bin\\lightbulb.exe, which setup installs from this one).";
+pub const HELP_EXECUTABLE: &str = "The engine binary the hooks, MCP entries and scheduled task run (default: the canonical copy, %USERPROFILE%\\.lightbulb\\connect\\bin\\lightbulb.exe, which setup installs from this one)";
 
 /// `doctor`'s `State folder` fix.
 pub fn state_folder_fix(dir: &std::path::Path, setup: &str) -> String {
@@ -56,6 +56,21 @@ pub fn state_folder_fix(dir: &std::path::Path, setup: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_lines_have_no_final_stop() {
+        let all = [
+            HELP_DAEMON,
+            HELP_INSTALL,
+            HELP_UNINSTALL,
+            HELP_DOCTOR,
+            HELP_EXECUTABLE,
+        ];
+        for s in all {
+            // clap strips it from a doc comment, and keeps it here.
+            assert!(!s.ends_with('.'), "{s}");
+        }
+    }
 
     #[test]
     fn what_windows_reads_names_no_other_system() {

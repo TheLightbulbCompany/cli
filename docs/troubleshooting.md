@@ -56,7 +56,7 @@ addresses. Computers on other networks connect through a relay and do not need i
 
 ### `Key                  cannot be opened`
 
-Windows only; it is also the fix when `Background service` is not running. The computer's key opens
+Windows only. When this line shows, `Background service` is also not running, and this fixes both. The computer's key opens
 only for the Windows account that made it. Fix, as the line says: `lightbulb leave`, then join again with a new invite.
 
 ### `State folder         readable by others`

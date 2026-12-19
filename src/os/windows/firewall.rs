@@ -7,10 +7,11 @@ use std::process::Command;
 use std::time::Duration;
 
 /// Enabled (1), inbound (1) and Block (4) are the values `Get-NetFirewallRule` holds, whatever
-/// language the computer speaks.
-const SCRIPT: &str =
-    "$n = 0; Get-NetFirewallApplicationFilter -Program $env:LIGHTBULB_FIREWALL_EXE \
-    -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | \
+/// language the computer speaks. The filters are matched here, not by `-Program`: a rule Windows
+/// made itself often holds a lower-case path, and others hold `%variables%`; `-eq` ignores case.
+const SCRIPT: &str = "$n = 0; Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+    Where-Object { $_.Program -and [Environment]::ExpandEnvironmentVariables($_.Program) -eq \
+    $env:LIGHTBULB_FIREWALL_EXE } | Get-NetFirewallRule -ErrorAction SilentlyContinue | \
     ForEach-Object { if ([int]$_.Enabled -eq 1 -and [int]$_.Direction -eq 1 -and \
     [int]$_.Action -eq 4) { $n++ } }; $n";
 
@@ -24,6 +25,7 @@ fn powershell() -> PathBuf {
 
 /// Whether an enabled rule blocks what comes in to `exe`, by what its own filter names. A rule
 /// for another program is not counted. No rule, an error or no answer in 10 s: false.
+/// ponytail: only the computer's own rules are read, so a block set by company policy is not seen.
 pub fn firewall_blocks(exe: &Path) -> bool {
     let mut c = Command::new(powershell());
     c.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -82,13 +84,21 @@ mod tests {
             return;
         }
         let id = std::process::id();
-        let ours = PathBuf::from(format!(r"C:\lightbulb-fw-test\ours-{id}.exe"));
-        let other = PathBuf::from(format!(r"C:\lightbulb-fw-test\other-{id}.exe"));
-        assert!(!firewall_blocks(&ours));
-        let _other = Rule::block(&format!("lightbulb-test-other-{id}"), &other);
-        assert!(!firewall_blocks(&ours));
-        assert!(firewall_blocks(&other));
-        let _ours = Rule::block(&format!("lightbulb-test-ours-{id}"), &ours);
-        assert!(firewall_blocks(&ours));
+        // The rules hold lower case, as Windows writes them; the question is in mixed case.
+        let ours = PathBuf::from(format!(r"C:\LightBulb-FW-Test\Ours-{id}.exe"));
+        let other = PathBuf::from(format!(r"C:\LightBulb-FW-Test\Other-{id}.exe"));
+        let ask = |p: &Path| {
+            let t = std::time::Instant::now();
+            let found = firewall_blocks(p);
+            println!("firewall_blocks took {:?}", t.elapsed());
+            found
+        };
+        assert!(!ask(&ours));
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let _other = Rule::block(&format!("lightbulb-test-other-{id}"), &lower(&other));
+        assert!(!ask(&ours));
+        assert!(ask(&other));
+        let _ours = Rule::block(&format!("lightbulb-test-ours-{id}"), &lower(&ours));
+        assert!(ask(&ours));
     }
 }

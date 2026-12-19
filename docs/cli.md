@@ -65,7 +65,9 @@ When you use it: when something does not work.
 lightbulb doctor
 ```
 
-`--help`: Check the daemon, state permissions, agent wiring, alias and launchd job (on Windows: the key, the state folder, agent wiring, command name and scheduled task).
+`--help`: Check the daemon, state permissions, agent wiring, alias and launchd job
+
+On Windows `--help` says: Check the daemon, key, state folder, agent wiring, command name and scheduled task
 
 Checks the background service, the key (Windows), the relay, the local network (macOS and
 Windows), whether the service starts at login (macOS and Windows), the state folder, each agent, the
