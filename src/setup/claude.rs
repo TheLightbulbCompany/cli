@@ -8,33 +8,34 @@ use serde_json::json;
 
 pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     let mut notes = vec![];
-    edit_json(
-        &ctx.home.join(".claude/settings.json"),
-        !ctx.remove,
-        r,
-        |doc| {
-            if !ctx.remove && doc["disableAllHooks"] == true {
-                notes.push("Claude Code has disableAllHooks set; its hooks will not run".into());
-            }
-            for e in EVENTS {
-                let timeout = match e {
-                    Event::SessionEnd => 1,
-                    Event::PermissionRequest => 2,
-                    _ => 5,
-                };
-                let group = (!ctx.remove).then(|| {
-                    json!({"hooks": [{"type": "command",
-                        "command": ctx.hook_command("claude", e.arg()), "timeout": timeout}]})
-                });
-                set_hook_group(ctx, doc, e.name(), group)?;
-            }
-            Ok(())
-        },
-    )?;
+    edit_json(ctx, &ctx.home.join(".claude/settings.json"), r, |doc| {
+        if !ctx.remove && doc["disableAllHooks"] == true {
+            notes.push("Claude Code has disableAllHooks set; its hooks will not run".into());
+        }
+        for e in EVENTS {
+            let timeout = match e {
+                Event::SessionEnd => 1,
+                Event::PermissionRequest => 2,
+                _ => 5,
+            };
+            let group = if ctx.remove {
+                None
+            } else if ctx.windows {
+                // With `args` Claude Code starts the program itself: no shell reads the path.
+                Some(json!({"hooks": [{"type": "command", "command": ctx.exe,
+                        "args": ["hook", "claude", e.arg()], "timeout": timeout}]}))
+            } else {
+                Some(json!({"hooks": [{"type": "command",
+                        "command": ctx.hook_command("claude", e.arg())?, "timeout": timeout}]}))
+            };
+            set_hook_group(ctx, doc, e.name(), group)?;
+        }
+        Ok(())
+    })?;
     r.notes.append(&mut notes);
     let config = ctx.home.join(".claude.json");
     let mut owner = Owner::Absent;
-    edit_json(&config, !ctx.remove, r, |doc| {
+    edit_json(ctx, &config, r, |doc| {
         let entry = json!({"command": ctx.exe, "args": ctx.mcp_args()});
         owner = set_json_server(ctx, doc, "mcpServers", entry)?;
         Ok(())

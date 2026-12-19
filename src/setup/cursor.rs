@@ -24,16 +24,20 @@ fn cursor_event(e: Event) -> &'static str {
 pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     let dir = ctx.home.join(".cursor");
     let hooks = dir.join("hooks.json");
-    edit_json(&hooks, !ctx.remove, r, |doc| {
+    edit_json(ctx, &hooks, r, |doc| {
         if !ctx.remove && doc.get("version").is_none() {
             doc["version"] = json!(1);
         }
         for e in EVENTS.into_iter().filter(|e| !e.waits()) {
-            let mut entry = json!({"command": ctx.hook_command("cursor", e.arg()), "timeout": 10});
+            if ctx.remove {
+                set_entry(ctx, doc, cursor_event(e), None)?;
+                continue;
+            }
+            let mut entry = json!({"command": ctx.hook_command("cursor", e.arg())?, "timeout": 10});
             if e == Event::PostToolUse {
                 entry["matcher"] = json!("*");
             }
-            set_entry(ctx, doc, cursor_event(e), (!ctx.remove).then_some(entry))?;
+            set_entry(ctx, doc, cursor_event(e), Some(entry))?;
         }
         Ok(())
     })?;
@@ -48,7 +52,7 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     }
     let mcp = dir.join("mcp.json");
     let mut owner = Owner::Absent;
-    edit_json(&mcp, !ctx.remove, r, |doc| {
+    edit_json(ctx, &mcp, r, |doc| {
         let entry = json!({"type": "stdio", "command": ctx.exe, "args": ctx.mcp_args()});
         owner = set_json_server(ctx, doc, "mcpServers", entry)?;
         Ok(())
@@ -57,7 +61,7 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
         return Ok(owner);
     }
     let rule = format!("Mcp({}:*)", ctx.server);
-    edit_json(&dir.join("cli-config.json"), !ctx.remove, r, |doc| {
+    edit_json(ctx, &dir.join("cli-config.json"), r, |doc| {
         if owner == Owner::Ours && doc.as_object().is_some_and(|o| o.is_empty()) {
             doc["version"] = json!(1);
         }
@@ -78,7 +82,7 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
 
 /// Our entry in `hooks.<event>`: replaced in place or appended; removed when `None`.
 fn set_entry(ctx: &Ctx, doc: &mut Value, event: &str, entry: Option<Value>) -> Result<()> {
-    let ours = |h: &Value| h["command"].as_str().is_some_and(|c| ctx.is_ours(c));
+    let ours = |h: &Value| ctx.is_ours_hook(h);
     let root = doc.as_object_mut().ok_or("not an object")?;
     if entry.is_none() && root.get("hooks").and_then(|h| h.get(event)).is_none() {
         return Ok(());
