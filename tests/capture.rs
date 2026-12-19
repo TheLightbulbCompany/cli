@@ -406,7 +406,7 @@ fn test_capture_write_failure_is_silent() {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child

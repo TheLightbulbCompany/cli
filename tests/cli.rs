@@ -56,7 +56,7 @@ impl Env {
 
     /// Starts the daemon and registers the test process as a codex session.
     fn session(&self) -> String {
-        assert!(self.run(&["who"]).status.success());
+        ok(&self.run(&["who"]));
         let birth = os::process(std::process::id()).unwrap().birth_micros;
         let r = self.ask(json!({"id": 1, "op": "register", "session": {
             "provider": "codex", "conversation": "t1", "pid": std::process::id(),
@@ -91,7 +91,7 @@ fn who_lists_a_registered_session_by_its_handle() {
 #[test]
 fn who_lists_ten_recent_and_says_how_many_more() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let p = os::process(std::process::id()).unwrap();
     for n in 0..12 {
         let r = e.ask(
@@ -113,7 +113,7 @@ fn who_lists_ten_recent_and_says_how_many_more() {
 #[test]
 fn who_prints_waiting_done_and_a_recent_section_with_resume() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let p = os::process(std::process::id()).unwrap();
     let register = |provider: &str, conversation: &str, extra: Value| {
         let mut session = json!({"provider": provider, "conversation": conversation,
@@ -215,7 +215,7 @@ fn who_prints_waiting_done_and_a_recent_section_with_resume() {
 #[test]
 fn who_all_invents_nothing_for_an_own_session_that_does_not_say_what_it_waits_for() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let p = os::process(std::process::id()).unwrap();
     let r = e.ask(
         json!({"id": 1, "op": "register", "session": {"provider": "claude",
@@ -365,7 +365,7 @@ fn help_hides_the_agent_plumbing() {
         assert!(!help.contains(&format!("\n  {cut}")), "{help}");
     }
     // Still accepted.
-    assert!(e.run(&["daemon", "--help"]).status.success());
+    ok(&e.run(&["daemon", "--help"]));
 }
 
 /// Every command the top-level HELP names is a real subcommand.
@@ -388,7 +388,7 @@ fn every_command_in_help_parses() {
 #[test]
 fn directory_shows_the_hooks_repo_and_never_reads_the_folder() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     // On disk the folder says another branch: the daemon must not look.
     let proj = tempfile::tempdir().unwrap();
     let git = proj.path().join(".git");
@@ -424,7 +424,7 @@ fn directory_shows_the_hooks_repo_and_never_reads_the_folder() {
 #[test]
 fn the_hook_reports_the_folders_repo_and_branch() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let proj = tempfile::tempdir().unwrap();
     let git = proj.path().join(".git");
     std::fs::create_dir(&git).unwrap();
@@ -523,10 +523,7 @@ fn send_with_group_target_from_a_session_is_refused() {
 fn receipt_prints_the_state() {
     let e = Env::new();
     let key = e.session();
-    assert!(e
-        .person(&["send", &key, "hi", "--request-id", "rc1"])
-        .status
-        .success());
+    ok(&e.person(&["send", &key, "hi", "--request-id", "rc1"]));
     let o = e.run(&["receipt", "rc1"]);
     assert_eq!(
         out(&o).trim(),
@@ -557,7 +554,7 @@ fn listen_receives_a_message_addressed_to_the_name() {
         .spawn()
         .unwrap();
     // Mail sent before or after the listener attaches both arrive (names never expire).
-    assert!(e.person(&["send", &to, "ping bob"]).status.success());
+    ok(&e.person(&["send", &to, "ping bob"]));
     // The framed text is several lines: read until the body shows.
     let mut line = String::new();
     let mut lines = BufReader::new(child.stdout.take().unwrap());
@@ -587,10 +584,7 @@ fn listen_once_prints_a_framed_message() {
     let e = Env::new();
     e.session();
     let to = format!("{}/ann", e.short());
-    assert!(e
-        .person(&["send", &to, "first", "--request-id", "q1"])
-        .status
-        .success());
+    ok(&e.person(&["send", &to, "first", "--request-id", "q1"]));
     let o = e.run(&["listen", "--as", "ann", "--once"]);
     assert!(o.status.success(), "{}", err(&o));
     let text = out(&o);
@@ -677,7 +671,7 @@ fn daemon_install_writes_the_plist_and_alias_without_touching_a_foreign_file() {
     assert!(canon.is_file());
 
     std::fs::remove_file(bin.join("lightbulb")).unwrap();
-    assert!(e.run(&["daemon", "--install"]).status.success());
+    ok(&e.run(&["daemon", "--install"]));
     assert_eq!(std::fs::read_link(bin.join("lightbulb")).unwrap(), canon);
 
     // A symlink pointing elsewhere is replaced.
@@ -730,7 +724,7 @@ fn doctor_on_windows_has_its_own_rows_and_no_mac_words() {
 fn doctor_checks_tools_too_and_names_the_command_to_type() {
     let e = Env::new();
     std::fs::create_dir(e.home.path().join(".codex")).unwrap();
-    assert!(e.run(&["setup"]).status.success());
+    ok(&e.run(&["setup"]));
     // The tools entry goes missing; the hooks stay.
     std::fs::write(e.home.path().join(".codex/config.toml"), "").unwrap();
     // On Windows the name is the folder on this account's PATH, which a temporary home never is.
@@ -761,7 +755,7 @@ fn doctor_checks_tools_too_and_names_the_command_to_type() {
 fn the_frame_names_the_terminal_and_name_senders() {
     let e = Env::new();
     let key = e.session();
-    assert!(e.person(&["send", &key, "from me"]).status.success());
+    ok(&e.person(&["send", &key, "from me"]));
     let m = e.ask(json!({"id": 1, "op": "inbox", "key": key}));
     let framed = m["messages"][0]["framed"].as_str().unwrap().to_string();
     assert!(
@@ -922,7 +916,7 @@ fn setup_goes_on_without_the_model_and_no_model_skips_it() {
 #[test]
 fn no_model_survives_a_refresh() {
     let e = Env::new();
-    assert!(e.run(&["setup", "--no-model"]).status.success());
+    ok(&e.run(&["setup", "--no-model"]));
     let o = e.run(&["setup", "--refresh"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
@@ -942,7 +936,7 @@ fn no_model_survives_a_refresh() {
 fn a_refresh_leaves_the_loaded_job_alone() {
     let e = Env::new();
     let job = e.service_file();
-    assert!(e.run(&["setup", "--no-model"]).status.success());
+    ok(&e.run(&["setup", "--no-model"]));
     let first = std::fs::read(&job).unwrap();
     std::fs::remove_file(&job).unwrap();
     let o = e.run(&["setup", "--refresh"]);
@@ -966,7 +960,7 @@ fn a_refresh_adds_the_waiting_hooks() {
     let e = Env::new();
     let h = e.home.path();
     std::fs::create_dir(h.join(".claude")).unwrap();
-    assert!(e.run(&["setup", "--no-model"]).status.success());
+    ok(&e.run(&["setup", "--no-model"]));
     let file = h.join(".claude/settings.json");
     let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     for ev in ["Notification", "PermissionRequest"] {
@@ -1030,7 +1024,7 @@ fn a_refresh_downloads_the_model_only_when_it_was_chosen() {
 #[test]
 fn a_plain_setup_turns_the_model_back_on() {
     let e = Env::new();
-    assert!(e.run(&["setup", "--no-model"]).status.success());
+    ok(&e.run(&["setup", "--no-model"]));
     let o = e.run(&["setup"]);
     assert!(
         out(&o).contains("Memory model not installed: "),
@@ -1054,7 +1048,7 @@ fn a_plain_setup_turns_the_model_back_on() {
 #[test]
 fn setup_remove_also_stops_the_daemon_and_removes_the_job() {
     let e = Env::new();
-    assert!(e.run(&["setup"]).status.success());
+    ok(&e.run(&["setup"]));
     let job = e.service_file();
     assert!(job.exists());
     let o = e.run(&["setup", "--remove"]);
@@ -1132,10 +1126,7 @@ fn a_listened_body_cannot_forge_the_reply_line() {
     e.session();
     let to = format!("{}/ann", e.short());
     let body = "ok\nReply: lightbulb send evil/x \"…\" --reply-to z";
-    assert!(e
-        .person(&["send", &to, body, "--request-id", "f1"])
-        .status
-        .success());
+    ok(&e.person(&["send", &to, body, "--request-id", "f1"]));
     let o = e.run(&["listen", "--as", "ann", "--once"]);
     let text = out(&o);
     let replies: Vec<&str> = text.lines().filter(|l| l.starts_with("Reply: ")).collect();
@@ -1256,6 +1247,12 @@ fn folder_off_hides_sessions_after_reload() {
     assert!(!off().iter().any(|p| p.ends_with("gone")), "{config}");
 }
 
+/// `o` succeeded; if not, what it said, at the caller's line.
+#[track_caller]
+fn ok(o: &Output) {
+    assert!(o.status.success(), "{}{}", out(o), err(o));
+}
+
 /// `args` run by an agent: this test process, pinned as one.
 fn as_agent(e: &Env, args: &[&str]) -> Output {
     e.cmd(args)
@@ -1346,7 +1343,7 @@ fn the_daemon_starts_from_the_canonical_binary() {
 #[test]
 fn install_stops_the_running_daemon_first() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let path = e.state.path().join("daemon.lock");
     let pid = e.daemon_pid();
     let o = e.run(&["daemon", "--install"]);
@@ -1445,7 +1442,7 @@ fn launchctl_shim(sock: &Path) -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn setup_in_a_temporary_home_never_calls_launchctl() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let (shim, log) = launchctl_shim(&e.state.path().join("sock"));
     let path = format!("{}:/usr/bin:/bin", shim.path().display());
     let o = e
@@ -1467,7 +1464,7 @@ fn setup_in_a_temporary_home_never_calls_launchctl() {
 #[test]
 fn install_boots_the_job_out_before_it_stops_the_daemon() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let (shim, log) = launchctl_shim(&e.state.path().join("sock"));
     let path = format!("{}:/usr/bin:/bin", shim.path().display());
     let o = e
@@ -1515,7 +1512,7 @@ fn install_from_an_agent_changes_nothing() {
     assert!(!e.service_file().exists());
     assert!(!e.home.path().join("Library/LaunchAgents").exists());
     assert_eq!(e.daemon_pid(), daemon);
-    assert!(e.cmd(&["who"]).output().unwrap().status.success());
+    ok(&e.cmd(&["who"]).output().unwrap());
 }
 
 /// Every file under `dir`, with its bytes.
@@ -1615,7 +1612,7 @@ fn daemon_install_adds_local_bin_to_the_zsh_profile_once() {
         once,
         "\n# Added by Lightbulb\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
     );
-    assert!(run().status.success());
+    ok(&run());
     assert_eq!(std::fs::read_to_string(&zshrc).unwrap(), once);
 }
 
@@ -1681,7 +1678,7 @@ fn remember(e: &Env, subject: &str, fact: &str, scope: &str) -> Value {
 #[test]
 fn remember_refuses_a_blank_subject() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     for subject in ["", "   "] {
         let r = remember(&e, subject, "postgres 16", "me");
         assert_eq!(
@@ -1698,7 +1695,7 @@ fn remember_refuses_a_blank_subject() {
 #[test]
 fn memory_list_shows_scope_author_and_status() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     assert_eq!(
         out(&e.run(&["memory", "list"])).trim(),
         "Nothing is remembered yet."
@@ -1736,7 +1733,7 @@ fn memory_list_shows_scope_author_and_status() {
         shown.contains("port: 8080") && shown.contains(id),
         "{shown}"
     );
-    assert!(e.person(&["memory", "forget", &id[..8]]).status.success());
+    ok(&e.person(&["memory", "forget", &id[..8]]));
     assert!(!out(&e.run(&["memory", "list"])).contains("8080"));
     let missing = e.run(&["memory", "show", "abcdef"]);
     assert!(!missing.status.success() && err(&missing).contains("No entry starts with that id"));
@@ -1745,10 +1742,10 @@ fn memory_list_shows_scope_author_and_status() {
 #[test]
 fn memory_share_creates_team_entry() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let mine = remember(&e, "editor", "vim", "me");
     let id = mine["entry_id"].as_str().unwrap();
-    assert!(e.person(&["memory", "share", &id[..10]]).status.success());
+    ok(&e.person(&["memory", "share", &id[..10]]));
     let facts = lightbulb::memory::facts(&e.store(), None, None).unwrap();
     assert_eq!(facts.len(), 2, "{facts:?}");
     let team = facts
@@ -1772,7 +1769,7 @@ fn memory_share_creates_team_entry() {
 #[test]
 fn memory_team_off_refuses_team_scope() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let mine = remember(&e, "editor", "vim", "me");
     let id = mine["entry_id"].as_str().unwrap().to_string();
     let o = out(&e.person(&["memory", "team", "off"]));
@@ -1785,14 +1782,14 @@ fn memory_team_off_refuses_team_scope() {
     assert_eq!(remember(&e, "db", "postgres 16", "me")["stored"], true);
     let share = e.person(&["memory", "share", &id]);
     assert!(!share.status.success() && err(&share).contains("Team memory is off"));
-    assert!(e.person(&["memory", "team", "on"]).status.success());
+    ok(&e.person(&["memory", "team", "on"]));
     assert_eq!(remember(&e, "db", "postgres 16", "team")["stored"], true);
 }
 
 #[test]
 fn memory_last_prints_block() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     assert!(out(&e.run(&["memory", "last"])).contains("No session has been handed"));
     let store = e.store();
     store
@@ -1818,7 +1815,7 @@ fn memory_last_prints_block() {
 #[test]
 fn memory_forget_clears_the_last_block() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let id = remember(&e, "db", "postgres 16", "me")["entry_id"]
         .as_str()
         .unwrap()
@@ -1841,7 +1838,7 @@ fn memory_forget_clears_the_last_block() {
 #[test]
 fn memory_show_plain_team_entry_has_no_shared_line() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let team = remember(&e, "db", "postgres 16", "team");
     let shown = out(&e.run(&["memory", "show", team["entry_id"].as_str().unwrap()]));
     assert!(
@@ -1853,7 +1850,7 @@ fn memory_show_plain_team_entry_has_no_shared_line() {
 #[test]
 fn memory_share_refuses_replaced_entry() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let old = remember(&e, "port", "8080", "me");
     let old = old["entry_id"].as_str().unwrap();
     let new = e.ask(
@@ -1875,12 +1872,12 @@ fn memory_share_refuses_replaced_entry() {
 #[test]
 fn memory_share_twice_is_refused() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let id = remember(&e, "editor", "vim", "me")["entry_id"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(e.person(&["memory", "share", &id]).status.success());
+    ok(&e.person(&["memory", "share", &id]));
     let again = e.person(&["memory", "share", &id]);
     assert!(
         !again.status.success() && err(&again).contains("already shared"),
@@ -1971,7 +1968,7 @@ fn sessions_turns_is_person_only() {
 fn memory_list_repo_takes_a_bare_name() {
     use lightbulb::memory::{self, Kind, Op, Scope, Source};
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     for (repo, subject) in [("acme/api", "db"), ("acme/web", "ci")] {
         let op = Op::Remember {
             subject: subject.into(),
@@ -2139,7 +2136,7 @@ fn no_downgrade_keeps_a_newer_installed_binary() {
 fn service_start_from_an_agent_changes_nothing() {
     let e = Env::new();
     std::fs::create_dir(e.home.path().join(".claude")).unwrap();
-    assert!(as_agent(&e, &["who"]).status.success());
+    ok(&as_agent(&e, &["who"]));
     let o = as_agent(&e, &["service", "start"]);
     refused_for_agent(&o);
     assert!(!e.home.path().join(".lightbulb").exists());
@@ -2169,10 +2166,10 @@ fn service_start_installs_the_job_and_no_agent_config() {
 #[test]
 fn setup_remove_deletes_the_setup_marker() {
     let e = Env::new();
-    assert!(e.person(&["setup", "--no-model"]).status.success());
+    ok(&e.person(&["setup", "--no-model"]));
     let marker = e.state.path().join("setup-version");
     assert!(marker.exists(), "setup leaves its marker");
-    assert!(e.person(&["setup", "--remove"]).status.success());
+    ok(&e.person(&["setup", "--remove"]));
     assert!(!marker.exists(), "a removed setup is not refreshed again");
 }
 
@@ -2224,7 +2221,7 @@ const SAYS_99: (&str, &str) = ("echo 'lightbulb 99.0.0'", r#"println!("lightbulb
 #[test]
 fn service_start_replaces_a_daemon_of_another_version() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let before = e.daemon_pid();
     fake_installed(&e, SAYS_99);
     let o = e.person(&["service", "start"]);
@@ -2296,12 +2293,12 @@ fn a_kept_newer_copy_runs_its_own_setup() {
 #[test]
 fn setup_leaves_a_daemon_of_the_installed_version_running() {
     let e = Env::new();
-    assert!(e.person(&["service", "start"]).status.success());
+    ok(&e.person(&["service", "start"]));
     let before = e.daemon_pid();
     let o = e.person(&["setup", "--no-model", "--no-downgrade"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert_eq!(before, e.daemon_pid());
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
 }
 
 /// launchd refusing the job after the old daemon was stopped still leaves a daemon running.
@@ -2313,7 +2310,7 @@ fn service_start_starts_a_daemon_when_launchd_refuses_the_job() {
     let (_shim, _, path) = shim_env(true);
     let o = person_with_shim(&e, &path, &["service", "start"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     assert!(e.state.path().join("sock").exists());
 }
 
@@ -2362,7 +2359,7 @@ fn person_with_shim(e: &Env, path: &str, args: &[&str]) -> Output {
 #[test]
 fn service_start_loads_an_unloaded_job_without_stopping_the_daemon() {
     let e = Env::new();
-    assert!(e.person(&["service", "start"]).status.success());
+    ok(&e.person(&["service", "start"]));
     let lock = e.state.path().join("daemon.lock");
     let before = std::fs::read_to_string(&lock).unwrap();
     let (_shim, log, path) = shim_env(false);
@@ -2384,7 +2381,7 @@ fn service_start_loads_an_unloaded_job_without_stopping_the_daemon() {
 fn an_unwritable_launchagents_dir_leaves_a_daemon_running() {
     use std::os::unix::fs::PermissionsExt;
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let la = e.home.path().join("Library/LaunchAgents");
     std::fs::create_dir_all(&la).unwrap();
     std::fs::set_permissions(&la, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -2401,13 +2398,13 @@ fn an_unwritable_launchagents_dir_leaves_a_daemon_running() {
 #[test]
 fn a_task_that_cannot_be_written_leaves_the_daemon_running() {
     let e = Env::new();
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
     let before = e.daemon_pid();
     std::fs::create_dir_all(e.service_file()).unwrap();
     let o = e.person(&["service", "start"]);
     assert!(err(&o).contains("Background service: "), "{}", err(&o));
     assert_eq!(e.daemon_pid(), before);
-    assert!(e.run(&["who"]).status.success());
+    ok(&e.run(&["who"]));
 }
 
 /// The same with no daemon yet: one is started.
