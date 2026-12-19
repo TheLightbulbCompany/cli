@@ -101,6 +101,14 @@ walk ends, with nothing more to find, at a parent that
 - has exited, or whose pid now belongs to a process that started later than its child, or
 - may not be opened and runs in session 0, where Windows keeps its services.
 
+Two things are no person there, whoever started them:
+
+- a Git Bash (MSYS, Cygwin) program whose parent has exited, or is a service that may not be opened.
+  These programs replace one another as they start, so what is missing may have been below an agent.
+  Git Bash's own window is like that: a person there uses PowerShell.
+- anything started through WSL: by `wsl.exe`, `wslg.exe`, `wslhost.exe`, `wslrelay.exe`, the
+  `bash.exe` in System32, or a distribution's launcher from the Store.
+
 Any other failure is no person, as above: a parent that may not be opened in a person's own
 session, for one. So is a caller that has exited since it connected, even if another process holds its
 connection. The limit is the same: a program whose agent has exited, or that stands below any
@@ -435,7 +443,8 @@ still pending.
 - `files: [{path, name?}]`. `path` is absolute, a regular file (not a symlink, directory or FIFO).
   `name` is 1 to 255 bytes, has no `/`, does not start with `.`, and holds no control or invisible
   formatting characters; it defaults to the file's own name. A path that cannot be used is
-  `bad_request` with `reason: "bad_file"` and the `file`.
+  `bad_request` with `reason: "bad_file"` and the `file`; on Windows also `why`, a sentence to show.
+  There a file OneDrive keeps online is fetched first, and refused if it cannot be read whole.
 - Only an `assign` or a `result` to a Spark may carry files. Any other kind or recipient is
   refused `unsupported`, and nothing is read.
 - Lightbulb copies each file when it is sent, so the original may change afterwards. If that

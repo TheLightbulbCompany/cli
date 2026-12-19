@@ -62,8 +62,6 @@ only for the Windows account that made it. Fix, as the line says: `lightbulb lea
 ### `State folder         readable by others`
 
 On Windows, `%USERPROFILE%\.lightbulb\connect` must belong to you alone. Fix: `lightbulb setup`.
-If it names a file that belongs to another Windows account, move or delete that file (an administrator can), then run
-it again.
 
 On macOS and Linux, `~/.lightbulb/connect` must be readable only by you (mode `700`, its socket `600`). Fix:
 `chmod 700 ~/.lightbulb/connect`. If the line stays red, the socket is too open: run
@@ -146,6 +144,12 @@ The full text ends `If macOS is asking whether lightbulb may read a folder, clic
 again.` Look for a macOS permission window, answer it, and run the command again. If no window
 is open, run `lightbulb doctor`. On Windows the text is `The background service did not answer in
 10 s. Try again.`; run the command again, then `lightbulb doctor`.
+
+### `this belongs to another Windows account; move or delete it, then run this again`
+
+Windows only. The file or folder named before this is in a folder lightbulb keeps private, and another account on
+the computer owns it, so lightbulb does not use it. Move it out or delete it (this can take an administrator), then
+run the same command again.
 
 ### No dialog appears (Linux)
 

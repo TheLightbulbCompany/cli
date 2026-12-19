@@ -47,7 +47,7 @@ pub const HELP_EXECUTABLE: &str = "The engine binary the hooks, MCP entries and 
 /// `doctor`'s `State folder` fix.
 pub fn state_folder_fix(dir: &std::path::Path, setup: &str) -> String {
     if cfg!(windows) {
-        format!("{setup}. If it names a file of another Windows account, move or delete that file (an administrator can), then run it again")
+        setup.to_string()
     } else {
         format!("Run: chmod 700 {}", dir.display())
     }
@@ -82,7 +82,7 @@ mod tests {
                 }
             }
             let fix = state_folder_fix(std::path::Path::new("x"), "Run: lightbulb setup");
-            assert!(fix.starts_with("Run: lightbulb setup. If it names a file of another"));
+            assert_eq!(fix, "Run: lightbulb setup");
         }
     }
 }
