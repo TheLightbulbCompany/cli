@@ -30,8 +30,14 @@ pub fn code<T>(r: &io::Result<T>) -> String {
 }
 
 pub fn unique() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    format!("{}-{}", std::process::id(), t.unwrap().as_nanos())
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let t = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    format!(
+        "{}-{t}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub fn my_sid() -> String {
