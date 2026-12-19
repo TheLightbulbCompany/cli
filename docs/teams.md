@@ -40,7 +40,8 @@ table below says.
 | `invite --new` | A new reusable invite. Every earlier invite of this computer stops working at once: the reusable one and one-time ones. |
 
 The ticket is signed by your computer. It carries your team's id, a secret, your computer's
-network addresses, and the keys of up to six members to ask: you, then the founder.
+network addresses, and the keys of up to six members to ask: you, then the founder. It also
+carries the name you go by in the team, so the person you send it to can see who invited them.
 
 ## Join
 

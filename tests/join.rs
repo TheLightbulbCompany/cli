@@ -482,6 +482,7 @@ fn bad_ticket_at_the_first_member_tries_the_next() {
     let mut t = ticket::decode(&invite(&x, "new")).unwrap();
     // X lists F first.
     t.members = vec![f.identity().key, x.identity().key];
+    t.inviter_name = None; // never part of what is signed
     t.sig = x.identity().sign(&serde_json::to_value(&t).unwrap());
     c.daemon(false, "", &[peers(&[&f, &x])]);
     let r = join(&c, &ticket::encode(&t), "carol");

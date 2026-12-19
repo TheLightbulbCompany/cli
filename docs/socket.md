@@ -153,6 +153,12 @@ should be told `no_worker` instead.
   whichever is used first, the code or the link, ends both. The code of a `reusable` or `new` invite
   has a one-time invite of its own, so there can be an id you did not get from `team.invite`; look
   for yours.
+- Every invite's ticket can say who it is from: `inviter_name`, the name the inviter goes by in its
+  team, cleaned and at most 40 characters. To read it before joining, take the part of the link after
+  `#` (or after `lightbulb://join/`), decode it as base64url without padding, and parse the JSON. It
+  may be missing: show the invite without a name. It is not signed and anyone can write any name
+  there, so only show it, as plain text, and clean and cut it again yourself. A four-word code holds
+  no name: the ticket it stands for does, but `team.join {code}` does not return it.
 - `mode: "once"` answers `invite_id` and `expires_at`: a once link lasts 24 hours.
 - `code` and `code_secs` (a four-word code and its seconds left) are added when a code invite
   could be served.

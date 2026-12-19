@@ -160,6 +160,11 @@ async fn a_code_serves_a_single_use_link_of_its_own() {
         t.ticket_id, printed.ticket_id,
         "the code serves the printed link"
     );
+    let name = members(&a)[0]["name"].as_str().unwrap().to_string();
+    assert_eq!(
+        (&t.inviter_name, &printed.inviter_name),
+        (&Some(name.clone()), &Some(name))
+    );
     let join_with = |e: &Env, name: &str| {
         person(
             e,
