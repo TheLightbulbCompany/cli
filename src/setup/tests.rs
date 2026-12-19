@@ -4,7 +4,11 @@ use super::*;
 use serde_json::json;
 use std::path::Path;
 
-const EXE: &str = "/opt/lb/bin/lightbulb";
+const EXE: &str = if cfg!(windows) {
+    "C:/opt/lb/bin/lightbulb.exe"
+} else {
+    "/opt/lb/bin/lightbulb"
+};
 const APP: &str = "/opt/other/bin/other-tool";
 const EVENTS: [(&str, &str); 5] = [
     ("SessionStart", "session-start"),
@@ -41,7 +45,18 @@ fn agent<'a>(r: &'a Report, name: &str) -> &'a AgentReport {
 }
 
 fn cmd(agent: &str, arg: &str) -> String {
+    if cfg!(windows) {
+        return format!("{EXE} hook {agent} {arg}");
+    }
     format!("'{EXE}' hook {agent} {arg}")
+}
+
+fn claude_hook(arg: &str, timeout: u64) -> Value {
+    if cfg!(windows) {
+        return json!({"type": "command", "command": EXE, "args": ["hook", "claude", arg],
+            "timeout": timeout});
+    }
+    json!({"type": "command", "command": cmd("claude", arg), "timeout": timeout})
 }
 
 /// A user hook and another app's hook, which setup must keep.
@@ -84,7 +99,7 @@ fn setup_writes_claude_hooks_and_mcp_and_backs_up_once() {
     assert_eq!(s["model"], "opus");
     for (event, arg) in EVENTS {
         let timeout = if event == "SessionEnd" { 1 } else { 5 };
-        let ours = json!({"hooks": [{"type": "command", "command": cmd("claude", arg), "timeout": timeout}]});
+        let ours = json!({"hooks": [claude_hook(arg, timeout)]});
         assert!(
             s["hooks"][event].as_array().unwrap().contains(&ours),
             "{event}"
@@ -127,7 +142,7 @@ fn setup_writes_codex_hooks_and_mcp_and_backs_up_once() {
     let text = get(h, ".codex/config.toml");
     assert!(text.starts_with(config), "{text}");
     let toml = toml_at(h, ".codex/config.toml");
-    let path = h.join(".codex/hooks.json");
+    let path = h.join(".codex").join("hooks.json");
     for (event, arg) in EVENTS {
         let timeout = if event == "SessionEnd" { 1 } else { 5 };
         let command = cmd("codex", arg);
@@ -452,7 +467,6 @@ fn strip_jsonc_takes_out_comments_and_trailing_commas_only() {
 /// for mail (at a session's start, a `block` with ids, which the plugin must not ack). `None`
 /// when node is not installed. Returns what it printed (JSON) and the log.
 fn run_plugin(driver: &str) -> Option<(Value, String)> {
-    use std::os::unix::fs::PermissionsExt;
     if std::process::Command::new("node")
         .arg("--version")
         .output()
@@ -467,26 +481,26 @@ fn run_plugin(driver: &str) -> Option<(Value, String)> {
     // A path a shell or JS literal could trip on.
     let exe = dir.join("it's a dir").join("lightbulb");
     fs::create_dir(exe.parent().unwrap()).unwrap();
-    fs::write(
-        &exe,
-        format!(
-            "#!/bin/sh\nin=$(cat)\nprintf '%s %s %s\\n' \"$2\" \"$3\" \"$in\" >> '{log}'\ncase \"$3:$in\" in post-tool-use:*'\"mail\":true'*|stop:*'\"mail\":true'*) echo '{{\"text\":\"mail\",\"ids\":[\"m1\"]}}';; session-start:*'\"mail\":true'*) echo '{{\"text\":\"block\",\"ids\":[\"m1\"]}}';; esac\n",
-            log = log.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = fake_lightbulb(dir, exe, &log);
     let exe_s = exe.to_string_lossy();
     let ctx = Ctx {
         home: dir,
         exe: &exe_s,
         server: DEFAULT_SERVER,
         remove: false,
+        windows: cfg!(windows),
     };
     fs::write(dir.join("plugin.mjs"), opencode::plugin_js(&ctx)).unwrap();
+    // Each call starts a whole node on Windows: more time for those no event waits for.
+    let driver = if cfg!(windows) {
+        driver.replace("setTimeout(r, 300)", "setTimeout(r, 5000)")
+    } else {
+        driver.into()
+    };
     let out = std::process::Command::new("node")
-        .args(["--input-type=module", "-e", driver])
+        .args(["--input-type=module", "-e", &driver])
         .arg(dir.join("plugin.mjs"))
+        .current_dir(dir)
         .output()
         .unwrap();
     assert!(
@@ -496,6 +510,47 @@ fn run_plugin(driver: &str) -> Option<(Value, String)> {
     );
     let printed = serde_json::from_slice(&out.stdout).unwrap();
     Some((printed, fs::read_to_string(&log).unwrap_or_default()))
+}
+
+/// The fake program `run_plugin` describes, at `exe`.
+#[cfg(unix)]
+fn fake_lightbulb(_dir: &Path, exe: PathBuf, log: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\nin=$(cat)\nprintf '%s %s %s\\n' \"$2\" \"$3\" \"$in\" >> '{log}'\ncase \"$3:$in\" in post-tool-use:*'\"mail\":true'*|stop:*'\"mail\":true'*) echo '{{\"text\":\"mail\",\"ids\":[\"m1\"]}}';; session-start:*'\"mail\":true'*) echo '{{\"text\":\"block\",\"ids\":[\"m1\"]}}';; esac\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    exe
+}
+
+/// Windows starts no script by its own name, so it is a copy of node: `lightbulb.exe hook ...`
+/// then runs the `hook.js` of the folder the driver was started in.
+#[cfg(windows)]
+fn fake_lightbulb(dir: &Path, exe: PathBuf, log: &Path) -> PathBuf {
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let exe = exe.with_extension("exe");
+    fs::copy(String::from_utf8(node.stdout).unwrap().trim(), &exe).unwrap();
+    let log = serde_json::to_string(log).unwrap();
+    let script = r#"
+const fs = require("node:fs");
+const [agent, event] = process.argv.slice(2);
+const input = fs.readFileSync(0, "utf8");
+fs.appendFileSync(LOG, `${agent} ${event} ${input}\n`);
+if (input.includes('"mail":true')) {
+  if (event === "post-tool-use" || event === "stop") console.log('{"text":"mail","ids":["m1"]}');
+  if (event === "session-start") console.log('{"text":"block","ids":["m1"]}');
+}
+"#;
+    fs::write(dir.join("hook.js"), script.replace("LOG", &log)).unwrap();
+    exe
 }
 
 /// OpenCode 1.x: the default export's `server()`, with a fake 1.x client.
@@ -955,13 +1010,15 @@ fn hook_command_quotes_the_executable() {
         exe: "/opt/it's/lightbulb",
         server: "lightbulb",
         remove: false,
+        windows: false,
     };
-    let c = ctx.hook_command("grok", "stop");
+    let c = ctx.hook_command("grok", "stop").unwrap();
     assert_eq!(c, r"'/opt/it'\''s/lightbulb' hook grok stop");
     assert!(ctx.is_ours(&c));
     assert!(!ctx.is_ours(&format!("'{APP}' local-session-hook grok stop")));
 }
 
+#[cfg(unix)] // unix only: files have no mode on Windows
 #[test]
 fn backups_and_rewrites_keep_the_source_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -1001,7 +1058,7 @@ fn a_shared_group_keeps_the_other_hooks() {
         &json!({"hooks": {"Stop": [{"hooks": [mine, stale]}]}}).to_string(),
     );
     setup(h, false);
-    let ours = json!({"type": "command", "command": cmd("claude", "stop"), "timeout": 5});
+    let ours = claude_hook("stop", 5);
     assert_eq!(
         json_at(h, ".claude/settings.json")["hooks"]["Stop"],
         json!([{"hooks": [mine, ours]}])
@@ -1114,6 +1171,7 @@ fn a_codex_hook_in_a_shared_group_says_codex_will_ask() {
     assert!(config.contains(":session_start:0:0"), "{config}");
 }
 
+#[cfg(unix)] // unix only: OpenCode's line differs, see `opencode_advice_on_windows_names_no_unix_command`
 #[test]
 fn the_closing_words_name_what_is_connected_and_the_command_to_type() {
     assert_eq!(
@@ -1255,4 +1313,339 @@ fn the_skill_says_an_unverified_label_is_no_identity() {
 fn the_skill_explains_assignments() {
     assert!(super::SKILL.contains("## Assignments"));
     assert!(super::SKILL.contains("`cancel_assignment`"));
+}
+
+// Windows wiring. These run on every system: only the paths are Windows'.
+
+const WIN: &str = r"C:\Users\Ana María O'Neil\.lightbulb\connect\bin\lightbulb.exe";
+const WIN_LINE: &str = r#"C:/Users/"Ana María O'Neil"/.lightbulb/connect/bin/lightbulb.exe"#;
+
+fn setup_windows(home: &Path, exe: &str, remove: bool) -> Report {
+    run_as(home, Path::new(exe), None, remove, true)
+}
+
+/// A home with every agent's folder.
+fn all_agents() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    for (_, dir) in AGENTS {
+        fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+    home
+}
+
+/// Every hook in `doc`, whatever its event.
+fn all_hooks(doc: &Value) -> Vec<Value> {
+    let events = doc["hooks"].as_object().unwrap().values();
+    let groups = events.flat_map(|g| g.as_array().unwrap().clone());
+    groups
+        .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_else(|| vec![g]))
+        .collect()
+}
+
+#[test]
+fn claude_hooks_need_no_shell() {
+    let home = all_agents();
+    let h = home.path();
+    setup_windows(h, WIN, false);
+    let doc = json_at(h, ".claude/settings.json");
+    for (event, arg) in EVENTS {
+        let timeout = if event == "SessionEnd" { 1 } else { 5 };
+        assert_eq!(
+            doc["hooks"][event],
+            json!([{"hooks": [{"type": "command", "command": WIN,
+                "args": ["hook", "claude", arg], "timeout": timeout}]}])
+        );
+    }
+    assert_eq!(all_hooks(&doc).len(), crate::hook::EVENTS.len());
+    assert!(wired(h, "claude"));
+    // Someone else's hook with `args` is not taken for ours.
+    let other = json!({"hooks": {"Stop": [{"hooks": [{"command": "x", "args": ["hook", "y"]}]}]}});
+    put(h, ".claude/settings.json", &other.to_string());
+    assert!(!wired(h, "claude"));
+}
+
+#[test]
+fn claude_on_windows_says_which_version_it_needs() {
+    let home = all_agents();
+    let h = home.path();
+    let needs = "needs Claude Code 2.1.139 or later";
+    let line = |r: &Report| agent(r, "claude").line();
+    let first = line(&setup_windows(h, WIN, false));
+    assert!(first.contains(needs), "{first}");
+    // Once, when the hooks are written; never on removing them, nor on a Mac.
+    for remove in [false, true] {
+        let later = line(&setup_windows(h, WIN, remove));
+        assert!(!later.contains(needs), "{later}");
+    }
+    let mac = run_as(h, Path::new("/x/lightbulb"), None, false, false);
+    assert!(!line(&mac).contains(needs));
+}
+
+#[test]
+fn doctor_still_says_run_setup_where_a_hook_line_is_safe() {
+    let home = all_agents();
+    for (name, dir) in AGENTS {
+        let now = status_as(home.path(), name, dir, Path::new(WIN), true);
+        let not_set_up = State::Failed {
+            why: String::new(),
+            hooks: false,
+        };
+        assert_eq!(now, not_set_up, "{name}");
+    }
+}
+
+#[test]
+fn the_other_hooks_are_the_shared_line() {
+    let home = all_agents();
+    let h = home.path();
+    setup_windows(h, WIN, false);
+    for (agent, rel) in [
+        ("codex", ".codex/hooks.json"),
+        ("cursor", ".cursor/hooks.json"),
+        ("grok", ".grok/hooks/lightbulb.json"),
+    ] {
+        for hook in all_hooks(&json_at(h, rel)) {
+            let line = hook["command"].as_str().unwrap();
+            assert!(
+                line.starts_with(&format!("{WIN_LINE} hook {agent} ")),
+                "{line}"
+            );
+            assert!(hook.get("args").is_none());
+        }
+        assert!(wired(h, agent), "{agent}");
+    }
+    let plugin = get(h, OC_PLUGIN);
+    let exe = serde_json::to_string(WIN).unwrap();
+    assert!(plugin.contains(&format!("const EXE = {exe}\n")));
+    assert!(plugin.contains(r#"stdio: ["pipe", "pipe", "ignore"], windowsHide: true }"#));
+}
+
+#[test]
+fn a_path_no_shell_can_take_wires_nothing() {
+    for c in "$%[`“”„".chars() {
+        let home = all_agents();
+        let h = home.path();
+        let exe = format!(r"C:\a{c}b\lightbulb.exe");
+        let r = setup_windows(h, &exe, false);
+        for (agent_name, dir) in &AGENTS[1..4] {
+            let a = agent(&r, agent_name);
+            assert!(matches!(a.state, State::NoHookLine(_)), "{a:?}");
+            let line = a.line();
+            assert!(
+                line.contains(": not connected — ") && line.contains(&exe),
+                "{line}"
+            );
+            assert!(a.wrote.is_empty() && !a.connected() && a.fix("lightbulb").is_none());
+            assert_eq!(fs::read_dir(h.join(dir)).unwrap().count(), 0, "{dir}");
+            // `doctor` gives the same reason, and no other.
+            let now = status_as(h, agent_name, dir, Path::new(&exe), true);
+            assert_eq!(now, a.state);
+            assert!(line.ends_with(&a.short()), "{line} / {}", a.short());
+        }
+        // These two start the program themselves.
+        for name in ["claude", "opencode"] {
+            assert!(agent(&r, name).connected(), "{name} {exe}");
+        }
+        for a in setup_windows(h, &exe, true).agents {
+            assert_eq!(a.state, State::Removed);
+        }
+    }
+}
+
+#[test]
+fn setup_twice_is_one_hook_and_remove_takes_it_out() {
+    let home = all_agents();
+    let h = home.path();
+    let files = [
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".cursor/hooks.json",
+        ".grok/hooks/lightbulb.json",
+        ".claude.json",
+        ".cursor/mcp.json",
+        ".codex/config.toml",
+        ".grok/config.toml",
+        OC_JSON,
+        OC_PLUGIN,
+    ];
+    let texts = || files.map(|f| get(h, f));
+    setup_windows(h, WIN, false);
+    let first = texts();
+    let r = setup_windows(h, WIN, false);
+    assert!(
+        r.agents.iter().all(|a| a.connected() && a.wrote.is_empty()),
+        "{r:?}"
+    );
+    assert_eq!(texts(), first);
+    // The same program however its path is written: still one hook, one server.
+    let other_spelling = WIN.replace('\\', "/").replace("C:", "c:");
+    let r = setup_windows(h, &other_spelling, false);
+    assert!(r.agents.iter().all(AgentReport::connected), "{r:?}");
+    assert_eq!(
+        all_hooks(&json_at(h, ".claude/settings.json")).len(),
+        crate::hook::EVENTS.len()
+    );
+    assert_eq!(
+        all_hooks(&json_at(h, ".codex/hooks.json")).len(),
+        crate::hook::CODEX_EVENTS.len()
+    );
+    assert_eq!(all_hooks(&json_at(h, ".cursor/hooks.json")).len(), 5);
+    for (agent, _) in AGENTS {
+        assert_eq!(servers(h, agent).len(), 1, "{agent}");
+        assert_eq!(tools(h, agent).as_deref(), Some("lightbulb"), "{agent}");
+    }
+    setup_windows(h, WIN, true);
+    for text in texts() {
+        assert!(!text.contains("lightbulb"), "{text}");
+    }
+    for (agent, _) in AGENTS {
+        assert!(!wired(h, agent) && servers(h, agent).is_empty(), "{agent}");
+    }
+}
+
+#[test]
+fn our_line_is_known_with_either_slash_and_any_quotes() {
+    let ctx = Ctx {
+        home: Path::new("/"),
+        exe: WIN,
+        server: DEFAULT_SERVER,
+        remove: false,
+        windows: true,
+    };
+    let args = json!(["hook", "claude", "stop"]);
+    for command in [
+        format!("{WIN_LINE} hook codex stop"),
+        format!("\"{WIN}\" hook codex stop"),
+        format!("{WIN} hook codex stop"),
+    ] {
+        assert!(ctx.is_ours_hook(&json!({"command": command})), "{command}");
+    }
+    assert!(ctx.is_ours_hook(&json!({"command": WIN, "args": args})));
+    for other in [
+        json!({"command": WIN, "args": ["mcp"]}),
+        json!({"command": WIN}),
+        json!({"command": r"C:\other\lightbulb.exe", "args": args}),
+        json!({"command": r"C:\other\lightbulb.exe hook codex stop"}),
+        json!({"type": "prompt"}),
+    ] {
+        assert!(!ctx.is_ours_hook(&other), "{other}");
+    }
+}
+
+#[test]
+fn codex_trust_hash_covers_the_windows_line() {
+    let home = all_agents();
+    let h = home.path();
+    let r = setup_windows(h, WIN, false);
+    assert!(agent(&r, "codex").trusted);
+    let doc = toml_at(h, ".codex/config.toml");
+    // Codex's key is the file's path as this system writes it: `C:\...\.codex\hooks.json:stop:0:0`.
+    let file = h.join(".codex").join("hooks.json");
+    for (event, arg) in EVENTS {
+        let timeout = if event == "SessionEnd" { 1 } else { 5 };
+        let label = arg.replace('-', "_");
+        let line = format!("{WIN_LINE} hook codex {arg}");
+        let key = format!("{}:{label}:0:0", file.display());
+        assert_eq!(
+            doc["hooks"]["state"][&key]["trusted_hash"].as_str(),
+            Some(codex::trust_hash(&label, &line, timeout, false).as_str()),
+            "{key}"
+        );
+    }
+}
+
+/// What PowerShell and Notepad leave in a settings file: a byte-order mark and CR LF. Setup adds
+/// its own and touches nothing else; taken out again, the files are what they were.
+#[test]
+fn the_rest_of_a_settings_file_stays_byte_for_byte() {
+    let json = |rest: &str| {
+        format!("\u{feff}{{\r\n\t\"z\": 1.50,\r\n\t\"a\": \"\\u00e9\"{rest}\r\n}}\r\n")
+    };
+    let stop = ",\r\n\t\"hooks\": {\"Stop\": [ {\"hooks\": [{\"type\": \"command\",  \"command\": \"mine\"}]} ]}";
+    let version = ",\r\n\t\"version\": 1,\r\n\t\"permissions\": {\"allow\": [ \"Shell(ls)\" ]}";
+    let toml = "\u{feff}# mine\r\nmodel = \"m\" # é\r\n\r\n[mcp_servers.other]\r\ncommand = 'x'\r\n\r\n[permission]\r\nallow = [ \"Bash(ls)\" ]\r\n";
+    let files = [
+        (".claude/settings.json", json(stop)),
+        (".claude.json", json("")),
+        (".codex/hooks.json", json(stop)),
+        (".cursor/hooks.json", json(version)),
+        (
+            ".cursor/mcp.json",
+            json(",\r\n\t\"mcpServers\": {\"o\": {\"url\": \"x\"}}"),
+        ),
+        (".cursor/cli-config.json", json(version)),
+        (".codex/config.toml", toml.to_string()),
+        (".grok/config.toml", toml.to_string()),
+        (OC_JSON, json("")),
+    ];
+    let home = all_agents();
+    let h = home.path();
+    for (rel, text) in &files {
+        put(h, rel, text);
+    }
+    let r = setup_windows(h, WIN, false);
+    assert!(r.agents.iter().all(AgentReport::connected), "{r:?}");
+    for (rel, text) in &files {
+        let now = get(h, rel);
+        assert_ne!(&now, text, "{rel}");
+        assert_eq!(now.matches('\u{feff}').count(), 1, "{rel}");
+        assert!(now.starts_with('\u{feff}'), "{rel}");
+        assert_eq!(
+            now.matches('\n').count(),
+            now.matches("\r\n").count(),
+            "{rel}: {now:?}"
+        );
+        assert_eq!(&get(h, &format!("{rel}.lightbulb-backup")), text, "{rel}");
+    }
+    for (agent, dot) in AGENTS {
+        assert!(
+            matches!(status(h, agent, dot), State::Connected(_)),
+            "{agent}"
+        );
+    }
+    setup_windows(h, WIN, true);
+    for (rel, text) in &files {
+        assert_eq!(&get(h, rel), text, "{rel}");
+    }
+}
+
+/// Nothing is written over a file setup cannot read: broken JSON or TOML, JSON with comments, or
+/// UTF-16 (what `>` writes in Windows PowerShell).
+#[test]
+fn a_file_that_does_not_parse_is_left_as_it_is() {
+    let utf16: Vec<u8> = "\u{feff}{}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for bytes in [b"{not json".to_vec(), b"{\r\n// a\r\n}".to_vec(), utf16] {
+        let home = all_agents();
+        let h = home.path();
+        let files = [
+            ".claude/settings.json",
+            ".codex/hooks.json",
+            ".cursor/hooks.json",
+            ".grok/config.toml",
+            OC_JSON,
+        ];
+        for rel in files {
+            fs::write(h.join(rel), &bytes).unwrap();
+        }
+        let r = setup_windows(h, WIN, false);
+        for a in &r.agents {
+            assert!(matches!(a.state, State::Failed { .. }), "{a:?}");
+        }
+        for rel in files {
+            assert_eq!(fs::read(h.join(rel)).unwrap(), bytes, "{rel}");
+        }
+    }
+}
+
+#[test]
+fn opencode_advice_on_windows_names_no_unix_command() {
+    let text = summary_as(&["OpenCode"], "lightbulb", true);
+    assert!(
+        text.contains("close OpenCode and open it again.\n") && !text.contains("pkill"),
+        "{text}"
+    );
+    assert!(!summary_as(&["Codex"], "lightbulb", true).contains("OpenCode"));
 }

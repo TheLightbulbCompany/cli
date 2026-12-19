@@ -1,7 +1,8 @@
-//! The dialog queue against a fake `osascript`. Multi-threaded: `until` blocks its thread.
+//! The dialog queue against a fake of the program that shows them. Multi-threaded: `until` blocks its thread.
+
 mod common;
 
-use common::{script, until};
+use common::{fake_dialog, until};
 use lightbulb::dialog::{args, Queue};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,13 +10,14 @@ use std::time::Duration;
 /// Notes its dialog's title in `started`, then answers Allow once `<title>.answer` exists.
 fn fake(dir: &Path) -> PathBuf {
     let d = dir.display();
-    script(
+    fake_dialog(
         dir,
         &format!(
             "while [ \"$1\" != -- ]; do shift; done\nt=$2\necho \"$t\" >>{d}/started\n\
              while [ ! -e {d}/$t.answer ]; do sleep 0.02; done\n\
              echo 'button returned:Allow, gave up:false'"
         ),
+        &[],
     )
 }
 
@@ -65,4 +67,34 @@ async fn a_failed_dialog_answers_none() {
     let (q, mut rx) = Queue::new("/nonexistent/osascript".into());
     q.show("1", args("a", "x", &["Allow"]));
     assert_eq!(rx.recv().await.unwrap(), ("1".into(), None));
+}
+
+/// The whole way on Windows, the real dialog for a moment: a title made to look like a command is
+/// the window's title, to the letter, and closing the window is the first button.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn text_is_never_a_command() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    let title = "\"& calc";
+    let (q, mut rx) = Queue::new(common::EXE.into());
+    q.show(
+        "1",
+        args(title, "a\nb %PATH% \" & calc", &["Decline", "Allow"]),
+    );
+    let name: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mut shown = false;
+    until(10, "the dialog shows, and goes when it is closed", || {
+        // SAFETY: no class, and a NUL-terminated title; then a message without pointers.
+        let there = unsafe {
+            let w = FindWindowW(std::ptr::null(), name.as_ptr());
+            !w.is_null() && PostMessageW(w, WM_CLOSE, 0, 0) != 0
+        };
+        shown |= there;
+        shown && !there
+    });
+    let answer = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+    assert_eq!(
+        answer.expect("an answer").unwrap(),
+        ("1".into(), Some("Decline".into()))
+    );
 }

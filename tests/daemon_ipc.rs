@@ -1,18 +1,18 @@
+use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
+use lightbulb::os::proc::{exists as alive, lock_holder};
 use lightbulb::{daemon, paths};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 
 /// Long enough for a first start on a busy machine.
 const WAIT: Duration = Duration::from_secs(15);
 
-async fn connect(dir: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
+async fn connect(dir: &Path) -> (Lines<BufReader<ReadHalf>>, WriteHalf) {
     for _ in 0..50 {
-        if let Ok(s) = UnixStream::connect(dir.join(paths::SOCKET)).await {
-            let (r, w) = s.into_split();
+        if let Ok(s) = ipc::connect(&dir.join(paths::SOCKET)).await {
+            let (r, w) = ipc::split(s);
             return (BufReader::new(r).lines(), w);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -20,11 +20,7 @@ async fn connect(dir: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf
     panic!("daemon socket never came up");
 }
 
-async fn call(
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
-    w: &mut OwnedWriteHalf,
-    req: Value,
-) -> Value {
+async fn call(lines: &mut Lines<BufReader<ReadHalf>>, w: &mut WriteHalf, req: Value) -> Value {
     w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
 }
@@ -110,15 +106,7 @@ async fn two_ensure_running_calls_leave_one_daemon() {
         c.await.unwrap();
     }
 
-    let pid = std::fs::read_to_string(dir.path().join("daemon.lock")).unwrap();
-    let pid: u32 = pid.trim().parse().expect("one pid in daemon.lock");
-    let alive = |pid: u32| {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .unwrap()
-            .success()
-    };
+    let pid = lock_holder(dir.path()).expect("one pid beside the lock");
     assert!(alive(pid));
 
     let (mut lines, mut w) = connect(dir.path()).await;
@@ -166,7 +154,10 @@ async fn ensure_running_right_after_shutdown_starts_a_new_daemon() {
 #[test]
 fn a_direct_start_waits_as_long_as_its_caller_says() {
     let dir = tempfile::tempdir().unwrap();
-    let never_up = Path::new("/usr/bin/false");
+    let never_up = Path::new(match cfg!(windows) {
+        true => r"C:\Windows\System32\where.exe",
+        false => "/usr/bin/false",
+    });
     let e = daemon::ensure_running_at(never_up, dir.path(), Duration::from_secs(1)).unwrap_err();
     assert_eq!(e.to_string(), "daemon did not start within 1 s");
 }
@@ -206,13 +197,6 @@ async fn a_lock_loser_waits_and_takes_over() {
             .unwrap()
     };
     let mut daemons = [start(), start()];
-    let holder = |dir: &Path| -> u32 {
-        std::fs::read_to_string(dir.join("daemon.lock"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    };
     let (mut lines, mut w) = connect(dir.path()).await;
     assert_eq!(
         call(&mut lines, &mut w, json!({"id": 1, "op": "ping"})).await["ok"],
@@ -222,7 +206,7 @@ async fn a_lock_loser_waits_and_takes_over() {
     for d in &mut daemons {
         assert!(d.try_wait().unwrap().is_none(), "both daemons stay alive");
     }
-    let first = holder(dir.path());
+    let first = lock_holder(dir.path()).unwrap();
     let (winner, loser) = if daemons[0].id() == first {
         (0, 1)
     } else {
@@ -235,7 +219,9 @@ async fn a_lock_loser_waits_and_takes_over() {
     // The waiting one takes the lock and serves.
     let mut served = false;
     for _ in 0..50 {
-        if holder(dir.path()) == daemons[loser].id() && dir.path().join(paths::SOCKET).exists() {
+        if lock_holder(dir.path()) == Some(daemons[loser].id())
+            && dir.path().join(paths::SOCKET).exists()
+        {
             served = true;
             break;
         }
@@ -245,4 +231,36 @@ async fn a_lock_loser_waits_and_takes_over() {
     let (mut lines, mut w) = connect(dir.path()).await;
     call(&mut lines, &mut w, json!({"id": 3, "op": "shutdown"})).await;
     daemons[loser].wait().unwrap();
+}
+
+/// Callers at once each start a daemon, and one gets the lock: the others are killed, not left
+/// waiting to take over when it stops.
+#[tokio::test]
+async fn the_losers_callers_started_do_not_take_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_lightbulb"));
+    let calls = (0..4).map(|_| {
+        let d = dir.path().to_path_buf();
+        tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT).unwrap())
+    });
+    for c in calls.collect::<Vec<_>>() {
+        c.await.unwrap();
+    }
+    let pid = lock_holder(dir.path()).unwrap();
+    let (mut lines, mut w) = connect(dir.path()).await;
+    let r = call(&mut lines, &mut w, json!({"id": 1, "op": "shutdown"})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..50 {
+        if !alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        lock_holder(dir.path()),
+        Some(pid),
+        "another one took the lock"
+    );
+    assert!(!dir.path().join(paths::SOCKET).exists());
 }

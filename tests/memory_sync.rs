@@ -409,7 +409,7 @@ async fn instance_sync_off_blocks_memory_but_keeps_mail() {
     });
     a.ask(json!({"id": 1, "op": "shutdown"}));
     until(10, "A stops before profile switch", || {
-        std::os::unix::net::UnixStream::connect(a.state.path().join("sock")).is_err()
+        common::connect(&a).is_err()
     });
     a.daemon(false, "memory_sync = false", &[common::peers(&[&b])]);
     until(10, "off instance reconnects", || {

@@ -6,7 +6,6 @@
 use lightbulb::{os, paths};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -56,7 +55,7 @@ impl Net {
         };
         // 20 s: a cold start right after a rebuild can take a while.
         for _ in 0..200 {
-            if UnixStream::connect(net.dir.path().join(paths::SOCKET)).is_ok() {
+            if os::ipc::connect_blocking(&net.dir.path().join(paths::SOCKET)).is_ok() {
                 return net;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -66,6 +65,7 @@ impl Net {
 
     /// `call` from a process reparented to launchd, so no agent is above it (a person's
     /// terminal), for the ops only a person may ask.
+    #[cfg(unix)]
     fn person(&self, req: Value) -> Value {
         let out = tempfile::tempdir().unwrap();
         let script = r#"( printf '%s\n' "$REQ" | /usr/bin/perl -MIO::Socket::UNIX -e 'my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die $!; print $s scalar <STDIN>; print scalar <$s>;' "$SOCK" >"$D/out.tmp"; mv "$D/out.tmp" "$D/out" ) &"#;
@@ -86,8 +86,14 @@ impl Net {
         panic!("no answer from the daemon");
     }
 
+    // ponytail: the Windows suite runs on CI only, where no agent is above it
+    #[cfg(windows)]
+    fn person(&self, req: Value) -> Value {
+        self.call(req)
+    }
+
     fn call(&self, req: Value) -> Value {
-        let mut s = UnixStream::connect(self.dir.path().join(paths::SOCKET)).unwrap();
+        let mut s = os::ipc::connect_blocking(&self.dir.path().join(paths::SOCKET)).unwrap();
         s.write_all(format!("{req}\n").as_bytes()).unwrap();
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).unwrap();
@@ -205,7 +211,7 @@ impl Net {
 
 impl Drop for Net {
     fn drop(&mut self) {
-        let sent = UnixStream::connect(self.dir.path().join(paths::SOCKET))
+        let sent = os::ipc::connect_blocking(&self.dir.path().join(paths::SOCKET))
             .and_then(|mut s| s.write_all(b"{\"id\":0,\"op\":\"shutdown\"}\n"));
         // Never an unbounded wait: a daemon that did not hear it (one that had not come up when
         // the test panicked) would hang the whole suite.
@@ -656,9 +662,18 @@ fn register_refuses_a_bad_conversation_id() {
 /// Another live process for a session to belong to; killed on drop.
 struct Other(Child, os::Process);
 
+/// A process that only waits: `exe`, a copy of our program, for the input that never comes.
+fn waiting(exe: &std::path::Path) -> Child {
+    Command::new(exe)
+        .args(["hook", "none", "stop"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
 impl Other {
     fn new() -> Other {
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let child = waiting(EXE.as_ref());
         let p = os::process(child.id()).unwrap();
         Other(child, p)
     }
@@ -811,19 +826,35 @@ fn claude_start_as(net: &Net, caller: &os::Process) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 
+/// `waiting`, as a copy of our program at `exe`.
+fn waiting_copy(exe: &std::path::Path) -> Child {
+    // Copied by a child `cp`, not by this process: on Linux a parallel test's fork inherits any
+    // write fd we hold until it execs, and exec of a file open for writing fails (ETXTBSY).
+    #[cfg(unix)]
+    assert!(Command::new("/bin/cp")
+        .arg(EXE)
+        .arg(exe)
+        .status()
+        .unwrap()
+        .success());
+    #[cfg(windows)]
+    std::fs::copy(EXE, exe).unwrap();
+    waiting(exe)
+}
+
 #[test]
 fn a_claude_hook_fired_by_cursor_registers_nothing() {
     let net = Net::new();
     let key = net.key("claude", C1);
-    // A process at Cursor's app path (a copy of `sleep`) ran the Claude hook: nothing.
+    // A process at Cursor's app path ran the Claude hook: nothing.
     let app = tempfile::tempdir().unwrap();
-    let exe = app.path().join("Cursor.app/Contents/MacOS/Cursor");
+    let exe = app.path().join(if cfg!(windows) {
+        "cursor/Cursor.exe"
+    } else {
+        "Cursor.app/Contents/MacOS/Cursor"
+    });
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    // Copied by a child `cp`, not by this process: on Linux a parallel test's fork inherits any
-    // write fd we hold until it execs, and exec of a file open for writing fails (ETXTBSY).
-    let cp = Command::new("/bin/cp").arg("/bin/sleep").arg(&exe).status();
-    assert!(cp.unwrap().success());
-    let mut cursor = Command::new(&exe).arg("30").spawn().unwrap();
+    let mut cursor = waiting_copy(&exe);
     let p = os::process(cursor.id()).unwrap();
     let err = claude_start_as(&net, &p);
     assert!(err.contains("fired by Cursor"), "{err}");
@@ -1255,6 +1286,8 @@ fn claude_step(net: &Net, event: &str, extra: Value, cwd: &std::path::Path) -> S
     payload["session_id"] = json!(A);
     payload["cwd"] = json!(cwd);
     let out = net.hook_raw("claude", event, payload.to_string().as_bytes(), Some(&me));
+    // Shown when the test fails: an answer not waited for is named here.
+    eprintln!("{event}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -1473,7 +1506,7 @@ fn a_claude_p_run_is_identified_listed_nowhere_and_gone_when_it_ends() {
 /// A daemon that never came up cannot hear `shutdown`: dropping its `Net` must not wait for it.
 #[test]
 fn dropping_a_net_whose_daemon_never_came_up_does_not_hang() {
-    let daemon = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let daemon = waiting(EXE.as_ref());
     let pid = daemon.id();
     let net = Net {
         dir: tempfile::tempdir().unwrap(),
@@ -1484,4 +1517,208 @@ fn dropping_a_net_whose_daemon_never_came_up_does_not_hang() {
     drop(net);
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert!(os::process(pid).is_err(), "killed");
+}
+
+/// PowerShell can put a byte-order mark before what it pipes in, 5.1 even two, and ends it with
+/// CR LF. The turn is recorded all the same; UTF-16 is no payload: nothing, and still exit 0.
+#[test]
+fn a_byte_order_mark_is_skipped() {
+    let net = Net::new();
+    let me = os::process(std::process::id()).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mark = "\u{feff}";
+    for (n, before) in ["", mark, "\u{feff}\u{feff}"].into_iter().enumerate() {
+        let conv = format!("mark-{n}");
+        codex_started(&net, &conv, cwd.path());
+        let payload = json!({"session_id": conv, "cwd": cwd.path(),
+            "hook_event_name": "UserPromptSubmit", "prompt": "caf? ol?"});
+        let sent = format!("{before}{payload}\r\n");
+        net.hook_raw("codex", "user-prompt-submit", sent.as_bytes(), Some(&me));
+        let s = net.session(&net.key("codex", &conv)).expect("registered");
+        assert_eq!(s["status"], "live");
+        wait_for_turn(&net, &format!("codex:{conv}"), "caf? ol?");
+    }
+    let utf16 = format!("{mark}{}", json!({"session_id": "wide", "cwd": "/"}));
+    let utf16: Vec<u8> = utf16.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(utf16[..2], [0xff, 0xfe]);
+    net.hook_raw("codex", "user-prompt-submit", &utf16, Some(&me));
+    assert!(net.session(&net.key("codex", "wide")).is_none());
+}
+
+/// Starts the Codex session `conv`: a turn is kept only for a session capture knows.
+fn codex_started(net: &Net, conv: &str, cwd: &std::path::Path) {
+    let start = json!({"session_id": conv, "cwd": cwd, "hook_event_name": "SessionStart"});
+    assert_eq!(agent_hook(net, "codex", "session-start", start), "");
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// Waits until the capture of session `id` holds one turn, `text`.
+fn wait_for_turn(net: &Net, id: &str, text: &str) {
+    let db = lightbulb::store::Store::open(&net.dir.path().join("state.db")).unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let turns = lightbulb::capture::turns(&db, id).unwrap();
+        if let [turn] = &turns[..] {
+            assert_eq!(turn.text, text, "{id}");
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{id}: {} turns",
+            turns.len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The hook line for Codex, Cursor and Grok, run the ways those tools run it (their sources,
+/// and Cursor's own error text), from a folder with a space, an accent and an apostrophe. The
+/// prompt holds what a shell that read the input would run.
+#[cfg(windows)]
+#[test]
+fn every_shell_runs_the_hook() {
+    use std::os::windows::process::CommandExt;
+    const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+    let net = Net::new();
+    let me = os::process(std::process::id()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Ana María O'Neil");
+    std::fs::create_dir(&folder).unwrap();
+    let exe = folder.join("lightbulb.exe");
+    std::fs::copy(EXE, &exe).unwrap();
+    let ran = folder.join("RAN");
+    let payload_file = folder.join("payload.json");
+    let line = os::hook_line(exe.to_str().unwrap(), "hook codex user-prompt-submit").unwrap();
+    let cursor = format!(
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; Get-Content -LiteralPath '{}' -Raw | & {{ $input | {line} }}",
+        payload_file.display().to_string().replace('\'', "''")
+    );
+    let exits = format!(
+        "{line}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1"
+    );
+    let powershell = |exe: &str, line: &str| {
+        let mut c = Command::new(exe);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", line]);
+        c
+    };
+    let bash = |set: &[&str]| {
+        let mut c = Command::new(BASH);
+        c.args(["-c", &line]);
+        for name in ["MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL"] {
+            c.env_remove(name);
+        }
+        for name in set {
+            c.env(
+                name,
+                if *name == "MSYS_NO_PATHCONV" {
+                    "1"
+                } else {
+                    "*"
+                },
+            );
+        }
+        c
+    };
+    let mut as_is = Command::new("cmd.exe");
+    as_is.raw_arg(format!("/C {line}"));
+    let mut quoted = Command::new("cmd.exe");
+    quoted.arg("/C").raw_arg(format!("\"{line}\""));
+    let mut escaped = Command::new("cmd.exe");
+    escaped.args(["/C", &line]);
+    let ways = [
+        ("cmd", as_is),
+        ("cmd-codex", quoted),
+        ("cmd-grok", escaped),
+        ("powershell", powershell("powershell.exe", &line)),
+        ("powershell-codex", powershell("powershell.exe", &exits)),
+        ("powershell-cursor", powershell("powershell.exe", &cursor)),
+        ("pwsh", powershell("pwsh.exe", &line)),
+        ("pwsh-cursor", powershell("pwsh.exe", &cursor)),
+        ("bash", bash(&[])),
+        ("bash-nopathconv", bash(&["MSYS_NO_PATHCONV"])),
+        (
+            "bash-grok",
+            bash(&["MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL"]),
+        ),
+    ];
+    for (way, mut c) in ways {
+        let prompt = format!("say \" & echo x > \"{}\" & rem \"", ran.display());
+        let prompt = if way.ends_with("cursor") {
+            "plain".into()
+        } else {
+            prompt
+        };
+        let payload = json!({"session_id": way, "cwd": dir.path(),
+            "hook_event_name": "UserPromptSubmit", "prompt": prompt})
+        .to_string();
+        codex_started(&net, way, dir.path());
+        std::fs::write(&payload_file, &payload).unwrap();
+        let mut child = c
+            .creation_flags(0x0800_0000) // no console window, as these tools do
+            .env_remove("PSModulePath")
+            .env(paths::HOME_ENV, net.dir.path())
+            .env("LIGHTBULB_CONNECT_CLAUDE_HOME", net.claude.path())
+            .env(
+                "LIGHTBULB_CONNECT_HOOK_CALLER",
+                format!("{}:{}", me.pid, me.birth_micros),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{way}: {out:?}");
+        let status = net.session(&net.key("codex", way)).unwrap()["status"].clone();
+        assert_eq!(status, "live", "{way}: {out:?}");
+        wait_for_turn(&net, &format!("codex:{way}"), &prompt);
+        assert!(!ran.exists(), "{way}: the input ran as a command");
+    }
+}
+
+/// What setup writes is what Codex itself trusts: asked through its app server, in a home of its
+/// own, without a sign-in. Run it where `codex` is installed (`npm i -g @openai/codex`):
+/// `cargo test --test hooks -- --ignored codex_trusts`.
+#[ignore = "needs codex on PATH"]
+#[test]
+fn codex_trusts_the_hooks_setup_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    // Codex resolves the folder `CODEX_HOME` names, and its trust is by that path.
+    let home = os::resolve(dir.path()).unwrap();
+    let codex_home = home.join(".codex");
+    std::fs::create_dir(&codex_home).unwrap();
+    let report = lightbulb::setup::run(&home, EXE.as_ref(), None, false);
+    let codex = report.agents.iter().find(|a| a.name == "codex").unwrap();
+    assert!(codex.connected(), "{codex:?}");
+    let mut child = Command::new(if cfg!(windows) { "codex.cmd" } else { "codex" })
+        .arg("app-server")
+        .env("CODEX_HOME", &codex_home)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    for m in [
+        json!({"id": 1, "method": "initialize",
+            "params": {"clientInfo": {"name": "test", "version": "0"}}}),
+        json!({"method": "initialized"}),
+        json!({"id": 2, "method": "hooks/list", "params": {"cwds": [&home]}}),
+    ] {
+        writeln!(to, "{m}").unwrap();
+    }
+    let answer = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap())
+        .find(|v| v["id"] == 2);
+    let _ = child.kill();
+    let _ = child.wait();
+    let answer = answer.expect("codex answered");
+    let hooks = answer["result"]["data"][0]["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), lightbulb::hook::CODEX_EVENTS.len(), "{answer}");
+    for h in hooks {
+        assert_eq!(h["trustStatus"], "trusted", "{h}");
+    }
 }

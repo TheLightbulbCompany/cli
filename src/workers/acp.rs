@@ -8,6 +8,7 @@ use super::driver::{
     Run,
 };
 use crate::frame;
+use crate::os::proc::Group;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -74,10 +75,10 @@ impl Driver for Acp {
         self.env.clone()
     }
 
-    fn run(self: Box<Self>, child: Child, first_prompt: String, relay: Relay) -> Run {
+    fn run(self: Box<Self>, child: Child, group: Group, first_prompt: String, relay: Relay) -> Run {
         let folder = self.folder.get().cloned().unwrap_or_default();
         let harness = self.harness;
-        Box::pin(converse(child, move |stdin, lines| {
+        Box::pin(converse(child, group, move |stdin, lines| {
             talk(stdin, lines, harness, folder, first_prompt, relay)
         }))
     }
@@ -380,16 +381,17 @@ if "error" in cfg:
         let log = d.path().join("log");
         let acp = Acp::new("python3".into(), "cursor", &["acp"]);
         assert_eq!(acp.argv(Path::new("/w/r1"), "s"), ["python3", "acp"]);
-        let child = tokio::process::Command::new("python3")
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut command = tokio::process::Command::new(python);
+        command
             .args(["-c", FAKE])
             .env("FAKE", fake.to_string())
             .env("LOG", &log)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        let (child, group) = Group::spawn(&mut command).unwrap();
         let (permission, asks) = mpsc::channel::<PermissionRequest>(8);
         let (session, named) = oneshot::channel();
         let person = tokio::spawn(person(asks));
@@ -397,7 +399,7 @@ if "error" in cfg:
             permission,
             session,
         };
-        let outcome = Box::new(acp).run(child, "hello".into(), relay).await;
+        let outcome = Box::new(acp).run(child, group, "hello".into(), relay).await;
         let log = std::fs::read_to_string(&log).unwrap_or_default();
         Ran {
             outcome,

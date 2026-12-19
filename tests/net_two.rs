@@ -6,9 +6,11 @@ use iroh::Endpoint;
 use lightbulb::identity::Identity;
 use lightbulb::net::frames::{self, Frame};
 use lightbulb::net::{ALPN, PROTOCOL};
+use lightbulb::os::proc::{exists, lock_holder};
 use lightbulb::roster::{self, Entry, Kind};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod common;
@@ -43,6 +45,20 @@ fn entries_of(pages: &[Frame]) -> Vec<Entry> {
             _ => vec![],
         })
         .collect()
+}
+
+/// Where the daemon of member `key` says, for the others on this computer, where it listens.
+fn loopback_file(key: &str) -> PathBuf {
+    lightbulb::os::same_computer_dir().unwrap().join(key)
+}
+
+fn assert_private(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+    }
+    assert!(lightbulb::os::files::is_private(file).unwrap());
 }
 
 fn heads(v: Value) -> Vec<String> {
@@ -395,6 +411,33 @@ async fn two_members_on_one_computer_find_each_other() {
     assert_eq!(lan == "blocked", log.contains("Local Network"), "{log}");
 }
 
+/// The loopback file alone is enough. The other member, played here, is announced nowhere else:
+/// not by mDNS, no knob, no relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_daemons_here_find_each_other_without_mdns() {
+    let (a, b) = (Env::new(), Env::new());
+    seed_pair(&a, &b);
+    let ib = b.identity();
+    let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(&ib.signing.to_bytes()))
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let port = ep.bound_sockets().into_iter().find(|s| s.is_ipv4());
+    let port = port.expect("an IPv4 socket").port();
+    let file = loopback_file(&ib.key);
+    std::fs::write(&file, format!("127.0.0.1:{port} {}", std::process::id())).unwrap();
+    a.daemon(true, "", &[]);
+    let dialed = tokio::time::timeout(Duration::from_secs(20), async {
+        ep.accept().await.unwrap().await.unwrap()
+    })
+    .await;
+    std::fs::remove_file(&file).unwrap();
+    let who = *dialed.expect("A dials within 20 s").remote_id().as_bytes();
+    assert_eq!(lightbulb::identity::key_of(&who), a.identity().key);
+}
+
 /// A removed member is told: its `team` says so, it is on its own network again, and mail it
 /// still had queued for the team is refused (`not_member`) at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -452,7 +495,6 @@ async fn removed_member_is_told() {
 /// restart; the file is private.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_addresses_are_forgotten() {
-    use std::os::unix::fs::MetadataExt;
     let (a, b) = (Env::new(), Env::new());
     seed_pair(&a, &b);
     common::start_pair(&a, &b, "", &[]);
@@ -461,43 +503,35 @@ async fn a_removed_members_addresses_are_forgotten() {
     until(10, "A keeps B's addresses", || {
         std::fs::read_to_string(&file).is_ok_and(|t| t.contains(&bob))
     });
-    assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    assert_private(&file);
     let o = a.detached(&[EXE, "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     let kept = std::fs::read_to_string(&file).unwrap();
     assert!(!kept.contains(&bob), "{kept}");
     a.ask(json!({"id": 1, "op": "shutdown"}));
-    until(10, "A stops", || {
-        std::os::unix::net::UnixStream::connect(a.state.path().join("sock")).is_err()
-    });
+    until(10, "A stops", || common::connect(&a).is_err());
     a.daemon(false, "", &[]);
     let kept = std::fs::read_to_string(&file).unwrap();
     assert!(!kept.contains(&bob), "{kept}");
 }
 
-/// The loopback file is private, names its daemon's pid, and goes when SIGTERM stops it.
+/// The loopback file is private, names its daemon's pid, and goes when SIGTERM stops it (on
+/// Windows, `shutdown`: there are no signals).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loopback_file_is_withdrawn_on_sigterm() {
-    use std::os::unix::fs::MetadataExt;
     let a = Env::new();
     a.daemon(true, "", &[]);
-    let uid = unsafe { libc::getuid() };
-    let file = std::path::PathBuf::from(format!("/tmp/lightbulb-{uid}")).join(a.identity().key);
-    let pid: i32 = std::fs::read_to_string(a.state.path().join("daemon.lock"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let file = loopback_file(&a.identity().key);
+    let pid = lock_holder(a.state.path()).unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
     assert_eq!(text, format!("127.0.0.1:{} {pid}", a.status()["port"]));
-    assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_private(&file);
+    #[cfg(unix)] // unix only: there are no signals on Windows
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    #[cfg(windows)]
+    a.ask(json!({"id": 1, "op": "shutdown"}));
     until(10, "the file is withdrawn", || !file.exists());
-    until(
-        10,
-        "the daemon exits",
-        || unsafe { libc::kill(pid, 0) } != 0,
-    );
+    until(10, "the daemon exits", || !exists(pid));
 }
 
 /// A removed member that dials in again is told only its removal: never a link minted (with
@@ -549,8 +583,7 @@ async fn removed_member_hears_its_removal_and_nothing_after() {
 async fn loopback_file_is_kept_fresh() {
     let a = Env::new();
     a.daemon(true, "", &[]);
-    let uid = unsafe { libc::getuid() };
-    let file = std::path::PathBuf::from(format!("/tmp/lightbulb-{uid}")).join(a.identity().key);
+    let file = loopback_file(&a.identity().key);
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     common::invite(&a, "reusable");
@@ -574,10 +607,9 @@ async fn a_restarted_computer_is_reached_at_once() {
         start_pair(&a, &b, "", &[]);
         // Past the time in which two dials can cross (`CROSSING`).
         std::thread::sleep(Duration::from_secs(11));
-        let lock = std::fs::read_to_string(b.state.path().join("daemon.lock")).unwrap();
-        let pid: i32 = lock.trim().parse().unwrap();
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-        until(5, "b is gone", || unsafe { libc::kill(pid, 0) } != 0);
+        let pid = lock_holder(b.state.path()).unwrap();
+        common::kill_9(pid);
+        until(5, "b is gone", || !exists(pid));
         b.daemon(false, "", &[peers(&[&a])]);
         until(10, "b is reached again", || {
             b.status()["peers"]["online"] == 1

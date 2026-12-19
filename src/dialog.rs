@@ -1,6 +1,7 @@
-//! The one way the daemon asks the person a question: an `osascript` dialog, one on screen at
-//! a time.
+//! The one way the daemon asks the person a question: an `osascript` dialog, or on Windows one of
+//! its own (`lightbulb ask-person`), one on screen at a time.
 
+use crate::os;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -11,36 +12,14 @@ use tokio::sync::{mpsc, oneshot, Notify};
 /// Where answers arrive: `(id, Option<button>)`.
 pub type Answers = mpsc::UnboundedReceiver<(String, Option<String>)>;
 
-/// `osascript` arguments for one dialog. The title, text and button names are only ever
-/// `argv` items after `--`, never AppleScript source. Callers put `Decline` first: it is the
-/// default button, so a stray Enter never allows. Unanswered, it gives up after 600 s.
-/// Callers pass 1-3 fixed button names, `Decline` first. Never `Cancel` (AppleScript treats it
-/// as a cancel and `osascript` exits -128), and never a name with a comma (`answer_of` splits
-/// on it).
+/// One dialog, as arguments for the program that shows it (`os::dialog_program`). The title, text
+/// and button names are only ever arguments after `--`, never source or a line that a shell reads.
+/// Callers put `Decline` first: it is the default button, so a stray Enter never allows.
+/// Unanswered, it gives up after 600 s. Callers pass 1-3 fixed button names. Never `Cancel`
+/// (AppleScript treats it as a cancel and `osascript` exits -128), and never a name with a comma
+/// (`answer_of` splits on it).
 pub fn args(title: &str, text: &str, buttons: &[&str]) -> Vec<String> {
-    let items: Vec<String> = (3..3 + buttons.len())
-        .map(|i| format!("item {i} of argv"))
-        .collect();
-    let show = format!(
-        "display dialog (item 2 of argv) with title (item 1 of argv) buttons {{{}}} \
-         default button 1 giving up after 600",
-        items.join(", ")
-    );
-    let mut a: Vec<String> = [
-        "-e",
-        "on run argv",
-        "-e",
-        &show,
-        "-e",
-        "end run",
-        "--",
-        title,
-        text,
-    ]
-    .map(String::from)
-    .into();
-    a.extend(buttons.iter().map(|b| b.to_string()));
-    a
+    os::dialog_args(title, text, buttons)
 }
 
 /// The dialog id of an agent's `team.join`: `show_next`, one at a time (`Daemon::joining`).
@@ -53,7 +32,7 @@ pub fn number(id: &str, prefix: char) -> Option<i64> {
     id.strip_prefix(prefix)?.parse().ok()
 }
 
-/// The button `osascript` printed, or `None` (gave up, or nothing we can read).
+/// The button the dialog's program printed, or `None` (gave up, or nothing we can read).
 fn answer_of(out: &str) -> Option<String> {
     if out.contains("gave up:true") {
         return None;
@@ -73,7 +52,7 @@ struct Inner {
     state: Mutex<State>,
     wake: Notify,
     answers: mpsc::UnboundedSender<(String, Option<String>)>,
-    /// `net::Knobs::dialog`: what every dialog answers in place of `osascript`.
+    /// `net::Knobs::dialog`: what every dialog answers without its program.
     knob: OnceLock<Option<String>>,
 }
 
@@ -85,8 +64,8 @@ struct State {
 }
 
 impl Queue {
-    /// Starts the queue's task; `program` is `osascript` (tests pass a fake). An empty program
-    /// (off macOS, `net::Knobs`) shows nothing, as `headless`: holds are answered with
+    /// Starts the queue's task; `program` is `os::dialog_program` (tests pass a fake). An empty
+    /// program (Linux) shows nothing, as `headless`: holds are answered with
     /// `lightbulb approve` or `decline`.
     pub fn new(program: PathBuf) -> (Queue, Answers) {
         let (answers, rx) = mpsc::unbounded_channel();
@@ -185,7 +164,9 @@ async fn run(inner: Arc<Inner>) {
             Some(k) => k.clone(),
             None if inner.program.as_os_str().is_empty() => None,
             None => {
-                let child = Command::new(&inner.program)
+                let mut child = Command::new(&inner.program);
+                os::proc::quiet(child.as_std_mut());
+                let child = child
                     .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -226,6 +207,7 @@ mod tests {
         assert!(a[i + 1..].contains(&t.to_string()));
     }
 
+    #[cfg(unix)] // unix only: it reads osascript's arguments; on Windows see the tests of `os::windows::dialog`
     #[test]
     fn decline_is_the_default_button() {
         let a = args("T", "x", &["Decline", "Allow"]);

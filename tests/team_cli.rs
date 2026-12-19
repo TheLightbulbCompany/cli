@@ -7,7 +7,6 @@ use lightbulb::roster::{self, Entry, Kind};
 use lightbulb::store::Store;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::process::Output;
 
 mod common;
@@ -48,7 +47,11 @@ impl Env {
 
     /// The binary with `args`, run by a person (`detached`).
     fn run(&self, args: &[&str]) -> Output {
-        self.detached(&[[EXE].as_slice(), args].concat(), "")
+        let o = self.detached(&[[EXE].as_slice(), args].concat(), "");
+        if !o.status.success() {
+            eprintln!("{args:?}: {}", err(&o)); // shown when the test fails
+        }
+        o
     }
 
     fn team_id(&self) -> String {
@@ -60,7 +63,7 @@ impl Env {
 
     /// Stops the daemon and waits until it has let go of its lock.
     fn stop(&self) {
-        let mut s = UnixStream::connect(self.state.path().join("sock")).unwrap();
+        let mut s = common::connect(self).unwrap();
         writeln!(s, r#"{{"id":1,"op":"shutdown"}}"#).unwrap();
         let _ = s.read_to_end(&mut vec![]);
         let lock = std::fs::File::open(self.state.path().join("daemon.lock")).unwrap();

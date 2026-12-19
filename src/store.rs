@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -389,6 +389,11 @@ fn add_schema_on_open(conn: &Connection) -> crate::Result<()> {
     Ok(())
 }
 
+/// A transaction that waits its turn to write (`busy_timeout`) and rolls back unless committed.
+fn begin(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
+
 pub struct Store {
     conn: Connection,
     /// The state dir the db is in: where memory looks for the embedding model.
@@ -402,23 +407,31 @@ impl Store {
         // A second connection (a test, a tool run beside the daemon) waits for the daemon's
         // write instead of failing with "database is locked".
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > MIGRATIONS.len() {
+        let version = || -> rusqlite::Result<usize> {
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        };
+        let found = version()?;
+        if found > MIGRATIONS.len() {
             return Err(format!(
-                "State is from a newer version (v{version}). Install a newer Lightbulb than {}.",
+                "State is from a newer version (v{found}). Install a newer Lightbulb than {}.",
                 env!("CARGO_PKG_VERSION")
             )
             .into());
         }
-        for (i, m) in MIGRATIONS.iter().enumerate().skip(version) {
-            // One transaction: `user_version` moves only once all of it ran; a failure rolls
-            // back when `tx` drops.
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(m)?;
-            tx.pragma_update(None, "user_version", i + 1)?;
+        if found < MIGRATIONS.len() {
+            // One transaction for all of it: a failure rolls back when `tx` drops, and a new db is
+            // one wait for the disk, not fifty, which on Windows outlasted a first start's 5 s.
+            let tx = begin(&conn)?;
+            // Asked again: another process may have done it while this one waited.
+            for (i, m) in MIGRATIONS.iter().enumerate().skip(version()?) {
+                tx.execute_batch(m)?;
+                tx.pragma_update(None, "user_version", i + 1)?;
+            }
+            add_schema_on_open(&tx)?;
             tx.commit()?;
+        } else {
+            add_schema_on_open(&conn)?;
         }
-        add_schema_on_open(&conn)?;
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         Ok(Store { conn, dir })
     }
@@ -436,14 +449,19 @@ impl Store {
         let to = tmp.to_str().ok_or("the snapshot path is not UTF-8")?;
         self.conn.execute("VACUUM INTO ?1", [to])?;
         // Mail bodies: the person's own, like the state dir.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp, path)?;
+        crate::os::files::make_private(&tmp)?;
+        crate::os::files::rename(&tmp, path)?;
         Ok(())
     }
 
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// One commit for every write until the `commit`: each commit waits for the disk, which on
+    /// Windows can take a tenth of a second.
+    pub(crate) fn begin(&self) -> rusqlite::Result<Transaction<'_>> {
+        begin(&self.conn)
     }
 
     /// Writes `s` as a live row (an ended one is live again). A new agent session's row gets the
@@ -1405,6 +1423,29 @@ mod tests {
         store.put_message(&message).unwrap();
         assert_eq!(store.message("m1").unwrap(), Some(message));
         assert_eq!(store.message("missing").unwrap(), None);
+    }
+
+    /// Each commit waits for the disk: fifty of them outlasted a first start on Windows.
+    #[test]
+    fn a_new_db_is_made_in_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(Store::open(&path).unwrap());
+        // The file's change counter: one more at each commit.
+        let header = std::fs::read(&path).unwrap();
+        assert_eq!(header[24..28], 1u32.to_be_bytes());
+    }
+
+    #[test]
+    fn many_at_once_make_one_new_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| Store::open(&path).map(drop).unwrap());
+            }
+        });
+        assert_eq!(user_version(&path), MIGRATIONS.len() as i64);
     }
 
     fn user_version(path: &Path) -> i64 {

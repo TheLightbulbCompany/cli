@@ -11,19 +11,27 @@
      `lightbulb-linux-arm64.tar.gz` and `lightbulb-linux-x86_64.tar.gz` (each with a `.sha256`) to
      that release; `install.sh` picks the asset by `uname`. Until both jobs end, a Linux install of
      `latest` fails with a 404 (curl names the missing asset). npm and Homebrew stay macOS-only.
+   - `windows` (x64 on `windows-2025`, arm64 on `windows-11-arm`) runs `scripts/package-windows.ps1`, which
+     builds with `crt-static`, zips `lightbulb.exe` and `lightbulbw.exe`, writes the `.sha256`, and fails if
+     the zip needs the Visual C++ runtime, has the wrong machine type, has a GUI program other than
+     `lightbulbw.exe`, or its `lightbulb.exe --version` differs from `Cargo.toml`. It uploads
+     `lightbulb-windows-x86_64.zip` and `lightbulb-windows-arm64.zip` (each with a `.sha256`); `install.ps1`
+     is uploaded by the macOS job. `windows.yml` runs the same script on every pull request and every push to
+     `main`, and keeps the zips as workflow artifacts, so never push a trial `v*` tag (it also publishes to npm and
+     Homebrew). npm and Homebrew stay macOS-only.
    - `publish-npm` sets `npm/package.json` (package `lightbulb-cli`) to the tag's version and runs
      `npm publish --provenance --access public` through npm trusted publishing (the package on
      npmjs.com trusts this repository's `release.yml` over OIDC); no npm token exists.
    - `bump-brew` rewrites `url`, `sha256` and the version in the test line (`lightbulb <x.y.z>`)
      of `Formula/lightbulb.rb` in `TheLightbulbCompany/homebrew-tap`, commits `lightbulb <x.y.z>`
      and pushes. Needs the `HOMEBREW_TAP_TOKEN` secret.
-4. Sign the checksums (Linux and WSL `lightbulb update` installs nothing without them; macOS
+4. Sign the checksums (Linux, WSL and Windows `lightbulb update` install nothing without them; macOS
    checks the codesign team instead). This is automatic: the Lightbulb monorepo's
    `sign-cli-release.yml` (run after every release on the self-hosted signing Mac) signs each
-   Linux asset's `.sha256` with the release key, checks each signature against the public key,
+   Linux and Windows asset's `.sha256` with the release key, checks each signature against the public key,
    and uploads `<asset>.sha256.sig`. Each `.sig` is the raw 64-byte Ed25519 signature over the
-   `.sha256` file's exact bytes (`openssl pkeyutl -sign -rawin`). Until it has run, a Linux
-   update refuses the release.
+   `.sha256` file's exact bytes (`openssl pkeyutl -sign -rawin`). Until it has run, a Linux or Windows
+   update refuses the release (an unsigned release is refused, not installed).
 5. The brew job passes with `HOMEBREW_TAP_TOKEN not set; skipping brew bump` in its log when its
    secret is missing; the npm job fails if the trusted publisher is not configured. Then do it by hand:
    - npm: `cd npm && npm version <x.y.z> --no-git-tag-version --allow-same-version && npm publish --access public`

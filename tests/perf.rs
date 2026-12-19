@@ -3,6 +3,7 @@
 //! sessions across them. Prints join time, directory refresh, message latency, resident memory
 //! and wall time. Ignored by default; run it alone:
 //! `cargo test --test perf -- --ignored --nocapture`.
+#![cfg(unix)] // unix only: it times the Mac and Linux builds, which a Windows runner cannot stand for
 
 mod common;
 
@@ -89,7 +90,7 @@ fn stats(v: &mut [f64]) -> (f64, f64, f64, f64) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a measurement, minutes long: run it alone"]
 fn twenty_computers_fifty_sessions() {
     let wall = Instant::now();
     let team = Team((0..N).map(|_| Env::new()).collect());

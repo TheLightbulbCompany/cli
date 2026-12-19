@@ -12,7 +12,10 @@ it adds two things:
 
 - **Hooks.** The agent runs `lightbulb` at five moments: session start, when you send a prompt,
   after each tool call, when a turn stops, and at session end. The hook command is
-  `'~/.lightbulb/connect/bin/lightbulb' hook <agent> <event>` (with your real home path).
+  `'~/.lightbulb/connect/bin/lightbulb' hook <agent> <event>` (with your real home path). On Windows
+  Claude Code gets the program and its arguments apart (`command` and `args`), and the others a line
+  that `cmd`, PowerShell and Git Bash all read alike; when the program's path allows no such line,
+  setup says so and leaves that agent alone.
   Hooks tell Lightbulb which sessions are open, and hand waiting messages to the agent.
 - **A tool server** (an MCP server) named `lightbulb`. Its command is
   `~/.lightbulb/connect/bin/lightbulb mcp`. It always gives the agent six network tools (`recall` and `remember` among them), and three more for assignments while network workers are on. The names, descriptions and schemas are `src/mcp/tools.json`; `lightbulb mcp --tools-json` prints it.
@@ -90,7 +93,7 @@ OpenCode has no command hooks, so setup adds a small plugin that runs them.
 
 OpenCode runs a background service (`opencode serve`) that outlives its windows and loads plugins
 only when it starts. After the first setup, stop it once (`pkill -f 'opencode.* serve'`) and open
-OpenCode again; until then OpenCode sessions do not appear and the tools answer `source_unidentified`.
+OpenCode again (on Windows close OpenCode and open it again); until then OpenCode sessions do not appear and the tools answer `source_unidentified`.
 
 | File | What setup adds |
 |---|---|
@@ -126,7 +129,8 @@ new turn, at once. If the session is idle, this starts a turn. This works for:
 
 - a Claude Code session that offers a messaging socket (Claude Code lists it in
   `~/.claude/sessions/<pid>.json`). Claude Code shows it as a message from
-  `@lightbulb-teammate`; the text inside names the real sender;
+  `@lightbulb-teammate`; the text inside names the real sender. Not on Windows yet: there a message
+  to Claude Code waits for the session's next step;
 - a Codex thread that Codex's shared app-server runs. Lightbulb queues the message as the
   thread's next turn with that Codex's own `codex queue` command. Other Codex threads are not
   pushed to.

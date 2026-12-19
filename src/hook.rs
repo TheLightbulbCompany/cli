@@ -8,11 +8,11 @@
 
 use crate::agents::caller::{self, CallerError};
 use crate::agents::cursor_grok;
-use crate::os::Process;
+use crate::os::{self, Process};
 use crate::{daemon, paths, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Debug builds only: `<pid>:<birth_micros>` stands in for the calling agent (tests).
@@ -160,11 +160,12 @@ pub fn output(h: &Hook, text: &str) -> Value {
 
 /// Runs one hook; `Ok(Some(stdout))` when there is something for the agent.
 pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
-    let payload: Value = serde_json::from_str(stdin)?;
+    // PowerShell puts a byte-order mark, sometimes two, before what it pipes into a program.
+    let payload: Value = serde_json::from_str(stdin.trim_start_matches('\u{feff}'))?;
     if agent == "opencode" && event == "ack" {
         return ack_opencode(&payload).map(|()| None);
     }
-    let Some(h) = normalize(agent, event, &payload) else {
+    let Some(mut h) = normalize(agent, event, &payload) else {
         return Ok(None);
     };
     // Cursor runs Claude's hooks too, and ours are installed for both: its own hooks own the
@@ -222,6 +223,11 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
         Event::UserPromptSubmit | Event::PostToolUse => ("busy", None),
         _ => ("idle", None),
     };
+    if os::WINDOWS {
+        // Never recorded under a folder we cannot name: it could be one the person turned off.
+        h.cwd = on_disk(&h.cwd, os::code_page())
+            .ok_or_else(|| format!("cannot tell which folder {} is", h.cwd))?;
+    }
     daemon::ensure_running()?;
     let mut conn = Conn::open()?;
     // Read here, in the agent's process, which has the folder access the person gave it: the
@@ -339,7 +345,61 @@ pub fn run(agent: &str, event: &str, stdin: &str) -> Result<Option<String>> {
     Ok(Some(out.to_string()))
 }
 
+/// The folder a Windows agent's `cwd` means. Cursor writes a root as `/c:/x`, and PowerShell,
+/// which hands it our input, can turn the accents of `María` into `?` or misread them (`MarÃ­a`):
+/// then it is the folder on disk that differs in nothing but those. `None` when there is none, or
+/// more than one, or when the system's `code_page` holds characters of two bytes: misread, one can
+/// take the plain letter after it along, and `客户单A` would pass for its neighbour `客户`. A real
+/// folder whose name is exactly the garbled text is taken as given.
+fn on_disk(cwd: &str, code_page: u32) -> Option<String> {
+    let cwd = match cwd.as_bytes() {
+        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => &cwd[1..],
+        _ => cwd,
+    };
+    if loose(cwd) == cwd || Path::new(cwd).exists() {
+        return Some(cwd.into());
+    }
+    // Japanese, Chinese (simplified), Korean, Chinese (traditional), Korean (Johab).
+    if matches!(code_page, 932 | 936 | 949 | 950 | 1361) {
+        return None;
+    }
+    let mut at = PathBuf::new();
+    for part in Path::new(cwd).components() {
+        let next = at.join(part);
+        if !matches!(part, Component::Normal(_)) || next.exists() {
+            at = next;
+            continue;
+        }
+        let want = loose(&part.as_os_str().to_string_lossy());
+        let mut fits = std::fs::read_dir(&at).ok()?.flatten().filter(|e| {
+            let name = loose(&e.file_name().to_string_lossy());
+            name == want && e.path().is_dir()
+        });
+        let one = fits.next()?;
+        if fits.next().is_some() {
+            return None;
+        }
+        at = one.path();
+    }
+    Some(at.to_string_lossy().into_owned())
+}
+
+/// `name` with each run of `?` and characters outside ASCII as one `*`, which no Windows name holds.
+fn loose(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii() && c != '?' {
+            out.push(c);
+        } else if !out.ends_with('*') {
+            out.push('*');
+        }
+    }
+    out
+}
+
 /// How long the hook waits for each capture write's answer: capture never slows the agent.
+/// Opening the connection is not in it: on Windows a service that stalls right then can hold that
+/// for up to 4 s (a free pipe, then its greeting).
 /// The daemon finishes a write it was not waited for.
 const CAPTURE_WAIT: Duration = Duration::from_millis(10);
 /// The one longer wait: a Stop's `capture.stop` that carries the session's `key` asks whether
@@ -353,7 +413,7 @@ fn capture(h: &Hook, payload: &Value, session: &Value) -> bool {
     // Debug builds only: capture's connection is a dead one, for tests of the failure path.
     #[cfg(debug_assertions)]
     let dead = std::env::var_os(CAPTURE_DOWN_ENV).and_then(|_| {
-        let (a, _b) = UnixStream::pair().ok()?;
+        let (a, _b) = os::ipc::pair().ok()?;
         Some(Conn {
             stream: BufReader::new(a),
             next: 1,
@@ -570,9 +630,7 @@ pub(crate) fn pinned_caller() -> Option<std::result::Result<Process, CallerError
                 pid,
                 birth_micros: birth.parse().map_err(bad)?,
                 // As the walk would see it, so what it is (`classify`) holds in tests too.
-                executable: crate::os::process(pid)
-                    .map(|p| p.executable)
-                    .unwrap_or_default(),
+                executable: os::process(pid).map(|p| p.executable).unwrap_or_default(),
             })
         })())
     }
@@ -580,7 +638,7 @@ pub(crate) fn pinned_caller() -> Option<std::result::Result<Process, CallerError
 
 /// One blocking connection to the daemon.
 pub(crate) struct Conn {
-    stream: BufReader<UnixStream>,
+    stream: BufReader<os::ipc::Blocking>,
     next: u64,
 }
 
@@ -591,7 +649,7 @@ impl Conn {
     }
 
     pub(crate) fn open() -> Result<Conn> {
-        let stream = UnixStream::connect(paths::socket())?;
+        let stream = os::ipc::connect_blocking(&paths::socket())?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         Ok(Conn {
             stream: BufReader::new(stream),
@@ -629,8 +687,9 @@ impl Conn {
 /// What a person is told when the daemon does not answer within `waited`.
 fn no_answer(waited: Duration) -> String {
     format!(
-        "The background service did not answer in {} s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.",
-        waited.as_secs()
+        "The background service did not answer in {} s. {}",
+        waited.as_secs(),
+        os::words::NO_ANSWER_HINT
     )
 }
 
@@ -639,14 +698,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_a_person_is_told_when_the_service_is_silent() {
+        let said = no_answer(Duration::from_secs(1));
+        if cfg!(windows) {
+            assert_eq!(
+                said,
+                "The background service did not answer in 1 s. Try again."
+            );
+        } else {
+            assert_eq!(said, "The background service did not answer in 1 s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.");
+        }
+    }
+
+    #[test]
     fn a_daemon_that_does_not_answer_is_a_sentence() {
-        let (a, _b) = UnixStream::pair().unwrap();
+        let (a, _b) = os::ipc::pair().unwrap();
         let mut conn = Conn {
             stream: BufReader::new(a),
             next: 1,
         };
         conn.wait_up_to(Duration::from_secs(1)).unwrap();
         let e = conn.call("ping", json!({})).unwrap_err().to_string();
+        if os::WINDOWS {
+            let want = "The background service did not answer in 1 s. Try again.";
+            return assert_eq!(e, want);
+        }
         assert_eq!(e, "The background service did not answer in 1 s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.");
     }
 
@@ -656,7 +732,7 @@ mod tests {
             .into_iter()
             .filter(|e| *e != Event::UserPromptSubmit && !e.waits())
         {
-            let (a, b) = UnixStream::pair().unwrap();
+            let (a, b) = os::ipc::pair().unwrap();
             drop(b);
             let mut conn = Conn {
                 stream: BufReader::new(a),
@@ -677,7 +753,7 @@ mod tests {
 
     #[test]
     fn a_huge_tool_input_is_cut_before_it_is_sent() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = os::ipc::pair().unwrap();
         let sent = std::thread::spawn(move || {
             let mut line = String::new();
             BufReader::new(&b).read_line(&mut line).unwrap();
@@ -707,7 +783,7 @@ mod tests {
 
     #[test]
     fn a_daemon_slow_to_answer_capture_is_not_waited_for() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = os::ipc::pair().unwrap();
         // The daemon reads the write and answers it 500 ms later.
         let held = std::thread::spawn(move || {
             let mut line = String::new();
@@ -734,6 +810,53 @@ mod tests {
         let took = t.elapsed();
         assert!(took < Duration::from_millis(100), "{took:?}");
         assert!(held.join().unwrap().contains("capture.session_start"));
+    }
+
+    #[test]
+    fn a_folder_whose_accents_were_lost_is_found_again() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_str().unwrap();
+        for dir in ["Ana María/código", "Ana Mario", "Zoë", "Zoé"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+        }
+        let found = |p: &str| on_disk(&format!("{root}/{p}"), 1252).map(PathBuf::from);
+        let want = Some(d.path().join("Ana María").join("código"));
+        for lost in [
+            "Ana María/código",
+            "Ana Mar?a/c?digo",
+            "Ana Mar??a/c??digo",
+            "Ana MarÃ\u{ad}a/cÃ³digo",
+        ] {
+            assert_eq!(found(lost), want, "{lost}");
+        }
+        // Two fit, or none: no guess.
+        assert_eq!(found("Zo?"), None);
+        assert_eq!(found("Ana Mar?a/n?"), None);
+        // With nothing lost the folder need not be there.
+        assert_eq!(found("gone"), Some(d.path().join("gone")));
+        for page in [1252, 936] {
+            let found = on_disk("/c:/Users/a b", page);
+            assert_eq!(found.as_deref(), Some("c:/Users/a b"));
+            assert_eq!(on_disk("", page).as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn a_garbled_folder_is_not_guessed_on_a_two_byte_code_page() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["客户单A", "客户"] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        let at = |name: &str| d.path().join(name).to_string_lossy().into_owned();
+        // `客户单A` misread as 936: its last byte went with the `A`, and it looks like `客户`.
+        let misread = at("瀹㈡埛鍗旳");
+        assert_eq!(on_disk(&misread, 1252), Some(at("客户")));
+        for page in [932, 936, 949, 950, 1361] {
+            assert_eq!(on_disk(&misread, page), None, "{page}");
+            assert_eq!(on_disk(&at("???A"), page), None, "{page}");
+            // Read right, it is itself.
+            assert_eq!(on_disk(&at("客户单A"), page), Some(at("客户单A")));
+        }
     }
 
     fn hook(provider: &'static str, event: Event) -> Hook {

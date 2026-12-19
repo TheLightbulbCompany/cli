@@ -16,7 +16,7 @@ fn store() -> (tempfile::TempDir, Store) {
     if let Some(home) = std::env::var_os(paths::HOME_ENV) {
         let model = std::path::Path::new(&home).join(paths::MODEL);
         if model.is_dir() {
-            std::os::unix::fs::symlink(model, dir.path().join(paths::MODEL)).unwrap();
+            common::link_dir(&model, &dir.path().join(paths::MODEL));
         }
     }
     let s = Store::open(&dir.path().join("state.db")).unwrap();

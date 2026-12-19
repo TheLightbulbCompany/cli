@@ -4,31 +4,48 @@
 //! OpenCode ones (`fake-opencode.py`, HTTP and SSE), A assigns work to `<B>/<harness>:new`. Real
 //! daemons; B's dialogs are a fake `osascript` the test clicks (`Pair::click`), or a fixed answer.
 
+use lightbulb::os::proc::{exists, lock_holder};
 use lightbulb::store::Worker;
 use lightbulb::workers::{self, Policy};
 use serde_json::{json, Value};
+use std::path::MAIN_SEPARATOR;
 use std::process::Command;
 
 mod common;
 
 use common::{dialog, now_s, peers, person, seed_pair, session, until, Env, EXE};
 
-const FAKE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/workers/fake-claude.py"
-);
-const FAKE_CODEX: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/workers/fake-codex.py"
-);
-const FAKE_ACP: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/workers/fake-acp.py"
-);
-const FAKE_OPENCODE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/workers/fake-opencode.py"
-);
+/// The fake harness `name`, as this system starts one: Windows runs no script as a program, so
+/// there it is the `.cmd` beside it.
+macro_rules! fake {
+    ($name:literal) => {
+        if cfg!(windows) {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/workers/",
+                $name,
+                ".cmd"
+            )
+        } else {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/workers/",
+                $name,
+                ".py"
+            )
+        }
+    };
+}
+const FAKE: &str = fake!("fake-claude");
+const FAKE_CODEX: &str = fake!("fake-codex");
+const FAKE_ACP: &str = fake!("fake-acp");
+const FAKE_OPENCODE: &str = fake!("fake-opencode");
+
+/// A daemon whose timers run every 3 s, not 60. The same knob is how long mail may wait unsent, in
+/// whole seconds: at 1 a result stored as the second turned expired before it was sent.
+fn timers() -> (&'static str, String) {
+    ("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "3".into())
+}
 
 /// How B is set up.
 #[derive(Default)]
@@ -66,13 +83,14 @@ struct Pair {
 /// `pids`, then waits for the test's click (`answer`), or to be killed (withdrawn).
 fn fake_osascript(dir: &std::path::Path) -> String {
     let d = dir.display();
-    let p = common::script(
+    let p = common::fake_dialog(
         dir,
         &format!(
             "printf '%s\\n' \"$@\" >{d}/args.$$\necho $$ >>{d}/pids\n\
              while ! mv {d}/answer {d}/answer.$$ 2>/dev/null; do sleep 0.05; done\n\
              echo \"button returned:$(cat {d}/answer.$$), gave up:false\""
         ),
+        &[],
     );
     p.display().to_string()
 }
@@ -152,7 +170,7 @@ fn hosted(script: Value, o: Opts) -> Pair {
     }
     env.extend(o.env);
     let config = format!(
-        "computer = \"mbp\"\nnetwork_workers = {}\nworkers_offer = \"{harness}\"\nworkers_folder = \"{}\"\n{}",
+        "computer = \"mbp\"\nnetwork_workers = {}\nworkers_offer = \"{harness}\"\nworkers_folder = '{}'\n{}",
         !o.flag_off,
         work.path().display(),
         o.config
@@ -290,8 +308,9 @@ impl Pair {
             .collect()
     }
 
+    /// B's `workers_folder`, with the separator that starts a worker's own part.
     fn folder(&self) -> String {
-        self.work.path().display().to_string()
+        format!("{}{MAIN_SEPARATOR}", self.work.path().display())
     }
 }
 
@@ -303,12 +322,25 @@ fn directory(e: &Env) -> Vec<Value> {
 
 /// Whether process `pid` is gone (or a zombie).
 fn gone(pid: u32) -> bool {
+    if cfg!(windows) {
+        return !exists(pid);
+    }
     let o = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .unwrap();
     let stat = String::from_utf8_lossy(&o.stdout);
     stat.trim().is_empty() || stat.trim().starts_with('Z')
+}
+
+/// What `workers show` says of the way back into `w`'s conversation.
+fn resume_line(w: &Worker, command: &str) -> String {
+    let folder = w.folder.display().to_string();
+    let line = match cfg!(windows) {
+        true => common::in_folder(&folder, command),
+        false => format!("cd {folder} && {command}"),
+    };
+    format!("Resume it: {line}\n")
 }
 
 fn bash(command: &str) -> Value {
@@ -337,7 +369,7 @@ fn row_3_allow_starts_a_worker_and_its_reply_is_the_result() {
     assert!(text.starts_with("prasiddha"), "{text}");
     assert!(
         text.contains(&format!(
-            "wants to start a Claude Code worker in {}/",
+            "wants to start a Claude Code worker in {}",
             p.folder()
         )),
         "{text}"
@@ -541,18 +573,17 @@ fn a_worker_killed_with_its_daemon_sends_a_failed_result_on_restart() {
     p.assign("as1", "take your time", 300);
     let w = running(&p, 1).remove(0);
     let pid = w.pid.unwrap();
-    let daemon = std::fs::read_to_string(p.b.state.path().join("daemon.lock")).unwrap();
-    let killed = Command::new("kill")
-        .args(["-9", daemon.trim()])
-        .status()
-        .unwrap();
-    assert!(killed.success(), "kill -9 the daemon");
-    // The worker may already have exited on its closed pipes; either way its group goes.
+    common::kill_9(lock_holder(p.b.state.path()).unwrap());
+    // On Windows the worker's job takes it with the daemon. Elsewhere it may already have exited
+    // on its closed pipes; either way its group goes.
     // SAFETY: a plain syscall on the worker's own process group (`spawn` made it leader). Not
     // `kill -9 -<pid>`: procps on Linux does not take that as a group.
-    unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(pid as i32, libc::SIGKILL)
+    };
     until(10, "B and its worker are gone", || {
-        gone(pid) && std::os::unix::net::UnixStream::connect(p.b.state.path().join("sock")).is_err()
+        gone(pid) && common::connect(&p.b).is_err()
     });
     // B comes back (`lan = ...` is written again by `daemon`) and dials A.
     let config = std::fs::read_to_string(p.b.state.path().join("config.toml")).unwrap();
@@ -588,14 +619,13 @@ fn a_worker_killed_with_its_daemon_sends_a_failed_result_on_restart() {
 
 #[test]
 fn row_6_deadline_stops_the_worker_and_an_unanswered_start_hold_expires() {
-    // Both timers (B: worker deadline, hold expiry; A: its assignments' deadlines) run every
-    // second.
+    // Both sides run `timers` (B: worker deadline, hold expiry; A: its assignments' deadlines).
     let p = hosted(
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..Opts::default()
         },
     );
@@ -701,12 +731,27 @@ fn row_12_no_bypass_flag_in_argv() {
     // The fake is found as a Claude Code would be, under `~/.local/bin`.
     let bin = dir.path().join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE, bin.join("claude")).unwrap();
+    let install = |fake: &str, name: &str| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fake, bin.join(name)).unwrap();
+        #[cfg(windows)]
+        std::fs::write(
+            bin.join(format!("{name}.cmd")),
+            format!("@call \"{fake}\" %*\r\n"),
+        )
+        .unwrap();
+    };
+    install(FAKE, "claude");
     let d = workers::driver_for("claude", knobs.knobs(), dir.path(), &store)
         .expect("a Claude Code driver")
         .expect("Claude Code found");
     let argv = d.argv(std::path::Path::new("/w/r1"), "s1");
-    assert_eq!(argv[0], bin.join("claude").display().to_string());
+    let name = if cfg!(windows) {
+        "claude.cmd"
+    } else {
+        "claude"
+    };
+    assert_eq!(std::path::Path::new(&argv[0]), bin.join(name));
     for flag in [
         "--dangerously-skip-permissions",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -752,7 +797,7 @@ fn row_12_no_bypass_flag_in_argv() {
         ("cursor", "cursor-agent", &["acp"][..]),
         ("grok", "grok", &["agent", "--no-leader", "stdio"]),
     ] {
-        std::os::unix::fs::symlink(FAKE_ACP, bin.join(name)).unwrap();
+        install(FAKE_ACP, name);
         let d = workers::driver_for(h, knobs.knobs(), dir.path(), &store)
             .expect("an ACP driver")
             .expect("found");
@@ -889,7 +934,7 @@ fn row_13_held_lists_both_worker_hold_kinds_and_an_agent_is_refused() {
     assert!(lines[1].starts_with("H3  worker  prasiddha"), "{lines:?}");
     assert!(
         lines[1].contains(&format!(
-            "wants to start a Claude Code worker in {}/",
+            "wants to start a Claude Code worker in {}",
             p.folder()
         )),
         "{lines:?}"
@@ -931,7 +976,7 @@ fn row_14_a_prompt_left_open_is_answered_later() {
         Opts {
             always: true,
             button: Some(""),
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
             ..Opts::default()
         },
     );
@@ -942,12 +987,12 @@ fn row_14_a_prompt_left_open_is_answered_later() {
             .as_array()
             .is_some_and(|h| h.len() == 1)
     });
-    // Older than `PERMISSION_S`, and the expiry timer (every second) has run since.
+    // Older than `PERMISSION_S`, and the expiry timer (`timers`) has run since.
     let c = rusqlite::Connection::open(p.b.state.path().join("state.db")).unwrap();
     let back = lightbulb::holds::PERMISSION_S + 60;
     c.execute("UPDATE holds SET created_at = created_at - ?1", [back])
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(std::time::Duration::from_secs(8));
     let h = lightbulb::holds::get(&p.b.store(), 1).unwrap().unwrap();
     assert!(h.is_open(), "{}", h.state);
     let r = person(
@@ -1109,19 +1154,9 @@ fn a_hook_register_keeps_the_workers_title() {
         (before.title.clone(), before.status.clone())
     );
     // The worker's own hook is below it; here the worker is gone, so anyone may register.
-    let pid = before.pid.unwrap().to_string();
-    assert!(Command::new("kill")
-        .args(["-KILL", &pid])
-        .status()
-        .unwrap()
-        .success());
-    until(10, "the worker's process is gone", || {
-        !Command::new("kill")
-            .args(["-0", &pid])
-            .status()
-            .unwrap()
-            .success()
-    });
+    let pid = before.pid.unwrap().try_into().unwrap();
+    common::kill_9(pid);
+    until(10, "the worker's process is gone", || !exists(pid));
     let r = register();
     assert_eq!(r["ok"], true, "{r}");
     let after = p.b.store().session(&w.session).unwrap().unwrap();
@@ -1347,7 +1382,7 @@ fn codex_row_3_allow_starts_a_codex_worker_whose_turn_is_the_result() {
     p.wait_state("as1", "held");
     let (_, text, buttons) = p.dialog(1);
     assert!(
-        text.contains(&format!("wants to start a Codex worker in {}/", p.folder())),
+        text.contains(&format!("wants to start a Codex worker in {}", p.folder())),
         "{text}"
     );
     assert_eq!(buttons, ["Decline", "Allow", "Always allow"]);
@@ -1408,10 +1443,7 @@ fn codex_row_3_allow_starts_a_codex_worker_whose_turn_is_the_result() {
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
-        shown.contains(&format!(
-            "Resume it: cd {} && codex resume {thread}",
-            w.folder.display()
-        )),
+        shown.contains(&resume_line(&w, &format!("codex resume {thread}"))),
         "{shown}"
     );
 }
@@ -1445,8 +1477,8 @@ fn codex_row_6_deadline_stops_it() {
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..codex()
         },
     );
@@ -1553,10 +1585,7 @@ fn acp_row_3_allow(h: &'static str, name: &str, resume: &str) {
     p.wait_state("as1", "held");
     let (_, text, buttons) = p.dialog(1);
     assert!(
-        text.contains(&format!(
-            "wants to start a {name} worker in {}/",
-            p.folder()
-        )),
+        text.contains(&format!("wants to start a {name} worker in {}", p.folder())),
         "{text}"
     );
     assert_eq!(buttons, ["Decline", "Allow", "Always allow"]);
@@ -1621,10 +1650,7 @@ fn acp_row_3_allow(h: &'static str, name: &str, resume: &str) {
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
-        shown.contains(&format!(
-            "Resume it: cd {} && {resume} {session}",
-            w.folder.display()
-        )),
+        shown.contains(&resume_line(&w, &format!("{resume} {session}"))),
         "{shown}"
     );
 }
@@ -1729,8 +1755,8 @@ fn acp_row_6_deadline(h: &'static str) {
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..acp(h)
         },
     );
@@ -1841,7 +1867,7 @@ fn acp_folder_bypass(h: &'static str, file: &str, text: &str) {
     assert_eq!(r["status"], "failed", "{r}");
     assert!(text.contains("run without approvals"), "{text}");
     assert!(
-        text.ends_with(&format!("{}/{file}", w.folder.display())),
+        text.ends_with(&w.folder.join(file).display().to_string()),
         "{text}"
     );
     assert!(w.folder.join(file).exists());
@@ -1926,7 +1952,7 @@ fn opencode_row_3_allow_starts_a_worker_whose_turn_is_the_result() {
     let (_, text, buttons) = p.dialog(1);
     assert!(
         text.contains(&format!(
-            "wants to start an OpenCode worker in {}/",
+            "wants to start an OpenCode worker in {}",
             p.folder()
         )),
         "{text}"
@@ -1992,10 +2018,7 @@ fn opencode_row_3_allow_starts_a_worker_whose_turn_is_the_result() {
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
-        shown.contains(&format!(
-            "Resume it: cd {} && opencode -s {session}",
-            w.folder.display()
-        )),
+        shown.contains(&resume_line(&w, &format!("opencode -s {session}"))),
         "{shown}"
     );
 }
@@ -2058,8 +2081,8 @@ fn opencode_row_6_deadline_stops_it() {
         json!([{"say": "half done"}, {"sleep": 60}, {"result": "late"}]),
         Opts {
             always: true,
-            env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
-            a_env: vec![("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S", "1".into())],
+            env: vec![timers()],
+            a_env: vec![timers()],
             ..opencode()
         },
     );

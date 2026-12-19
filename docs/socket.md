@@ -16,7 +16,9 @@ Every field, limit and error below is read from the code.
 
 ## Transport
 
-- A Unix socket at `~/.lightbulb/connect/sock`, or `$LIGHTBULB_CONNECT_HOME/sock`. Mode `0600`.
+- macOS and Linux: a Unix socket at `~/.lightbulb/connect/sock`, or `$LIGHTBULB_CONNECT_HOME/sock`.
+  Mode `0600`.
+- Windows: a named pipe, see [The pipe on Windows](#the-pipe-on-windows).
 - One JSON object per line, both ways.
 - Request: `{"id": <u64>, "op": "<op>", ...fields}`.
 - Answer: `{"id", "ok": true, ...fields}`, or `{"id", "ok": false, "error": "<code>", "reason"?: "<why>"}`. The `id` is yours, echoed back.
@@ -24,6 +26,51 @@ Every field, limit and error below is read from the code.
 - A call that waits (`inbox` with `wait_secs`) holds its connection, and so does a connection
   that did `subscribe` (events are written between answers). Open one connection for events, one
   for the long `inbox`, and one for everything else.
+
+### The pipe on Windows
+
+`%USERPROFILE%\.lightbulb\connect\sock`, or `%LIGHTBULB_CONNECT_HOME%\sock`, is a text file that only
+this Windows account can read. It holds two lines, with one `\n` between them and nothing after the
+second:
+
+1. the name of the pipe: `\\.\pipe\lightbulb-` and 32 digits of `0` to `9` and `a` to `f`;
+2. the proof: 32 such digits.
+
+Both are new at each start of the service. The service speaks first: on every connection its first
+line is exactly
+
+```
+{"event":"hello","proof":"<the proof>"}
+```
+
+It answers no request of yours and has no `id`. After it, lines, requests and answers are the same as
+on a Unix socket, but for closing (step 6). There is no such line on macOS and Linux.
+
+To connect from Node, every time:
+
+1. Read `sock`. No file: the service is not running.
+2. Check that the text has exactly the form above. Any other name could open a file or another
+   computer. If it has not, stop.
+3. `net.connect(name)`, and start a timer of 2 s for this step and the next together. Node's own wait
+   for a busy pipe is up to 30 s. `ENOENT`: the service is not running; it removes `sock` when it
+   stops, and leaves it behind when it crashes.
+4. Write nothing yet. Read up to the first `\n`, and compare that line with the one above, holding the
+   proof from `sock`. Another line, the end of the connection, or 2 s without a whole line: destroy the
+   connection, and take the service as not running.
+5. Write your requests. Keep what came after the first `\n`: it belongs to the next line.
+6. Do not call `end()` before you have read every answer you want. A Windows pipe cannot be closed
+   one way only: Node closes it whole about 50 ms after `end()`, and a later answer is lost.
+
+`tests/fixtures/pipe-client.mjs` does just this.
+
+Why the proof: only the account that runs the service can open its pipe. Another account, an
+administrator's included, gets error 5 (access denied), and so does every connection over the network,
+from the same computer too (`\\localhost\pipe\...`). But after a crash, another account could make a
+pipe of the old name. It cannot read `sock`, so it cannot greet with the proof, and a client that
+writes nothing before step 5 gives it nothing. Do not skip step 4: Node lets the other end of a pipe
+act as your account once it has read a byte from you, if that end may act for others at all, as
+Windows' services may. The `lightbulb` command checks the proof too, and that its own account owns the
+pipe.
 
 ### Errors
 
@@ -48,18 +95,45 @@ walks up its parents to pid 1. The caller is a person when no process on the way
 It fails closed: a lookup that fails, or a caller whose pid the system will not give, is not a
 person. The limit: a program an agent detached from itself (its parent is pid 1) counts as a person.
 
+On Windows there is no pid 1, and a process keeps the pid of a parent that has exited. There the
+walk ends, with nothing more to find, at a parent that
+
+- has exited, or whose pid now belongs to a process that started later than its child, or
+- may not be opened and runs in session 0, where Windows keeps its services.
+
+Two things are no person there, whoever started them:
+
+- a Git Bash (MSYS, Cygwin) program whose parent has exited, or is a service that may not be opened.
+  These programs replace one another as they start, so what is missing may have been below an agent.
+  Git Bash's own window is like that: a person there uses PowerShell.
+- anything started through WSL: by `wsl.exe`, `wslg.exe`, `wslhost.exe`, `wslrelay.exe`, the
+  `bash.exe` in System32, or a distribution's launcher from the Store.
+
+Any other failure is no person, as above: a parent that may not be opened in a person's own
+session, for one. So is a caller that has exited since it connected, even if another process holds its
+connection. The limit is the same: a program whose agent has exited, or that stands below any
+process that has, counts as a person.
+
 The Spark app process is a person: it has no agent above it. These executables are agents
 (`caller::classify`), found by file name or install path:
 
 - `claude`, `claude.exe`, anything under `/claude/versions/`
-- `codex`, anything under `/app-server-daemon/`
-- `cursor-agent`, and `node` under `/cursor-agent/`
-- `grok`, `grok-native`
-- `opencode`, `opencode.exe`
+- `codex`, `codex-command-runner`, `codex-app-server…`, `codex-exec-server…`,
+  `codex-code-mode…`, any name that starts with `codex-x86_64` or `codex-aarch64` (its
+  downloads, and what winget installs), anything under `/app-server-daemon/`
+- `cursor-agent`, and `node` under `/cursor-agent/` or `/cursor-cli/`
+- `grok`, `grok-native`, `grok-thin`, any name that starts with `grok-macos-`, `grok-linux-` or
+  `grok-windows-`, and `grok-` or `agent-host-` before a version (`grok-1.0.67`)
+- `opencode`, `opencode.exe`, `opencode2`, `opencode-pty`
 - `spark-agent`
 - `node` under `/claude-agent-sdk/` (the Agent SDK's bundled CLI)
 
-So Spark must run every shell command its brains start under an executable named `spark-agent`.
+On Windows the same names count with `.exe`, in any case (`CLAUDE.EXE`), and with anything after
+`.exe` (`claude.exe.old.1`, as a program that updates itself is renamed). `/` in the folders above
+stands for `\` too. Two more are agents there: `agent.exe` and `gork.exe` under `\.grok\bin\`.
+
+So Spark must run every shell command its brains start under an executable named `spark-agent`
+(`spark-agent.exe` on Windows).
 Its Claude brain's process is caught by the Agent SDK rule, and its Codex brain by the `codex`
 names. Check the real process names of both against `caller::classify` when they change.
 `op: "person"` answers `{person: true|false}` for the connection you ask on.
@@ -173,8 +247,11 @@ should be told `no_worker` instead.
   cancelled link can still work through the team founder's computer until the cancel reaches it.
 - `team.remove` ends a member's access, and with it the right to ask this team's Sparks. It mints a
   new link (`line`) because every live link ended.
-- `team.join` on macOS asks the person in a dialog when an agent runs it; a person (Spark) is not
-  asked.
+- `team.join` on macOS and Windows asks the person in a dialog when an agent runs it, with Don't join
+  (the default) and Join; a person (Spark) is not asked. The answer comes once the person has
+  pressed a button, up to 10 minutes later. Don't join, or closing the dialog, is `state: "refused"`
+  with `reason: "person_said_no"`; no answer in time, or no dialog (no screen, as over SSH), is
+  `reason: "needs_a_person"`. Either way nothing is joined and no other computer was asked.
 
 ### Sessions and directory
 
@@ -322,7 +399,8 @@ A message is taken just before the answer is written. So:
   does not expire a stored Spark request, and one queued for an offline computer still arrives up
   to a day later, long after its asker was told `timed_out` and may have asked again. This check is
   the only guard against doing the work twice.
-- Only a message that carried files has `files`.
+- Only a message that carried files has `files`. Use each file's `path`, never its `name`, to open
+  it ([Files](#files)).
 - A `result` whose files do not come is handed over without them (their `path` is null) at its
   ask's deadline, or 5 minutes after it arrived if that is later, or once a file came as other
   bytes three times.
@@ -371,7 +449,10 @@ still pending.
 - `files: [{path, name?}]`. `path` is absolute, a regular file (not a symlink, directory or FIFO).
   `name` is 1 to 255 bytes, has no `/`, does not start with `.`, and holds no control or invisible
   formatting characters; it defaults to the file's own name. A path that cannot be used is
-  `bad_request` with `reason: "bad_file"` and the `file`.
+  `bad_request` with `reason: "bad_file"` and the `file`; on Windows also `why`, a sentence to show.
+  There a file OneDrive keeps online is fetched first, and refused if it cannot be read whole. The
+  answer to the send waits for that, as long as OneDrive needs, so allow for it. After a timeout of
+  your own, ask `receipt`, or send again with the same `request_id`: it is never sent twice.
 - Only an `assign` or a `result` to a Spark may carry files. Any other kind or recipient is
   refused `unsupported`, and nothing is read.
 - Lightbulb copies each file when it is sent, so the original may change afterwards. If that
@@ -384,9 +465,16 @@ still pending.
 - The receiver keeps at most 2 GiB of files, and one member at most 1 GiB of that. A message of 10
   files of 100 MiB fits.
 - In the inbox record, `path` is under `files_to` when you gave it (the name made unique with
-  ` (2)`, ` (3)` if taken), else inside Lightbulb's state folder. Files are mode `0600`, marked as
-  downloaded (quarantined) on macOS when written to `files_to`, and never opened or run. A file
-  whose bytes are not here yet has `path: null`.
+  ` (2)`, ` (3)` if taken), else, or when it could not be written there, inside Lightbulb's state
+  folder. On Windows the name in `files_to` can also differ from the one sent: what Windows does
+  not allow in a name is replaced. Files are mode
+  `0600` (not on Windows, where they take the access of `files_to`), marked as downloaded on macOS
+  (quarantine) and Windows (Mark of the Web) when written to `files_to`, and never opened or run.
+- **Open a file by `path` only.** `name` is the sender's text, for showing. Never join it to a
+  folder: it may be `C:\...`, `a\..\..\x.bat`, `\\host\share\x` or `x.txt:evil.exe`.
+- `path: null` means the file's bytes are not on this computer. Say that the file did not arrive,
+  and do not look for it under `name`. The message is taken, so it does not come again with the
+  file: to get it, ask the sender to send it again.
 
 ## What Spark relies on
 

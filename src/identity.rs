@@ -1,8 +1,8 @@
 //! This computer's member identity: the Ed25519 key, and the signatures every signed object
 //! carries. On macOS the key is a Keychain item (`KEYCHAIN_SERVICE`); on Linux it is the 0600
-//! file `identity.key`.
+//! file `identity.key`; on Windows that file holds it sealed to the Windows account (`os::seal`).
 
-use crate::Result;
+use crate::{os, Result};
 use data_encoding::{Encoding, Specification, BASE64URL_NOPAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 #[cfg(target_os = "macos")]
@@ -30,8 +30,8 @@ pub struct Identity {
 
 impl Identity {
     /// Loads this computer's key (a raw 32-byte Ed25519 secret), creating it on first run: in
-    /// the Keychain on macOS (`keychain`), else the 0600 file `identity.key`. The caller holds
-    /// `daemon.lock`.
+    /// the Keychain on macOS (`keychain`), else the file `identity.key` (0600, or sealed). One
+    /// that cannot be opened is an error and stays as it is. The caller holds `daemon.lock`.
     pub fn load_or_create(dir: &Path) -> Result<Identity> {
         #[cfg(target_os = "macos")]
         return Identity::load_or_create_in(dir, keychain()?.as_ref());
@@ -121,21 +121,42 @@ pub fn exists_in(dir: &Path, kc: Option<&SecKeychain>) -> Result<bool> {
     }
 }
 
+/// What `leave` renames an `identity.key` to that cannot be opened (`locked`).
+const UNOPENED: &str = "identity.key.unopened";
+
+/// Whether there is an `identity.key` that this account cannot open: only on Windows, where it
+/// is sealed to the account that made it.
+pub fn locked(dir: &Path) -> bool {
+    fs::read(dir.join("identity.key")).is_ok_and(|b| os::unseal(&b).is_err())
+}
+
+/// Puts a `locked` key aside under a name not yet taken, so that the next start makes a new one.
+/// The caller holds `daemon.lock`.
+pub fn set_aside(dir: &Path) -> Result<()> {
+    let mut to = dir.join(UNOPENED);
+    let mut n = 1;
+    while to.symlink_metadata().is_ok() {
+        n += 1;
+        to = dir.join(format!("{UNOPENED}.{n}"));
+    }
+    Ok(os::files::rename(&dir.join("identity.key"), &to)?)
+}
+
 /// `identity.key`, when there is one; with `create`, made on first run (write then rename, so a
 /// crash never leaves a truncated key; we hold the lock, so a leftover .tmp is ours to replace).
 fn file_key(dir: &Path, create: bool) -> Result<Option<SigningKey>> {
     let path = dir.join("identity.key");
     match fs::read(&path) {
         Ok(bytes) => Ok(Some(SigningKey::from_bytes(
-            &bytes
+            &os::unseal(&bytes)?
                 .try_into()
                 .map_err(|_| "identity.key is not 32 bytes")?,
         ))),
         Err(e) if e.kind() == ErrorKind::NotFound && create => {
             let tmp = dir.join("identity.key.tmp");
             let key = SigningKey::generate(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng));
-            crate::setup::create_with(&tmp, &key.to_bytes(), 0o600)?;
-            fs::rename(&tmp, &path)?;
+            crate::setup::create_with(&tmp, &os::seal(&key.to_bytes())?, 0o600)?;
+            os::files::rename(&tmp, &path)?;
             Ok(Some(key))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -278,6 +299,80 @@ mod tests {
             canonical(&json!({"b":1,"a":{"d":2,"c":3}})),
             br#"{"a":{"c":3,"d":2},"b":1}"#
         );
+    }
+
+    #[test]
+    fn the_key_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = || Identity::load_or_create(dir.path()).unwrap().signing;
+        assert_eq!(key().to_bytes(), key().to_bytes());
+        assert!(exists(dir.path()).unwrap());
+        assert!(!locked(dir.path()));
+        assert!(!dir.path().join("identity.key.tmp").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_key_is_not_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = Identity::load_or_create(dir.path()).unwrap();
+        let file = fs::read(dir.path().join("identity.key")).unwrap();
+        assert!(file.starts_with(b"LBK1"));
+        let key = me.signing.to_bytes();
+        let hex = data_encoding::HEXLOWER.encode(&key);
+        for secret in [&key[..], hex.as_bytes(), hex.to_uppercase().as_bytes()] {
+            assert!(!file.windows(secret.len()).any(|w| w == secret));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_key_that_cannot_be_opened_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = Identity::load_or_create(dir.path()).unwrap();
+        let path = dir.path().join("identity.key");
+        let mut file = fs::read(&path).unwrap();
+        let last = file.len() - 1;
+        file[last] ^= 1;
+        fs::write(&path, &file).unwrap();
+        let e = Identity::load_or_create(dir.path()).err().unwrap();
+        assert!(
+            e.to_string().contains("only for the Windows account"),
+            "{e}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), file);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // `leave` gets past it: the file is kept aside, and the next start has a new key.
+        assert!(locked(dir.path()));
+        set_aside(dir.path()).unwrap();
+        assert!(!locked(dir.path()));
+        assert_ne!(Identity::load_or_create(dir.path()).unwrap().key, me.key);
+        assert_eq!(fs::read(dir.path().join(UNOPENED)).unwrap(), file);
+    }
+
+    #[test]
+    fn a_key_put_aside_overwrites_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["one", "two", "three"] {
+            fs::write(dir.path().join("identity.key"), n).unwrap();
+            set_aside(dir.path()).unwrap();
+        }
+        let read = |n: &str| fs::read_to_string(dir.path().join(n)).unwrap();
+        assert_eq!(read("identity.key.unopened"), "one");
+        assert_eq!(read("identity.key.unopened.2"), "two");
+        assert_eq!(read("identity.key.unopened.3"), "three");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        for plain in [&[7u8; 32][..], b"LBK1", b""] {
+            fs::write(&path, plain).unwrap();
+            assert!(Identity::load_or_create(dir.path()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), plain);
+        }
     }
 
     #[test]

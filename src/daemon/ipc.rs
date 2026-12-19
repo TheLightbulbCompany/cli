@@ -1,20 +1,19 @@
-//! Newline-delimited JSON over the daemon's Unix socket.
+//! Newline-delimited JSON over the daemon's socket (on Windows, its named pipe).
 
 use super::Daemon;
 use crate::agents::listing::{self, Listed};
+use crate::os;
+use crate::os::ipc::{Listener, ReadHalf, Stream};
 use crate::sessions::{self, Key};
 use crate::store;
 use crate::{doing, files, frame, label, mail, outbox, presence, spark};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::Lines;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedReadHalf;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
 use tokio::task::JoinSet;
 
@@ -63,12 +62,12 @@ impl Response {
 
 /// Accepts connections until a `shutdown` op, then tells every connection
 /// (subscribers get `{"event":"shutdown"}`) and waits briefly for them to flush.
-pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
+pub async fn serve(mut listener: Listener, daemon: Arc<Daemon>) {
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+            accepted = os::ipc::accept(&mut listener) => match accepted {
+                Ok(stream) => {
                     // `shutdown` answers once notified, so a caller's next ping can get here with
                     // the notice already sent: answered, it would take a daemon on its way out for
                     // a live one and start none. Unanswered, it starts the next.
@@ -92,13 +91,16 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
 }
 
 pub(super) async fn connection(
-    stream: UnixStream,
+    mut stream: Stream,
     mut events: Receiver<Value>,
     daemon: Arc<Daemon>,
 ) {
+    if os::ipc::greet(&mut stream).await.is_err() {
+        return;
+    }
     // `None` when the OS will not say: person-only ops then refuse.
-    let peer_pid = crate::os::peer_pid(stream.as_raw_fd()).ok();
-    let (read, mut write) = stream.into_split();
+    let peer_pid = os::ipc::peer_pid(&stream).ok();
+    let (read, mut write) = os::ipc::split(stream);
     let mut lines = BufReader::new(read).lines();
     let mut subscribed = false;
     loop {
@@ -135,7 +137,7 @@ async fn handle(
     line: &str,
     daemon: &Arc<Daemon>,
     subscribed: &mut bool,
-    peer: &mut Lines<BufReader<OwnedReadHalf>>,
+    peer: &mut Lines<BufReader<ReadHalf>>,
     peer_pid: Option<u32>,
 ) -> Response {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -349,11 +351,11 @@ pub async fn op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, caller: C
             }
         }
         // An agent fed a hostile link must not move this computer into another network: on
-        // macOS its person confirms (`admission::join`). A caller that cannot be traced (a
-        // sandboxed agent) counts as an agent. The threat is a hosted page driving the desktop
-        // app, which exists only on macOS; elsewhere the signed invite is the approval.
+        // macOS and Windows its person confirms (`admission::join`). A caller that cannot be
+        // traced (a sandboxed agent) counts as an agent. The threat is a hosted page driving the
+        // desktop app, which Linux does not have: there the signed invite is the approval.
         "team.join" => {
-            let agent = cfg!(target_os = "macos") && !caller.is_person();
+            let agent = os::ASKS_BEFORE_JOIN && !caller.is_person();
             crate::admission::join(id, body, daemon, agent).await
         }
         // `mark_read {key}` -> `{}`: `key`'s session took a step (an MCP tool call), so the mail
@@ -630,6 +632,8 @@ fn capture_op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, person: boo
             let Some(sid) = who(body) else {
                 return Err("bad".into());
             };
+            // One commit: the hook waits 250 ms for this answer.
+            let tx = store.begin()?;
             capture::set_tokens(
                 &store,
                 &sid,
@@ -640,11 +644,18 @@ fn capture_op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, person: boo
             if let Some(text) = body["text"].as_str() {
                 let _ = turn(&store, &sid, "assistant", text);
             }
-            // `key`: the hook can hand the agent a nudge on this Stop.
+            // But a disk error can end the transaction there, the tokens with it: then no nudge is
+            // spent, and the Stop fails whole. (A commit for the turn alone could outlast the hook.)
+            if store.conn().is_autocommit() {
+                return Err("the Stop could not be written".into());
+            }
+            // `key`: the hook can hand the agent a nudge on this Stop. One that fails is none: the
+            // reply and the tokens are kept, unless it ended the transaction (the commit fails).
             let nudge = match body["key"].as_str() {
-                Some(key) => store.nudge(&sid, key, now() as i64)?,
+                Some(key) => store.nudge(&sid, key, now() as i64).unwrap_or(false),
                 None => false,
             };
+            tx.commit()?;
             Ok(json!({ "nudge": nudge }))
         }
         "capture.session_end" => {
@@ -1960,7 +1971,8 @@ async fn stage_files(
                     .then(|| files::stage(&state, &p, name.as_deref()));
                 match f {
                     Some(Ok(f)) => Ok(f.wire()),
-                    _ => Err(p),
+                    Some(Err(e)) => Err((p, e.to_string())),
+                    None => Err((p, "not an absolute path".into())),
                 }
             })
             .collect::<Result<Vec<_>, _>>()
@@ -1968,11 +1980,14 @@ async fn stage_files(
     .await;
     match staged {
         Ok(Ok(refs)) => Ok(Some(refs)),
-        Ok(Err(p)) => Err(Response::err_with(
-            id,
-            BAD_REQUEST,
-            json!({ "reason": "bad_file", "file": p }),
-        )),
+        Ok(Err((p, why))) => {
+            let mut more = json!({ "reason": "bad_file", "file": p });
+            // OneDrive may not give a file that is only online.
+            if os::WINDOWS {
+                more["why"] = why.into();
+            }
+            Err(Response::err_with(id, BAD_REQUEST, more))
+        }
         Err(_) => Err(Response::err(id, INTERNAL)),
     }
 }
@@ -2348,7 +2363,7 @@ fn take_copied(
 
 /// Whether `peer` hung up, without waiting. Bytes it sent meanwhile (its next request) stay
 /// buffered, and end the `watch`.
-async fn hung_up(peer: &mut Lines<BufReader<OwnedReadHalf>>, watch: &mut bool) -> bool {
+async fn hung_up(peer: &mut Lines<BufReader<ReadHalf>>, watch: &mut bool) -> bool {
     if !*watch {
         return false;
     }
@@ -2423,7 +2438,7 @@ async fn inbox(
     id: u64,
     body: &Value,
     daemon: &Arc<Daemon>,
-    peer: &mut Lines<BufReader<OwnedReadHalf>>,
+    peer: &mut Lines<BufReader<ReadHalf>>,
     who: Caller,
 ) -> Response {
     let (Some(key), Ok(claimed)) = (body["key"].as_str(), caller(body)) else {

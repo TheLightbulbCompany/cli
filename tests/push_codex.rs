@@ -1,16 +1,17 @@
 //! Push into Codex: a thread served by Codex's app-server daemon gets
 //! `<daemon codex> queue --thread <id> --message <framed>`; any other Codex thread is never pushed.
+//! On Windows the fake `codex` is a small program built once with `rustc`: a batch file cannot
+//! take the framed text (newlines, quotes) as an argument.
+
+use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{daemon, frame, os, paths};
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 
-type Conn = (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf);
+type Conn = (Lines<BufReader<ReadHalf>>, WriteHalf);
 
 async fn call(c: &mut Conn, req: Value) -> Value {
     c.1.write_all(format!("{req}\n").as_bytes()).await.unwrap();
@@ -28,12 +29,83 @@ fn home() -> &'static Path {
     .path()
 }
 
-/// A fake `codex` at `<home>/<rel>/codex`. Call n records its argv (NUL-separated) in `argv.<n>`
-/// and stdin in `stdin.<n>`, sleeps `delay` seconds if that file exists, exits 1 from call
-/// `fail_from` on if that file exists, else answers as `codex queue` does.
+/// What the fake `codex` does, as `sh` (Mac, Linux) or as the program below (Windows): call n
+/// records its argv (NUL-separated) in `argv.<n>` and stdin in `stdin.<n>`, sleeps `delay`
+/// seconds if that file exists, exits 1 from call `fail_from` on if that file exists, else
+/// answers as `codex queue` does.
+#[cfg(windows)]
+const FAKE_CODEX: &str = r#"
+use std::io::Read;
+fn main() {
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let args: Vec<String> = std::env::args().collect();
+    let n = std::fs::read_to_string(dir.join("count"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        + 1;
+    std::fs::write(dir.join("count"), format!("{n}\n")).unwrap();
+    let mut argv = vec![];
+    for a in &args[1..] {
+        argv.extend(a.as_bytes());
+        argv.push(0);
+    }
+    std::fs::write(dir.join(format!("argv.{n}")), argv).unwrap();
+    let mut input = vec![];
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    std::fs::write(dir.join(format!("stdin.{n}")), input).unwrap();
+    if let Ok(s) = std::fs::read_to_string(dir.join("delay")) {
+        std::thread::sleep(std::time::Duration::from_secs_f64(s.trim().parse().unwrap()));
+    }
+    if let Ok(s) = std::fs::read_to_string(dir.join("fail_from")) {
+        if n >= s.trim().parse::<u32>().unwrap() {
+            std::process::exit(1);
+        }
+    }
+    println!("Queued message 01a08ec5-b961-77c0-962d-25097fe0f5f4 for thread {}.", args[3]);
+}
+"#;
+
+/// The fake `codex.exe`, built once for the whole binary.
+#[cfg(windows)]
+fn fake_codex_build() -> &'static Path {
+    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &BUILT
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("fake_codex.rs");
+            std::fs::write(&src, FAKE_CODEX).unwrap();
+            let exe = dir.path().join("codex.exe");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .args(["--edition", "2021", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .expect("rustc is needed to build the fake codex");
+            assert!(status.success(), "the fake codex did not build");
+            (dir, exe)
+        })
+        .1
+}
+
+/// A fake `codex` at `<home>/<rel>/codex` (`codex.exe` on Windows).
 fn fake_codex(rel: &str) -> PathBuf {
     let dir = home().join(rel);
     std::fs::create_dir_all(&dir).unwrap();
+    install_fake_codex(&dir)
+}
+
+#[cfg(windows)]
+fn install_fake_codex(dir: &Path) -> PathBuf {
+    let exe = dir.join("codex.exe");
+    std::fs::copy(fake_codex_build(), &exe).unwrap();
+    exe
+}
+
+#[cfg(unix)]
+fn install_fake_codex(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     let exe = dir.join("codex");
     std::fs::write(
         &exe,
@@ -59,13 +131,13 @@ async fn start(conv: &str, exe: &Path) -> (tempfile::TempDir, Conn, String) {
     let sock = dir.path().join(paths::SOCKET);
     let mut stream = None;
     for _ in 0..50 {
-        if let Ok(s) = UnixStream::connect(&sock).await {
+        if let Ok(s) = ipc::connect(&sock).await {
             stream = Some(s);
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let (r, w) = stream.expect("daemon socket never came up").into_split();
+    let (r, w) = ipc::split(stream.expect("daemon socket never came up"));
     let mut c = (BufReader::new(r).lines(), w);
     let birth = os::process(std::process::id()).unwrap().birth_micros;
     let reg = call(

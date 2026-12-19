@@ -3,10 +3,10 @@
 //! since the test runner is not an agent.
 
 use lightbulb::mail::MAX_HOPS;
+use lightbulb::os::ipc::connect_blocking;
 use lightbulb::{os, paths};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Lines, Write};
-use std::os::unix::net::UnixStream;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,7 @@ impl Net {
         };
         // 20 s: a cold start right after a rebuild can take a while.
         for _ in 0..200 {
-            if UnixStream::connect(net.dir.path().join(paths::SOCKET)).is_ok() {
+            if connect_blocking(&net.dir.path().join(paths::SOCKET)).is_ok() {
                 return net;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -58,7 +58,7 @@ impl Net {
     }
 
     fn call(&self, req: Value) -> Value {
-        let mut s = UnixStream::connect(self.dir.path().join(paths::SOCKET)).unwrap();
+        let mut s = connect_blocking(&self.dir.path().join(paths::SOCKET)).unwrap();
         s.write_all(format!("{req}\n").as_bytes()).unwrap();
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).unwrap();
@@ -137,7 +137,7 @@ impl Net {
 
 impl Drop for Net {
     fn drop(&mut self) {
-        let sent = UnixStream::connect(self.dir.path().join(paths::SOCKET))
+        let sent = connect_blocking(&self.dir.path().join(paths::SOCKET))
             .and_then(|mut s| s.write_all(b"{\"id\":0,\"op\":\"shutdown\"}\n"));
         // Never an unbounded wait: a daemon that did not hear it (one that had not come up when
         // the test panicked) would hang the whole suite.
@@ -234,7 +234,7 @@ struct Other(Child, os::Process);
 
 impl Other {
     fn new() -> Other {
-        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let child = common::sleeper().spawn().unwrap();
         let p = os::process(child.id()).unwrap();
         Other(child, p)
     }
@@ -250,6 +250,10 @@ impl Drop for Other {
 /// This engine's binary at `to`, copied by a child `cp`: a parallel test's fork inherits any write
 /// fd this process holds until it execs, and exec of a file open for writing fails (ETXTBSY).
 fn copy_exe(to: &std::path::Path) {
+    if cfg!(windows) {
+        std::fs::copy(EXE, to).unwrap();
+        return;
+    }
     assert!(Command::new("cp")
         .arg(EXE)
         .arg(to)
@@ -267,7 +271,9 @@ struct FakeOpencode(Child, os::Process, #[allow(dead_code)] tempfile::TempDir);
 impl FakeOpencode {
     fn new() -> FakeOpencode {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("opencode");
+        let exe = dir
+            .path()
+            .join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
         // A copy, not a hard link: macOS may name a hard-linked running image by its other link.
         copy_exe(&exe);
         let mut child = Command::new(&exe)
@@ -281,7 +287,7 @@ impl FakeOpencode {
         // Until its exec lands, the child's executable is still this test's.
         for _ in 0..50 {
             let p = os::process(child.id()).unwrap();
-            if p.executable.file_name().is_some_and(|n| n == "opencode") {
+            if p.executable.file_stem().is_some_and(|n| n == "opencode") {
                 return FakeOpencode(child, p, dir);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -583,7 +589,11 @@ fn find_sessions_lists_ended_ones_after_the_live_with_their_resume() {
     assert_eq!(ids[2], ended, "{v}");
     assert_eq!(list[2]["status"], "ended", "{v}");
     assert_eq!(list[2]["reason"], "session-end", "{v}");
-    assert_eq!(list[2]["resume"], "cd '/tmp' && codex resume t2", "{v}");
+    assert_eq!(
+        list[2]["resume"],
+        common::in_folder("/tmp", "codex resume t2"),
+        "{v}"
+    );
     assert!(list[2]["ended_at"].is_u64(), "{v}");
     assert!(list[0].get("resume").is_none(), "{v}");
 }
@@ -746,6 +756,7 @@ fn codex_calls_pick_their_thread_from_meta() {
     assert_eq!(this[0]["session_id"], t1.as_str());
 }
 
+#[cfg(unix)] // unix only: nothing is pushed into Claude Code on Windows, so no push can fail
 #[test]
 fn a_failed_push_brings_the_unread_note_back() {
     let net = Net::new();

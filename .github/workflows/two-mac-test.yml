@@ -1,6 +1,7 @@
 # The two-Mac acceptance: this runner (a Mac on GitHub's network) joins the owner's team with an
 # open invite and sends one message to a person's mailbox on the owner's Mac. See
-# docs/acceptance-two-mac.md.
+# docs/acceptance-two-mac.md. `two-windows` is the same from a Windows runner. Both need the
+# owner's invite (the E2E_TICKET secret), so only the owner starts them, by hand.
 name: two-mac-test
 
 on:
@@ -15,12 +16,23 @@ on:
         required: false
         default: "600"
         type: string
+      mac:
+        description: "Run the Mac job"
+        required: false
+        default: true
+        type: boolean
+      windows:
+        description: "Run the Windows job"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   two-mac:
+    if: inputs.mac
     runs-on: macos-latest
     timeout-minutes: 25
     env:
@@ -117,3 +129,130 @@ jobs:
             fi
             echo "### Team after leave"; show "$OUT/team-after.txt"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  two-windows:
+    if: inputs.windows
+    runs-on: windows-2025
+    timeout-minutes: 25
+    # PowerShell 7; only the install step runs in 5.1, as on a person's Windows 10.
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: ${{ inputs.target }}
+      WAIT_SECONDS: ${{ inputs.wait_seconds }}
+      OUT: ${{ github.workspace }}\two-windows
+    steps:
+      - name: Install the released CLI
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force $env:OUT | Out-Null
+          irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          if (-not (Test-Path -LiteralPath $lb)) { throw "the install line left no $lb" }
+          & $lb version | Out-File -FilePath (Join-Path $env:OUT 'version.txt') -Encoding ascii
+          & $lb doctor
+          exit 0
+
+      # Person-only ops (join, leave) are refused when an agent is above the command; a runner's
+      # shell has none, so they run directly.
+      - name: Join the owner's team
+        env:
+          E2E_TICKET: ${{ secrets.E2E_TICKET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:E2E_TICKET) { throw 'Secret E2E_TICKET is not set.' }
+          Write-Host "::add-mask::$($env:E2E_TICKET)"
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          $raw = & $lb join $env:E2E_TICKET --name ci-windows 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          # The ticket never reaches the log or the summary, whatever join prints.
+          $text = (($raw -join "`n").Replace($env:E2E_TICKET, '[ticket]')) + "`nexit $code"
+          Set-Content -Path (Join-Path $env:OUT 'join.txt') -Value $text -Encoding ascii
+          Write-Host $text
+          exit $code
+
+      - name: Show the team
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          $team = (& $lb team 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          Set-Content -Path (Join-Path $env:OUT 'team-before.txt') -Value $team -Encoding ascii
+          Write-Host $team
+          & $lb who --all
+          $m = [regex]::Match($team, '(?m)^Team ".*"\D+([0-9]+) computers?\s*$')
+          $n = if ($m.Success) { [int]$m.Groups[1].Value } else { 0 }
+          if ($n -lt 2) { throw "Expected 2 or more computers, got $n." }
+          exit 0
+
+      - name: Send and wait for the receipt
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          $rid = "two-windows-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          $start = Get-Date
+          $sent = (& $lb send $env:TARGET "two-windows test $($env:GITHUB_RUN_ID)" --request-id $rid 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          Set-Content -Path (Join-Path $env:OUT 'send.txt') -Value $sent -Encoding ascii
+          Write-Host $sent
+          Write-Host "Request id: $rid"
+          $states = Join-Path $env:OUT 'states.txt'
+          Set-Content -Path $states -Value '' -Encoding ascii
+          $last = ''
+          $deadline = $start.AddSeconds([int]$env:WAIT_SECONDS)
+          while ($true) {
+            $json = (& $lb receipt $rid --json 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $state = 'unreadable'
+            if ($LASTEXITCODE -eq 0) {
+              try { $state = [string](ConvertFrom-Json $json).state } catch { }
+              if (-not $state) { $state = 'unknown' }
+            }
+            $secs = [int]((Get-Date) - $start).TotalSeconds
+            if ($state -ne $last) {
+              Write-Host "${secs}s $state"
+              Add-Content -Path $states -Value "${secs}s $state" -Encoding ascii
+              $last = $state
+            }
+            if ($state -eq 'delivered' -or $state -eq 'read') {
+              Set-Content -Path (Join-Path $env:OUT 'elapsed.txt') -Value "$secs" -Encoding ascii
+              exit 0
+            }
+            if ($state -eq 'refused' -or $state -eq 'expired') {
+              & $lb receipt $rid
+              exit 1
+            }
+            if ((Get-Date) -ge $deadline) { throw "Final state $state after $($env:WAIT_SECONDS)s." }
+            Start-Sleep -Seconds 5
+          }
+
+      - name: Leave the team
+        if: always()
+        run: |
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          # `leave` asks [y/N] on stdin; the answer is piped in.
+          'y' | & $lb leave
+          $team = (& $lb team 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          Set-Content -Path (Join-Path $env:OUT 'team-after.txt') -Value $team -Encoding ascii
+          Write-Host $team
+          exit 0
+
+      - name: Summary
+        if: always()
+        run: |
+          function Show($name) {
+            $f = Join-Path $env:OUT $name
+            if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) { '```' ; (Get-Content -Raw $f).TrimEnd(); '```' } else { '_none_' }
+          }
+          $version = if (Test-Path (Join-Path $env:OUT 'version.txt')) { (Get-Content -Raw (Join-Path $env:OUT 'version.txt')).Trim() } else { 'unknown' }
+          $elapsed = Join-Path $env:OUT 'elapsed.txt'
+          $delivered = if (Test-Path $elapsed) { "$((Get-Content -Raw $elapsed).Trim()) s" } else { 'not delivered' }
+          $lines = @(
+            '## Two-Windows acceptance',
+            "**Version:** $version",
+            "**Target:** ``$($env:TARGET)``",
+            '### Join', (Show 'join.txt'),
+            '### Team after join', (Show 'team-before.txt'),
+            '### Receipt states (seconds after send)', (Show 'states.txt'),
+            "**Send to delivered:** $delivered",
+            '### Team after leave', (Show 'team-after.txt')
+          )
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $lines -Encoding utf8

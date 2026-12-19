@@ -5,6 +5,7 @@
 use crate::daemon::{ipc, Daemon};
 use crate::mail;
 use crate::net::frames::{Ended, Frame, Remote, STATUSES};
+use crate::os;
 use crate::roster::{Member, Role};
 use crate::sessions::{self, Session, Status};
 use crate::store::{self, Store};
@@ -188,9 +189,9 @@ pub(crate) fn hidden(off: &[PathBuf], cwd: &str) -> bool {
     off.iter().any(|o| cwd.starts_with(o))
 }
 
-/// `p` lowercased on macOS, whose volumes ignore case.
+/// `p` lowercased on macOS and Windows, whose volumes ignore case.
 pub(crate) fn lower(p: PathBuf) -> PathBuf {
-    if cfg!(target_os = "macos") {
+    if os::FOLD_CASE {
         PathBuf::from(p.to_string_lossy().to_lowercase())
     } else {
         p
@@ -203,12 +204,12 @@ pub fn resolved(p: &Path) -> PathBuf {
     p.ancestors()
         .find_map(|a| {
             let rest = p.strip_prefix(a).ok()?;
-            Some(std::fs::canonicalize(a).ok()?.join(rest))
+            Some(os::resolve(a).ok()?.join(rest))
         })
         .unwrap_or_else(|| p.to_path_buf())
 }
 
-/// `resolved`, lowercased on macOS: how `folders_off` holds a folder.
+/// `resolved`, lowercased on macOS and Windows: how `folders_off` holds a folder.
 pub(crate) fn canonical(p: &Path) -> PathBuf {
     lower(resolved(p))
 }
@@ -707,6 +708,15 @@ pub fn directory(d: &Daemon, query: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn folders_off_ignores_case_here() {
+        let off = [canonical(Path::new(r"C:\Work"))];
+        assert!(hidden(&off, r"c:\work\a"));
+        assert!(hidden(&off, r"C:\WORK"));
+        assert!(!hidden(&off, r"C:\Workshop\a"));
+    }
 
     #[test]
     fn load_restores_what_ended() {

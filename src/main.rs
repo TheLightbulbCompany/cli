@@ -105,13 +105,13 @@ enum SessionsCommand {
 enum Command {
     /// Print the version.
     Version,
-    /// Run the per-computer daemon in the foreground, or install/remove its launchd job.
+    #[command(about = lightbulb::os::words::HELP_DAEMON)]
     #[command(hide = true)]
     Daemon {
-        /// Write the launchd job (and the `lightbulb` alias) and load it.
+        #[arg(help = lightbulb::os::words::HELP_INSTALL)]
         #[arg(long, conflicts_with = "uninstall")]
         install: bool,
-        /// Stop the daemon and remove the launchd job; state is kept.
+        #[arg(help = lightbulb::os::words::HELP_UNINSTALL)]
         #[arg(long)]
         uninstall: bool,
     },
@@ -157,7 +157,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check the daemon, state permissions, agent wiring, alias and launchd job.
+    #[command(about = lightbulb::os::words::HELP_DOCTOR)]
     Doctor,
     /// Print this computer's join line (the reusable invite, unless a flag says otherwise).
     Invite {
@@ -247,6 +247,14 @@ enum Command {
     /// Always exits 0; errors go to stderr.
     #[command(hide = true)]
     Hook { agent: String, event: String },
+    /// Run by the background service on Windows, which reads the answer: asks the person a question
+    /// on this computer's screen.
+    #[command(hide = true)]
+    AskPerson {
+        /// The title, the text, then the buttons, the default one first.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Run the stdio MCP server an agent talks to (find_sessions, send_message, ...).
     #[command(hide = true)]
     Mcp {
@@ -263,8 +271,7 @@ enum Command {
         /// Take out only what setup wrote; backups are left as they are.
         #[arg(long)]
         remove: bool,
-        /// The engine binary the hooks, MCP entries and launchd job run (default: the canonical
-        /// copy, ~/.lightbulb/connect/bin/lightbulb, which setup installs from this one).
+        #[arg(help = lightbulb::os::words::HELP_EXECUTABLE)]
         #[arg(long)]
         executable: Option<std::path::PathBuf>,
         /// The MCP server entry's name, also used in Cursor's and Grok's allow rules (default:
@@ -407,6 +414,7 @@ fn run() -> lightbulb::Result<()> {
             eprintln!("Unknown command: {verb}. Run lightbulb --help.");
             exit(2)
         }
+        Command::AskPerson { args } => exit(lightbulb::os::ask_person(&args)),
         Command::Mcp {
             tools_json: true, ..
         } => print!("{}", mcp::TOOLS),
@@ -449,4 +457,35 @@ fn run() -> lightbulb::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// Every command's help, the commands under them included.
+    fn all_help(c: &mut clap::Command) -> String {
+        let mut text = c.render_long_help().to_string();
+        let names: Vec<String> = c
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        for n in names {
+            text += &all_help(c.find_subcommand_mut(&n).unwrap());
+        }
+        text
+    }
+
+    #[test]
+    fn help_names_the_service_this_system_has() {
+        let help = all_help(&mut super::Cli::command()).to_lowercase();
+        if cfg!(windows) {
+            for bad in ["launchd", "macos", "keychain", "login item", "chmod", "~/"] {
+                assert!(!help.contains(bad), "{bad}");
+            }
+            assert!(help.contains("scheduled task"));
+        } else {
+            assert!(help.contains("launchd job"));
+        }
+    }
 }

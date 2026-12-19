@@ -495,7 +495,8 @@ pub async fn invite_confirmed(d: &Daemon, by: &str) -> bool {
 
 /// `team.join {ticket | code, name?}` -> `{state: admitted|waiting|refused, reason?, team,
 /// online}`. Only a solo computer joins; it asks the ticket's members in order, one at a time.
-/// `agent`: an agent asked on macOS, so its person confirms first.
+/// `agent`: an agent asked where one may not join alone (`os::ASKS_BEFORE_JOIN`), so its person
+/// confirms first.
 pub async fn join(id: u64, body: &Value, d: &Arc<Daemon>, agent: bool) -> Response {
     let (ticket_in, code_in) = (body["ticket"].as_str(), body["code"].as_str());
     if ticket_in.is_some() == code_in.is_some() {

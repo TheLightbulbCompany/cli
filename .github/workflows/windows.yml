@@ -1,0 +1,60 @@
+name: windows
+on:
+  push:
+    branches: [main]
+  # No step here uses a secret.
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: lightbulb-windows-x86_64.zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: lightbulb-windows-arm64.zip
+            # This computer keeps Windows' own windows in front, which a dialog's yes needs.
+            skip: -- --skip the_button_pressed_is_the_answer
+    name: windows (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # Not in the default PowerShell 7: the tests' Windows PowerShell beneath it finds the wrong modules.
+      - shell: bash
+        run: cargo test ${{ matrix.skip }}
+      # The real memory model (one download), as in ci.yml.
+      - run: cargo test --test embed_model --test memory_store -- --include-ignored
+        env:
+          LIGHTBULB_TEST_MODEL: "1"
+      # As in ci.yml.
+      - run: cargo clippy --all-targets --features bench -- -D warnings
+      - run: cargo test --features bench --test bench_ops
+      # The release script builds with crt-static and checks its own zips; no trial v* tag is ever pushed.
+      - name: Package
+        run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+      - name: install.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        timeout-minutes: 10
+        run: ./scripts/test-install-windows.ps1 -Dir .
+      - name: install.ps1 (PowerShell 7)
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./scripts/test-install-windows.ps1 -Dir .

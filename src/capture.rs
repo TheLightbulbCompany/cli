@@ -42,11 +42,11 @@ pub struct ToolCallRow {
 /// `~/.cache/...`). Only that first folder counts: a repo's own dot folders (`.claude/worktrees`)
 /// are captured, and `lightbulb folder <path> off` is the control for the rest.
 pub fn hidden_folder(folder: &str) -> bool {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::os::home_dir().unwrap_or_default();
     let folder = std::path::Path::new(folder);
-    // HOME as given and as the filesystem resolves it (a hook reports its folder resolved).
-    let canonical = std::fs::canonicalize(&home).unwrap_or_default();
-    let first = [home.as_ref(), canonical.as_path()]
+    // Home as given and as the filesystem resolves it (a hook reports its folder resolved).
+    let canonical = crate::os::resolve(&home).unwrap_or_default();
+    let first = [home.as_path(), canonical.as_path()]
         .into_iter()
         .filter(|h: &&std::path::Path| !h.as_os_str().is_empty())
         .find_map(|h| folder.strip_prefix(h).ok())

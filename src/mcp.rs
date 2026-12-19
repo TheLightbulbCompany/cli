@@ -4,7 +4,7 @@
 //! Names, descriptions and input schemas come from `mcp/tools.json`.
 
 use crate::agents::source::{self, SourceError};
-use crate::os::Process;
+use crate::os::{self, Process};
 use crate::sessions::{Key, Session, Tier};
 use crate::{daemon, hook, mail, paths};
 use rmcp::model::{
@@ -19,7 +19,6 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// Runs the server on stdin/stdout until the client closes it.
 pub fn run(name: String) -> crate::Result<()> {
@@ -168,14 +167,12 @@ fn code(code: &str) -> CallToolResult {
 /// The hint when `lightbulb update` has replaced this server's binary since it started.
 const REPLACED: &str = "This tool server is older than the installed Lightbulb. Start a new session (or restart your agent).";
 
-/// This server's binary (device, inode) when it started (`run`).
+/// This server's binary (`file_id`) when it started (`run`).
 static STARTED: OnceLock<Option<(u64, u64)>> = OnceLock::new();
 
-/// The (device, inode) at this process's executable path now.
+/// The `file_id` at this process's executable path now.
 fn exe_id() -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
-    Some((m.dev(), m.ino()))
+    os::files::file_id(&std::env::current_exe().ok()?).ok()
 }
 
 /// Whether the binary this server runs was replaced on disk (an update renames the new one
@@ -212,14 +209,14 @@ fn refused(mut r: Value) -> CallToolResult {
 async fn ask(op: &str, mut body: Value) -> crate::Result<Value> {
     body["id"] = 1.into();
     body["op"] = op.into();
-    let stream = match UnixStream::connect(paths::socket()).await {
+    let stream = match os::ipc::connect(&paths::socket()).await {
         Ok(s) => s,
         Err(_) => {
             tokio::task::spawn_blocking(daemon::ensure_running).await??;
-            UnixStream::connect(paths::socket()).await?
+            os::ipc::connect(&paths::socket()).await?
         }
     };
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = os::ipc::split(stream);
     write.write_all(format!("{body}\n").as_bytes()).await?;
     let mut line = String::new();
     BufReader::new(read).read_line(&mut line).await?;
@@ -229,13 +226,10 @@ async fn ask(op: &str, mut body: Value) -> crate::Result<Value> {
 /// A regular file's text, at most 64 KiB of it. Opened non-blocking, so a FIFO (or any
 /// other special file) planted under a name is refused, never waited on.
 fn read_capped(p: &Path) -> Option<String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+    let f = os::files::no_wait(std::fs::OpenOptions::new().read(true))
         .open(p)
         .ok()?;
-    if !f.metadata().ok()?.is_file() {
+    if !os::files::is_plain(&f).ok()? {
         return None;
     }
     let mut text = String::new();
@@ -293,8 +287,17 @@ fn git_in(cwd: &Path) -> Option<(Option<String>, Option<String>)> {
 /// The repo key of origin `url`: `owner/name`, lowercase (the last two segments of its path),
 /// or the bare `name` when the path has one segment. The host, user and port are not part of
 /// it: `git@host:path`, `scheme://user@host:port/path` and a local path all give the path.
+/// Teammates see it: a local path must never go in whole.
 fn repo_key(url: &str) -> Option<String> {
-    let url = url.trim().to_lowercase();
+    repo_key_as(url, os::WINDOWS)
+}
+
+fn repo_key_as(url: &str, windows: bool) -> Option<String> {
+    let mut url = url.trim().to_lowercase();
+    if windows {
+        // As git keeps a path in its config: `C:\\dev\\api`, in quotes when it has a `;` or `#`.
+        url = url.replace('"', "").replace(r"\\", r"\").replace('\\', "/");
+    }
     let path = match url.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
         None => match url.split_once(':') {
@@ -302,7 +305,9 @@ fn repo_key(url: &str) -> Option<String> {
             _ => &url,
         },
     };
-    let mut segs = path.split('/').filter(|s| !s.is_empty()).rev();
+    // The drive of `file:///C:/api` is no folder, nor is the `?` of `\\?\C:\api`.
+    let drive = |s: &str| windows && (s.ends_with(':') || s == "?");
+    let mut segs = path.split('/').filter(|s| !s.is_empty() && !drive(s)).rev();
     let last = segs.next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
     if name.is_empty() {
@@ -715,6 +720,10 @@ const INSTRUCTIONS: &str = "These tools message the other coding sessions (Claud
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
 
     #[test]
     fn always_on_keeps_online_name_rows_only() {
@@ -779,8 +788,35 @@ mod tests {
         // A symlinked .git is not followed.
         let linked = d.path().join("linked");
         fs::create_dir_all(&linked).unwrap();
-        std::os::unix::fs::symlink(main.join(".git"), linked.join(".git")).unwrap();
+        symlink(main.join(".git"), linked.join(".git")).unwrap();
         assert_eq!(git(linked.to_str().unwrap()), (None, None));
+    }
+
+    #[test]
+    fn a_windows_path_as_origin_gives_its_last_two_parts_at_most() {
+        for (url, key) in [
+            (r"C:\\Users\\Ana\\dev\\api.git", Some("dev/api")),
+            (r"C:\Users\Ana\dev\api", Some("dev/api")),
+            (r"\\\\host\\share\\dev\\api.git", Some("dev/api")),
+            ("//host/share/dev/api.git", Some("dev/api")),
+            ("C:/Users/Ana/dev/api.git", Some("dev/api")),
+            ("file:///C:/Users/Ana/dev/api.git", Some("dev/api")),
+            (r"C:\\api.git", Some("api")),
+            ("C:/api", Some("api")),
+            ("file:///C:/api.git", Some("api")),
+            (r#""C:\\Users\\Ana\\a;b\\api.git""#, Some("a;b/api")),
+            (r"\\\\?\\C:\\Users\\Ana\\dev\\api", Some("dev/api")),
+            (r"\\\\?\\C:\\api", Some("api")),
+            ("C:", None),
+            (r"C:\\", None),
+            ("git@github.com:Acme/api.git", Some("acme/api")),
+            ("ssh://git@host:22/acme/api", Some("acme/api")),
+        ] {
+            assert_eq!(repo_key_as(url, true).as_deref(), key, "{url}");
+        }
+        // Elsewhere a `\` is a letter like any other.
+        let key = repo_key_as(r"/srv/a\b.git", false);
+        assert_eq!(key.as_deref(), Some(r"srv/a\b"));
     }
 
     #[test]
@@ -800,6 +836,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // unix only: there are no FIFOs on Windows
     #[test]
     fn a_fifo_named_head_does_not_block() {
         let d = tempfile::tempdir().unwrap();

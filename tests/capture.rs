@@ -42,7 +42,7 @@ fn row() -> capture::SessionRow {
 impl Env {
     /// A folder under this env's HOME (resolved, as a hook reports it).
     fn folder(&self, rel: &str) -> PathBuf {
-        let p = self.home.path().canonicalize().unwrap().join(rel);
+        let p = os::resolve(self.home.path()).unwrap().join(rel);
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -187,7 +187,9 @@ fn tokens_are_read_at_session_end_never_at_stop() {
     let o = e.claude_hook("stop", e.payload("Stop", &cwd, path.clone()));
     let took = t.elapsed();
     assert!(o.status.success(), "{}", err(&o));
-    assert!(took < std::time::Duration::from_millis(1000), "{took:?}");
+    // Windows takes longer to start a program; the tokens below say it was not read there too.
+    let limit = if cfg!(windows) { 3000 } else { 1000 };
+    assert!(took < std::time::Duration::from_millis(limit), "{took:?}");
     std::thread::sleep(std::time::Duration::from_millis(200));
     let s = e.captured("the session", |_| true);
     assert_eq!((s.prompt_tokens, s.completion_tokens), (None, None));
@@ -269,7 +271,8 @@ fn hidden_folder_is_not_captured() {
     let (_d, s) = store();
     // Only the first folder below HOME counts: `~/.config` is skipped, a repo's own dot
     // folders (Claude Code's worktrees) are captured.
-    let home = std::env::var("HOME").unwrap();
+    let home = os::home_dir().unwrap();
+    let home = home.to_str().unwrap();
     assert!(capture::hidden_folder(&format!("{home}/.config/x")));
     assert!(capture::hidden_folder(&format!("{home}/.cache")));
     assert!(!capture::hidden_folder(&format!(
@@ -380,7 +383,12 @@ fn test_capture_write_failure_is_silent() {
     // A hook run where not even the daemon can start still exits 0 with nothing on stdout.
     let e = Env::new();
     let long = e.home.path().join("a".repeat(120));
-    std::fs::create_dir_all(&long).unwrap();
+    // Too long for a Unix socket; on Windows, where a daemon would start there, a file.
+    if cfg!(windows) {
+        std::fs::write(&long, "").unwrap();
+    } else {
+        std::fs::create_dir_all(&long).unwrap();
+    }
     let me = os::process(std::process::id()).unwrap();
     for (arg, event) in [
         ("post-tool-use", "PostToolUse"),
@@ -398,7 +406,7 @@ fn test_capture_write_failure_is_silent() {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child
@@ -408,7 +416,7 @@ fn test_capture_write_failure_is_silent() {
             .write_all(p.to_string().as_bytes())
             .unwrap();
         let o = child.wait_with_output().unwrap();
-        assert!(o.status.success() && o.stdout.is_empty(), "{arg}");
+        assert!(o.status.success() && o.stdout.is_empty(), "{arg}: {o:?}");
     }
     // Garbage on stdin, with a live daemon.
     e.daemon(false, "", &[]);
@@ -523,7 +531,8 @@ fn an_oversized_transcript_yields_null_tokens() {
     std::fs::write(&bad, bytes).unwrap();
     assert_eq!(capture::transcript_tokens(bad.to_str().unwrap()), None);
     // Not a regular file.
-    assert_eq!(capture::transcript_tokens("/dev/null"), None);
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    assert_eq!(capture::transcript_tokens(null), None);
 }
 
 #[test]

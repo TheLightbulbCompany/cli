@@ -299,9 +299,7 @@ fn bad_link_and_unreachable_texts() {
     let t = invite(&a, "reusable");
     // A is gone (the ticket's addresses answer nothing): nobody is reachable.
     a.ask(json!({"id": 1, "op": "shutdown"}));
-    until(10, "A stops", || {
-        std::os::unix::net::UnixStream::connect(a.state.path().join("sock")).is_err()
-    });
+    until(10, "A stops", || common::connect(&a).is_err());
     b.daemon(
         false,
         "",
@@ -382,7 +380,7 @@ fn an_agent_joins_when_its_person_presses_join() {
     assert_eq!((members(&a).len(), members(&b).len()), (2, 2));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))] // which has no dialog
 #[test]
 fn dont_join_refuses_an_agent_and_admits_nothing() {
     let (a, b, t) = agent_joiner(&[dialog("Don't join")]);
@@ -394,7 +392,7 @@ fn dont_join_refuses_an_agent_and_admits_nothing() {
 
 /// `dialog("")`: no window can answer (SSH), and a timeout reads the same.
 /// The CLI runs under this pinned process: the agent is told what its person must do.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))] // which has no dialog
 #[test]
 fn with_no_dialog_an_agent_is_refused_and_told_what_to_do() {
     let (a, b, t) = agent_joiner(&[dialog("")]);
@@ -413,17 +411,16 @@ fn with_no_dialog_an_agent_is_refused_and_told_what_to_do() {
 }
 
 /// The dialog's own words, and Don't join first (the default); a fake `osascript` that gives up.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))] // which has no dialog
 #[test]
 fn the_dialog_says_what_happens_and_giving_up_is_no() {
     let d = tempfile::tempdir().unwrap();
     let log = d.path().join("log");
-    let fake = common::script(
+    let gave_up = "button returned:Join, gave up:true";
+    let fake = common::fake_dialog(
         d.path(),
-        &format!(
-            "printf '%s\\n' \"$@\" >{}\necho 'button returned:Join, gave up:true'",
-            log.display()
-        ),
+        &format!("printf '%s\\n' \"$@\" >{}\necho '{gave_up}'", log.display()),
+        &[("", gave_up)],
     );
     let (_a, b, t) = agent_joiner(&[(
         "LIGHTBULB_CONNECT_DEBUG_OSASCRIPT",
@@ -444,8 +441,55 @@ fn the_dialog_says_what_happens_and_giving_up_is_no() {
     );
 }
 
-/// The desktop app exists only on macOS: elsewhere an agent joins as before, nobody asked.
-#[cfg(not(target_os = "macos"))]
+/// The real way, with the dialog on screen: until the person presses Join the agent has no answer
+/// and nobody is dialed.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn an_agents_join_waits_for_the_person() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let fake = common::fake_dialog(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$@\" >>{d}/log\n\
+             while [ ! -e {d}/Lightbulb.answer ]; do sleep 0.02; done\ncat {d}/Lightbulb.answer"
+        ),
+        &[],
+    );
+    let (a, b, t) = agent_joiner(&[(
+        "LIGHTBULB_CONNECT_DEBUG_OSASCRIPT",
+        fake.display().to_string(),
+    )]);
+    std::thread::scope(|s| {
+        let joining = s.spawn(|| {
+            // Not `agent_join`: should an assertion below fail, this ends in 30 s, not in 600.
+            let mut c = common::connect(&b).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let ask = json!({"id": 1, "op": "team.join", "ticket": t, "name": "bob"});
+            writeln!(c, "{ask}").unwrap();
+            let mut line = String::new();
+            BufReader::new(c).read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+        until(10, "the person is asked", || {
+            std::fs::read_to_string(dir.path().join("log")).is_ok_and(|l| l.contains("Don't join"))
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!joining.is_finished());
+        assert_eq!((members(&a).len(), members(&b).len()), (1, 1));
+        let new = dir.path().join("new");
+        std::fs::write(&new, "button returned:Join, gave up:false").unwrap();
+        std::fs::rename(&new, dir.path().join("Lightbulb.answer")).unwrap();
+        let r = joining.join().unwrap();
+        assert_eq!(r["state"], "admitted", "{r}");
+    });
+    assert_eq!((members(&a).len(), members(&b).len()), (2, 2));
+}
+
+/// The desktop app exists only on macOS and Windows: elsewhere an agent joins as before, nobody
+/// asked.
+#[cfg(target_os = "linux")] // unix only: Windows asks, as a Mac does
 #[test]
 fn off_macos_an_agent_joins_with_no_dialog() {
     let (a, b, t) = agent_joiner(&[dialog("Don't join")]);
@@ -685,13 +729,17 @@ fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
 /// dialog waits to be withdrawn.
 fn notice_osascript(dir: &std::path::Path, marker: &str) -> (&'static str, String) {
     let d = dir.display();
-    let p = common::script(
+    let p = common::fake_dialog(
         dir,
         &format!(
             "printf '%s\\n' \"$@\" >>{d}/log\ncase \"$*\" in *'{marker}'*) \
              echo 'button returned:Remove, gave up:false';; *'wants to invite'*) \
              echo 'button returned:Invite, gave up:false';; *) exec sleep 600;; esac"
         ),
+        &[
+            (marker, "button returned:Remove, gave up:false"),
+            ("wants to invite", "button returned:Invite, gave up:false"),
+        ],
     );
     ("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT", p.display().to_string())
 }

@@ -9,6 +9,10 @@ Each computer has one Ed25519 key pair. The background service makes it the firs
 starts and keeps the secret half in `~/.lightbulb/connect/identity.key` (32 bytes, mode `0600`).
 The key never leaves the computer.
 
+On Windows `identity.key` is sealed with the Data Protection API: only the Windows account that made
+it, on that computer, can open it. A copy taken elsewhere is of no use. If Windows cannot open it,
+Lightbulb says so and makes no new key in its place.
+
 The public half is the computer's **member key** (lowercase base32). Its first 12 characters
 are the computer's short address, which you see in addresses such as `<short>/codex:<id>`.
 The same key is the computer's network identity: other computers dial it by this key.
@@ -106,12 +110,14 @@ no dialog. With no dialog (over SSH, on Linux) the invite is refused, and the pe
 the relay: a command run from an agent's shell or tools is refused. It does not stop a program
 that you run yourself as your own user.
 
-On macOS an agent's join first asks the person in a native dialog on this computer, before anything is dialed: `An agent on this computer asked to join a team, invited by computer <key>. Teammates
+On macOS and Windows an agent's join first asks the person in a native dialog on this computer, before anything is dialed: `An agent on this computer asked to join a team, invited by computer <key>. Teammates
 there will see your sessions' names, folders and status, and their Spark can ask yours to do things.`, with Join and Don't join. Don't join is
 the default, and it gives up after 10 minutes as a no. With no dialog
 (over SSH, say) the join is refused, and the person runs `lightbulb join` in their own terminal. A
-person's terminal and an agent's join off macOS are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
-against code running as the person, which can also detach or edit local state.
+person's terminal and an agent's join on Linux are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
+against code running as the person, which can also detach or edit local state, or, on Windows, press the dialog's button itself: Windows lets a
+program do that to the windows of any other that runs as the same user. On macOS an ordinary program
+needs the Accessibility permission for the same thing.
 
 The other prompts are that notice for an agent's invite and the request to start a fresh worker
 on this computer (`lightbulb held`, `approve H<n>`). That request is answered by the person only,
@@ -201,7 +207,15 @@ from a team, it logs the team's name and the name of whoever removed it.
 ## Data on your computer
 
 Everything lives in `~/.lightbulb/connect/`, which is private to your user (`0700`; its socket
-is `0600`):
+is `0600`).
+
+On Windows that folder is `%USERPROFILE%\.lightbulb\connect`. Only your account and Windows' own SYSTEM
+account may open it and what is in it; nothing is inherited from the folders above. An
+administrator can still take that right, as root can elsewhere. The service listens on a named pipe
+that only your account may open, whose name is new at each start, and it takes no connection from another
+computer. `sock` there is a text file with the pipe's name and a secret, the proof. The service sends
+the proof first on each connection, and Lightbulb sends nothing to a pipe that does not, so another
+program cannot pose as the service ([socket](socket.md)).
 
 | File | What it holds |
 |---|---|
@@ -237,6 +251,14 @@ computer's key and messages, run `lightbulb setup --remove`, then delete `~/.lig
 rm -rf ~/.lightbulb/connect ~/.local/bin/lightbulb
 ```
 
+On Windows, close your agent sessions, then run this in PowerShell (there is no link; for the PATH
+entry see [Uninstall](usage.md#uninstall)):
+
+```powershell
+lightbulb setup --remove
+Remove-Item -Recurse -Force "$HOME\.lightbulb\connect"
+```
+
 ## What teammates see
 
 For each of your sessions that is not hidden: the agent, the computer, the folder's last part
@@ -259,7 +281,7 @@ download the release from GitHub. An update checks the tarball's SHA-256 against
 file of the same GitHub release: that proves the download is intact, with the same trust as
 the install script (whoever controls the release controls both). On macOS an update also
 requires the new binary to be signed with Lightbulb's Developer ID (team `WZX4U3C22Y`) and
-notarized. On Linux, `lightbulb update` also checks the checksum file's Ed25519 signature
+notarized. Programs on Windows are not signed yet: Windows may warn, and Smart App Control, when it is on, blocks them. A Windows update installs only what carries our signature (`.sha256.sig`, checked against a key built into the program). On Linux, `lightbulb update` also checks the checksum file's Ed25519 signature
 (`.sha256.sig`) against a key built into the binary. The install script checks the SHA-256 only. The background daily update never edits your shell
 profile. Only a command you run at a terminal (`setup`, or `update` there) adds `~/.local/bin`
 to your PATH, once, and never through a symlinked profile.

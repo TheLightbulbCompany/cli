@@ -719,7 +719,7 @@ fn no_agent(
     walk.all(|step| step.is_ok_and(|(_, agent)| !agent))
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
@@ -727,20 +727,72 @@ mod tests {
 
     /// Spawns `exe args`; returns it and the first stdout line that is a pid.
     fn child_of(exe: &std::path::Path, args: &[&str]) -> (std::process::Child, u32) {
-        let mut p = Command::new(exe)
-            .args(args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        first_pid(Command::new(exe).args(args))
+    }
+    fn first_pid(c: &mut Command) -> (std::process::Child, u32) {
+        let mut p = c.stdout(Stdio::piped()).spawn().unwrap();
         let pid = BufReader::new(p.stdout.take().unwrap())
             .lines()
             .find_map(|l| l.ok()?.trim().parse().ok())
             .unwrap();
         (p, pid)
     }
+    #[cfg(unix)]
     fn kill(pid: u32) {
         // SAFETY: a plain signal to a pid this test started.
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    fn kill(pid: u32) {
+        let kill = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+        assert!(kill.unwrap().status.success());
+    }
+
+    /// A process whose parent is gone, so that no agent is above it.
+    #[cfg(unix)]
+    fn orphan() -> u32 {
+        let (mut sh, sleep) = child_of("/bin/sh".as_ref(), &["-c", "sleep 30 & echo $!"]);
+        sh.wait().unwrap();
+        sleep
+    }
+    #[cfg(windows)]
+    fn orphan() -> u32 {
+        let (mut cmd, pid) = first_pid(&mut sleeper_in_cmd(r#"start "" /b "#));
+        cmd.wait().unwrap();
+        pid
+    }
+
+    /// `cmd` running `before` and a program that says its pid and sleeps.
+    #[cfg(windows)]
+    fn sleeper_in_cmd(before: &str) -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.raw_arg(format!(
+            r#"/d /s /c "{before}"{}" --exact os::windows::process::tests::says_its_pid_and_sleeps --ignored --nocapture""#,
+            std::env::current_exe().unwrap().display()
+        ));
+        c
+    }
+
+    /// What ran the shell above `child` (on Windows), or `child` itself.
+    fn runner_of(child: u32) -> std::path::PathBuf {
+        let above = os::parent(child).unwrap();
+        match os::WINDOWS {
+            true => os::parent_of(&above).unwrap().0.executable,
+            false => above.executable,
+        }
+    }
+
+    /// This test binary copied as the program `name`.
+    fn copied(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir
+            .path()
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        (dir, exe)
     }
 
     #[test]
@@ -748,6 +800,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         assert_eq!(super::super::ipc::Caller(None).actor(&store), None);
+        // Pid 1 is launchd or init.
+        #[cfg(unix)] // unix only: Windows has no launchd or init
         assert_eq!(
             super::super::ipc::Caller(Some(1)).actor(&store).as_deref(),
             Some("local")
@@ -757,13 +811,16 @@ mod tests {
     #[test]
     fn person_only_accepts_people_and_refuses_agents() {
         let person_walk = |pid, pin| no_agent(caller::ancestors_pinned(pid, pin));
+        #[cfg(unix)] // unix only: Windows has no launchd or init
         assert!(person_only(1));
+        // What ends a chain on Windows, and no process there.
+        #[cfg(windows)]
+        assert!(!person_only(0));
         assert!(!person_walk(999_999, None));
 
-        // No agent above: a `sleep` reparented to pid 1 once its `sh` exits.
+        // No agent above: on Unix a `sleep` reparented to pid 1 once its `sh` exits.
         // ponytail: the test's own ancestry may hold one (run under Claude Code), so detach.
-        let (mut sh, sleep) = child_of("/bin/sh".as_ref(), &["-c", "sleep 30 & echo $!"]);
-        sh.wait().unwrap();
+        let sleep = orphan();
         assert!(person_walk(sleep, None));
         // The pinned process counts as an agent; a stale pin (another birth) does not.
         let pin = os::process(sleep).unwrap();
@@ -777,9 +834,7 @@ mod tests {
 
         // An agent above: this test binary installed as `claude` (a copied system binary is
         // killed on launch), running `sleep_under_me`, so `sleep`'s parent is `claude`.
-        let dir = tempfile::tempdir().unwrap();
-        let agent = dir.path().join("claude");
-        std::fs::copy(std::env::current_exe().unwrap(), &agent).unwrap();
+        let (_dir, agent) = copied("claude");
         let (mut claude, child) = child_of(
             &agent,
             &[
@@ -790,8 +845,7 @@ mod tests {
             ],
         );
         // Refused for the agent above it, not for a failed lookup.
-        let parent = os::parent(child).unwrap().executable;
-        assert_eq!(caller::classify(&parent), Some("claude"));
+        assert_eq!(caller::classify(&runner_of(child)), Some("claude"));
         assert!(!person_walk(child, None));
         kill(child);
         claude.wait().unwrap();
@@ -799,9 +853,7 @@ mod tests {
 
     #[test]
     fn a_spark_agent_above_is_no_person() {
-        let dir = tempfile::tempdir().unwrap();
-        let agent = dir.path().join("spark-agent");
-        std::fs::copy(std::env::current_exe().unwrap(), &agent).unwrap();
+        let (_dir, agent) = copied("spark-agent");
         let (mut spark, child) = child_of(
             &agent,
             &[
@@ -811,10 +863,7 @@ mod tests {
                 "--nocapture",
             ],
         );
-        assert_eq!(
-            caller::classify(&os::parent(child).unwrap().executable),
-            Some("spark")
-        );
+        assert_eq!(caller::classify(&runner_of(child)), Some("spark"));
         assert!(!no_agent(caller::ancestors_pinned(child, None)));
         kill(child);
         spark.wait().unwrap();
@@ -823,7 +872,7 @@ mod tests {
     /// A same-uid process that made itself non-dumpable (`cua-spacesd`) hides its `exe`: it is
     /// named instead, so its step resolves (not an agent), and the same process installed as
     /// `claude` is still caught by that name.
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: PR_SET_DUMPABLE, which hides an exe, is Linux's
     #[test]
     fn a_hidden_same_uid_process_is_named() {
         let args = [
@@ -862,7 +911,7 @@ mod tests {
         claude.wait().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: PR_SET_DUMPABLE, which hides an exe, is Linux's
     #[test]
     #[ignore = "a helper the test above runs: non-dumpable, prints its pid, sleeps"]
     fn nondumpable_sleep() {
@@ -875,8 +924,13 @@ mod tests {
     #[test]
     #[ignore = "a helper the test above runs as an agent"]
     fn sleep_under_me() {
+        #[cfg(windows)]
+        sleeper_in_cmd("").status().unwrap();
+        #[cfg(unix)]
         let mut sleep = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        #[cfg(unix)]
         println!("{}", sleep.id());
+        #[cfg(unix)]
         sleep.wait().unwrap();
     }
 }

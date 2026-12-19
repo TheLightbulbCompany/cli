@@ -26,9 +26,10 @@ use crate::memory;
 use crate::roster::{self, Entry, Roster};
 use crate::sessions::Key;
 use crate::spark;
+use crate::store::Store;
 use crate::workers::{self, Taken};
 use crate::Result;
-use crate::{files, holds, identity, outbox, relay};
+use crate::{files, holds, identity, os, outbox, relay};
 use frames::Frame;
 use iroh::endpoint::{presets, Connection, VarInt};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, Watcher};
@@ -81,7 +82,7 @@ pub struct Knobs {
     /// How long a join keeps dialing while no member has answered (30 s): a computer that has
     /// just started may not reach anyone on its first pass. `LIGHTBULB_CONNECT_DEBUG_DIAL_WAIT_S`.
     pub dial_wait: Duration,
-    /// The program dialogs run: `/usr/bin/osascript` (none off macOS), or
+    /// The program that shows dialogs (`os::dialog_program`), or
     /// `LIGHTBULB_CONNECT_DEBUG_OSASCRIPT`.
     pub osascript: PathBuf,
     /// `LIGHTBULB_CONNECT_DEBUG_DROP_ACKS=1`: every `ack` that arrives is dropped.
@@ -105,13 +106,6 @@ pub struct Knobs {
     /// The OpenCode a worker runs, or `LIGHTBULB_CONNECT_DEBUG_OPENCODE` (a fake harness).
     pub opencode_program: Option<PathBuf>,
 }
-
-/// Off macOS there is no dialog program: an empty one answers nothing (`dialog::Queue`).
-const OSASCRIPT: &str = if cfg!(target_os = "macos") {
-    "/usr/bin/osascript"
-} else {
-    ""
-};
 
 impl Knobs {
     #[cfg(debug_assertions)]
@@ -144,7 +138,7 @@ impl Knobs {
                 .and_then(|v| v.parse().ok())
                 .map_or(DIAL_WAIT, Duration::from_secs),
             osascript: var("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT")
-                .map_or(OSASCRIPT.into(), Into::into),
+                .map_or_else(os::dialog_program, Into::into),
             drop_acks: var("LIGHTBULB_CONNECT_DEBUG_DROP_ACKS").is_some_and(|v| v == "1"),
             outbox_s: var("LIGHTBULB_CONNECT_DEBUG_OUTBOX_S")
                 .and_then(|v| v.parse().ok())
@@ -169,7 +163,7 @@ impl Knobs {
             dialog: None,
             join_wait: JOIN_WAIT,
             dial_wait: DIAL_WAIT,
-            osascript: OSASCRIPT.into(),
+            osascript: os::dialog_program(),
             drop_acks: false,
             outbox_s: outbox::TTL_S,
             relay_only: false,
@@ -229,19 +223,15 @@ fn kept_key(roster: &Roster, key: &str) -> bool {
 /// wrote 0644 is narrowed too).
 fn save_known(dir: &std::path::Path, known: &HashMap<String, Vec<SocketAddr>>) {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let Ok(b) = serde_json::to_vec(known) else {
         return;
     };
     let path = dir.join(ADDRS);
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let f = os::files::private(&mut options).open(&path);
     if let Ok(mut f) = f {
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let _ = os::files::make_private_open(&f);
         let _ = f.write_all(&b);
     }
 }
@@ -774,10 +764,7 @@ impl Net {
         if lan {
             local::publish(&daemon.identity.key, port);
             if daemon.peers.lan_status() == "blocked" {
-                eprintln!(
-                    "net: macOS refuses this program the local network, so computers on it cannot find this one. \
-                     Allow lightbulb in System Settings > Privacy & Security > Local Network."
-                );
+                eprintln!("{}", os::words::LAN_BLOCKED);
             }
         }
         let _ = daemon.peers.endpoint.set(endpoint.clone());
@@ -1281,7 +1268,10 @@ impl Net {
         if due {
             match apply(d, &mut sync.pending, &short) {
                 Ok(heads) => sync.tried = heads,
-                Err(e) => eprintln!("net: applying roster from {short}: {e}"),
+                Err(e) => {
+                    sync.tried.clear(); // what still waits is tried again at the next frame
+                    eprintln!("net: applying roster from {short}: {e}");
+                }
             }
         }
         true
@@ -1430,35 +1420,64 @@ fn flush(d: &Daemon, all: bool, expire: bool) -> Result<Vec<(Key, String)>> {
     Ok(wake)
 }
 
-/// Accepts the waiting entries whose parents are known, in order, until none is left that
-/// can be; one replay and install after. Under `team`, then `store`. Returns the roster's
-/// heads after.
+/// Accepts the waiting entries whose parents are known (`accept_ready`); one replay and install
+/// after. Under `team`, then `store`. Returns the roster's heads after.
 fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>> {
     let mut team = d.team.lock().unwrap();
     let store = d.store.lock().unwrap();
+    if accept_ready(&store, &team.roster, pending, from)? {
+        let new = roster::replay(&roster::entries(&store)?);
+        net_ops::install(d, &mut team, &store, new)?;
+    }
+    Ok(team.roster.heads.clone())
+}
+
+/// Stores the `pending` entries whose parents `roster` or the store now holds, in order, until
+/// none is left that can be, in one commit: whether `roster` now lacks any. On an error nothing
+/// was stored and all of them wait again.
+fn accept_ready(
+    store: &Store,
+    roster: &Roster,
+    pending: &mut Vec<Entry>,
+    from: &str,
+) -> Result<bool> {
     let now = ipc::now() as i64;
+    let waiting = pending.clone();
     let mut stored: HashSet<String> = HashSet::new();
-    loop {
-        let before = pending.len();
-        pending.retain(|e| {
-            let ready = e
-                .parents
-                .iter()
-                .all(|p| team.roster.knows(p) || stored.contains(p));
-            if ready {
-                match roster::accept(&store, e, now) {
-                    Ok(true) => {
-                        stored.insert(e.hash());
+    // A disk error can end the transaction at any write; one after that would be its own commit.
+    let ended = || store.conn().is_autocommit();
+    let took = (|| {
+        let tx = store.begin()?;
+        loop {
+            let before = pending.len();
+            pending.retain(|e| {
+                let known = |p: &String| roster.knows(p) || stored.contains(p);
+                let ready = !ended() && e.parents.iter().all(known);
+                if ready {
+                    match roster::accept(store, e, now) {
+                        // One the store held but memory does not: its install failed before.
+                        Ok(new) => {
+                            let hash = e.hash();
+                            if new || !roster.knows(&hash) {
+                                stored.insert(hash);
+                            }
+                        }
+                        Err(err) => eprintln!("net: refused a roster entry from {from}: {err}"),
                     }
-                    Ok(false) => {}
-                    Err(err) => eprintln!("net: refused a roster entry from {from}: {err}"),
                 }
+                !ready
+            });
+            if ended() {
+                return Err("the roster entries could not be written".into());
             }
-            !ready
-        });
-        if pending.len() == before {
-            break;
+            if pending.len() == before {
+                break;
+            }
         }
+        Ok(tx.commit()?)
+    })();
+    if took.is_err() {
+        *pending = waiting;
     }
     if pending.len() > MAX_PENDING {
         eprintln!(
@@ -1467,11 +1486,7 @@ fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>
         );
         pending.truncate(MAX_PENDING);
     }
-    if !stored.is_empty() {
-        let new = roster::replay(&roster::entries(&store)?);
-        net_ops::install(d, &mut team, &store, new)?;
-    }
-    Ok(team.roster.heads.clone())
+    took.map(|()| !stored.is_empty())
 }
 
 fn hello(r: &Roster, protocol: u32, addrs: Vec<String>, memory_sync: bool) -> Frame {
@@ -1641,7 +1656,8 @@ pub(crate) fn short(key: &str) -> &str {
 /// Whether an mDNS send goes out: `"on"`; `"blocked"` when it is refused with
 /// `EHOSTUNREACH` while an interface that can multicast is up, which is what macOS answers
 /// every multicast of a program without the Local Network permission; `"no network"` when no
-/// such interface is up (Wi-Fi off gives the same error). iroh's mDNS lookup only logs a
+/// such interface is up (Wi-Fi off gives the same error; on Windows the send may even pass, so
+/// there the interfaces are asked either way). iroh's mDNS lookup only logs a
 /// refusal (at `tracing` level, which this daemon does not print), so without this the daemon
 /// is deaf to the LAN and says nothing. The probe is a 12-byte mDNS header with no questions:
 /// nobody answers it.
@@ -1650,34 +1666,15 @@ fn lan_probe() -> &'static str {
         return "on";
     };
     let r = s.send_to(&[0; 12], "224.0.0.251:5353");
-    if !r.is_err_and(|e| e.raw_os_error() == Some(libc::EHOSTUNREACH)) {
-        "on"
-    } else if multicast_up() {
-        "blocked"
-    } else {
-        "no network"
+    let refused = r.is_err_and(|e| os::lan_refused(&e));
+    if !refused && !os::WINDOWS {
+        return "on";
     }
-}
-
-/// Whether an interface other than loopback is up, running, multicast-capable and has an
-/// IPv4 address.
-fn multicast_up() -> bool {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` fills `head` with a list we only read, then `freeifaddrs` it.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return false;
+    match (os::multicast_up(), refused) {
+        (true, true) => "blocked",
+        (true, false) => "on",
+        (false, _) => "no network",
     }
-    let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
-    let mut found = false;
-    let mut p = head;
-    while let Some(i) = unsafe { p.as_ref() } {
-        let v4 =
-            unsafe { i.ifa_addr.as_ref() }.is_some_and(|a| a.sa_family as i32 == libc::AF_INET);
-        found |= v4 && i.ifa_flags & want == want && i.ifa_flags & libc::IFF_LOOPBACK as u32 == 0;
-        p = i.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(head) };
-    found
 }
 
 /// This user's daemons on this computer, found over loopback: each writes
@@ -1686,52 +1683,26 @@ fn multicast_up() -> bool {
 /// mDNS cannot. A wrong or stale address costs one failed path, nothing more: iroh checks the
 /// member key on every connection.
 mod local {
+    use crate::os::{
+        files::{private, rename},
+        same_computer_dir as dir,
+    };
     use std::net::SocketAddr;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::path::PathBuf;
-
-    /// `/tmp/lightbulb-<uid>`, if it is ours (a directory, not a link, mode 0700),
-    /// kept once it was; one log line the first time it is not.
-    fn dir() -> Option<PathBuf> {
-        static OURS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        if let Some(d) = OURS.get() {
-            return Some(d.clone());
-        }
-        let uid = unsafe { libc::getuid() };
-        let d = PathBuf::from(format!("/tmp/lightbulb-{uid}"));
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
-        let m = std::fs::symlink_metadata(&d).ok();
-        let ok = m.is_some_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
-        if !ok {
-            WARNED.call_once(|| {
-                eprintln!(
-                    "net: {} is not a private folder of this user; daemons on this computer are not found through it",
-                    d.display()
-                )
-            });
-        }
-        ok.then(|| OURS.get_or_init(|| d).clone())
-    }
 
     /// `127.0.0.1:<port> <pid>`, mode 0600, written beside it and renamed into place, so a
     /// reader never sees it empty or half written.
     pub fn publish(key: &str, port: u16) {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let Some(d) = dir() else {
             return;
         };
         let pid = std::process::id();
         let tmp = d.join(format!(".{key}.{pid}.tmp"));
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        let f = private(&mut options).open(&tmp);
         let written = f.and_then(|mut f| write!(f, "127.0.0.1:{port} {pid}"));
-        if written.is_err() || std::fs::rename(&tmp, d.join(key)).is_err() {
+        if written.is_err() || rename(&tmp, &d.join(key)).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -1747,8 +1718,6 @@ mod local {
         let s = std::fs::read_to_string(dir()?.join(key)).ok()?;
         let (addr, pid) = s.split_once(' ')?;
         let pid: u32 = pid.trim().parse().ok()?;
-        // Loopback discovery is macOS-only for now: elsewhere `os::process` errors, so the
-        // file is skipped (Linux follows when there is a Linux build).
         crate::os::process(pid).ok()?;
         addr.parse().ok()
     }
@@ -1767,6 +1736,40 @@ pub(crate) fn proxied() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk error can end the transaction at one entry (here a trigger does): none of the page
+    /// is stored, and all of it waits for the next try.
+    #[test]
+    fn roster_entries_the_disk_refused_wait_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let id = crate::identity::Identity::load_or_create(dir.path()).unwrap();
+        let g = net_ops::genesis(&id, "ann", "mac", "acme", 1);
+        roster::accept(&store, &g, 1).unwrap();
+        let roster = roster::replay(&roster::entries(&store).unwrap());
+        let entry = |name: &str| {
+            let body = serde_json::json!({ "name": name });
+            Entry::signed(&id, vec![g.hash()], roster::Kind::Meta, body, 2)
+        };
+        let page = vec![entry("one"), entry("two"), entry("three")];
+        let sql = |sql: &str| store.conn().execute_batch(sql).unwrap();
+        sql(
+            "CREATE TEMP TRIGGER t BEFORE INSERT ON main.roster WHEN NEW.entry LIKE '%two%' \
+             BEGIN SELECT RAISE(ROLLBACK, 'disk I/O error'); END",
+        );
+        let mut pending = page.clone();
+        assert!(accept_ready(&store, &roster, &mut pending, "ann").is_err());
+        assert_eq!(pending, page);
+        assert_eq!(roster::entries(&store).unwrap().len(), 1, "stored in part");
+        sql("DROP TRIGGER t");
+        assert!(accept_ready(&store, &roster, &mut pending, "ann").unwrap());
+        assert!(pending.is_empty());
+        assert_eq!(roster::entries(&store).unwrap().len(), 4);
+        // Held on disk but not in memory, as after an install that failed: sent again, it counts.
+        assert!(accept_ready(&store, &roster, &mut page.clone(), "ann").unwrap());
+        let roster = roster::replay(&roster::entries(&store).unwrap());
+        assert!(!accept_ready(&store, &roster, &mut page.clone(), "ann").unwrap());
+    }
 
     #[tokio::test]
     async fn a_peer_that_reads_nothing_is_cut_off_at_a_full_queue() {

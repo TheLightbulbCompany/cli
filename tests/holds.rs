@@ -6,11 +6,11 @@ use lightbulb::daemon::net_ops;
 use lightbulb::holds;
 use lightbulb::identity::Identity;
 use lightbulb::net::frames::Frame;
+use lightbulb::os::ipc::Blocking;
 use lightbulb::roster::{self, Entry, Kind, Roster};
 use lightbulb::store::{Session, Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 mod common;
@@ -158,11 +158,11 @@ fn row(key: &str) -> Session {
 }
 
 /// The subscriber events of `e`'s daemon.
-struct Events(BufReader<UnixStream>);
+struct Events(BufReader<Blocking>);
 
 impl Events {
     fn on(e: &Env) -> Events {
-        let mut s = UnixStream::connect(e.state.path().join("sock")).unwrap();
+        let mut s = common::connect(e).unwrap();
         writeln!(s, r#"{{"id":1,"op":"subscribe"}}"#).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         let mut r = BufReader::new(s);
@@ -207,9 +207,10 @@ fn file(e: &Env, key: &str, prompt: &str) -> String {
 /// `pids`, then waits to be killed (withdrawn).
 fn fake_osascript(dir: &std::path::Path) -> (&'static str, String) {
     let d = dir.display();
-    let p = common::script(
+    let p = common::fake_dialog(
         dir,
         &format!("printf '%s\\n' \"$@\" >{d}/args.$$\necho $$ >>{d}/pids\nexec sleep 600"),
+        &[],
     );
     ("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT", p.display().to_string())
 }
@@ -235,6 +236,14 @@ fn the_dialog(dir: &std::path::Path) -> (String, Vec<String>) {
 
 /// Whether process `pid` is gone (or a zombie).
 fn gone(pid: &str) -> bool {
+    #[cfg(windows)]
+    return !lightbulb::os::proc::exists(pid.parse().unwrap());
+    #[cfg(unix)]
+    gone_on_unix(pid)
+}
+
+#[cfg(unix)]
+fn gone_on_unix(pid: &str) -> bool {
     let o = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", pid])
         .output()
@@ -273,13 +282,14 @@ async fn a_dialog_that_gave_up_is_shown_again_by_held() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
     // The first dialog gives up at once; any later one stays up.
-    let fake = common::script(
+    let fake = common::fake_dialog(
         dir.path(),
         &format!(
             "printf '%s\\n' \"$@\" >{d}/args.$$\necho $$ >>{d}/pids\n\
              if [ \"$(wc -l <{d}/pids)\" -eq 1 ]; then echo 'button returned:, gave up:true'; exit 0; fi\n\
              exec sleep 600"
         ),
+        &[("#1", "button returned:, gave up:true")],
     );
     let a = Env::new();
     a.daemon(
@@ -394,7 +404,8 @@ const FOLDER: &str = "/w";
 
 fn dlg(s: &Store, r: &Roster, me: &Identity, h: &holds::Hold) -> (String, Vec<&'static str>) {
     let (t, b, _) = holds::dialog(s, r, &me.key, h, Path::new(FOLDER));
-    (t, b)
+    // A folder is shown with the system's own separator.
+    (t.replace(std::path::MAIN_SEPARATOR, "/"), b)
 }
 
 #[allow(clippy::too_many_arguments)]

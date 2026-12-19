@@ -23,7 +23,7 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
         for e in EVENTS.into_iter().filter(|e| !e.waits()) {
             let timeout = if e == Event::SessionEnd { 3 } else { 10 };
             let mut group = json!({"hooks": [{"type": "command",
-                "command": ctx.hook_command("grok", e.arg()), "timeout": timeout}]});
+                "command": ctx.hook_command("grok", e.arg())?, "timeout": timeout}]});
             if e == Event::PostToolUse {
                 group["matcher"] = json!("*");
             }
@@ -36,7 +36,7 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     }
     let config = dir.join("config.toml");
     let mut owner = Owner::Absent;
-    edit_toml(&config, !ctx.remove, r, |doc| {
+    edit_toml(ctx, &config, r, |doc| {
         let args = toml_edit::Array::from_iter(ctx.mcp_args());
         let fields = [
             ("command", ctx.exe.into()),
