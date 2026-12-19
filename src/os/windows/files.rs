@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
@@ -355,6 +355,33 @@ fn only_ours(f: &File) -> io::Result<bool> {
             };
     }
     Ok(mine)
+}
+
+/// The SID that owns `pipe`, an open end of a named pipe.
+pub(super) fn pipe_owner(pipe: HANDLE) -> io::Result<String> {
+    let (mut owner, mut sd) = (null_mut(), null_mut());
+    // SAFETY: a live pipe handle and out pointers.
+    let e = unsafe {
+        GetSecurityInfo(
+            pipe,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if e != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(e as i32));
+    }
+    // `owner` points into it.
+    let _sd = Descriptor(sd);
+    match owner.is_null() {
+        true => Err(io::ErrorKind::PermissionDenied.into()),
+        false => sid_text(owner),
+    }
 }
 
 fn sid_text(sid: PSID) -> io::Result<String> {

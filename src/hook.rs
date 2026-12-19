@@ -625,17 +625,20 @@ impl Conn {
 
 /// What a person is told when the daemon does not answer within `waited`.
 fn no_answer(waited: Duration) -> String {
-    format!(
-        "The background service did not answer in {} s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.",
-        waited.as_secs()
-    )
+    let why = match os::WINDOWS {
+        true => "Try again.",
+        false => {
+            "If macOS is asking whether lightbulb may read a folder, click Allow, then try again."
+        }
+    };
+    let s = waited.as_secs();
+    format!("The background service did not answer in {s} s. {why}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)] // windows: task 8
     #[test]
     fn a_daemon_that_does_not_answer_is_a_sentence() {
         let (a, _b) = os::ipc::pair().unwrap();
@@ -645,10 +648,13 @@ mod tests {
         };
         conn.wait_up_to(Duration::from_secs(1)).unwrap();
         let e = conn.call("ping", json!({})).unwrap_err().to_string();
+        if os::WINDOWS {
+            let want = "The background service did not answer in 1 s. Try again.";
+            return assert_eq!(e, want);
+        }
         assert_eq!(e, "The background service did not answer in 1 s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.");
     }
 
-    #[cfg(unix)] // windows: task 8
     #[test]
     fn capture_on_a_dead_connection_errs_and_the_wrapper_swallows_it() {
         for e in EVENTS
@@ -674,7 +680,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // windows: task 8
     #[test]
     fn a_huge_tool_input_is_cut_before_it_is_sent() {
         let (a, b) = os::ipc::pair().unwrap();
@@ -705,7 +710,6 @@ mod tests {
         assert_eq!(args["file_path"], "/x/y.rs");
     }
 
-    #[cfg(unix)] // windows: task 8
     #[test]
     fn a_daemon_slow_to_answer_capture_is_not_waited_for() {
         let (a, b) = os::ipc::pair().unwrap();

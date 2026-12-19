@@ -884,7 +884,6 @@ mod tests {
     }
 
     /// One thread, so the daemon's side stands still whenever this test does not await.
-    #[cfg(unix)] // windows: task 8
     #[tokio::test]
     async fn mail_stays_in_the_mailbox_until_its_files_are_copied() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -899,10 +898,13 @@ mod tests {
             s.put_mailbox(&desk.0, "m", 1, i64::MAX).unwrap();
         }
         let out = tempfile::tempdir().unwrap();
+        let sock = out.path().join("sock");
+        let mut listener = os::ipc::bind(&sock).unwrap();
         let unread = || mail::unread(&d.store.lock().unwrap(), &desk, 1).unwrap();
         // An `inbox` call, its connection open.
-        let call = async || {
-            let (mut mine, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let mut call = async || {
+            let mut mine = os::ipc::connect(&sock).await.unwrap();
+            let theirs = os::ipc::accept(&mut listener).await.unwrap();
             tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
             let req = json!({"id": 1, "op": "inbox", "key": desk.0, "wait_secs": 1,
                 "files_to": out.path()});
@@ -921,7 +923,7 @@ mod tests {
             }
             panic!("never copied");
         };
-        let answer = async |c: tokio::net::UnixStream| {
+        let answer = async |c: os::ipc::Stream| {
             let mut line = String::new();
             let mut c = tokio::io::BufReader::new(c);
             c.read_line(&mut line).await.unwrap();

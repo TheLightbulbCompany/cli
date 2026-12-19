@@ -1,4 +1,4 @@
-//! Newline-delimited JSON over the daemon's Unix socket.
+//! Newline-delimited JSON over the daemon's socket (on Windows, its named pipe).
 
 use super::Daemon;
 use crate::agents::listing::{self, Listed};
