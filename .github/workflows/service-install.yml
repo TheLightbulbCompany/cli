@@ -78,7 +78,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     timeout-minutes: 40
-    # PowerShell 7 and 5.1 alike; the account here is the runner's own, so the real task is used.
+    # PowerShell 7; the account here is the runner's own, so the real task is used.
     defaults:
       run:
         shell: pwsh
@@ -113,14 +113,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $new = Join-Path $PWD 'target\debug\lightbulb.exe'
           $want = ((Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+          if (((& $new --version | Out-String).Trim()) -cne "lightbulb $want") { throw "the program just built is not $want" }
           $task = "Lightbulb $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
-          # The daemon that answers: `doctor` of the new program names it when it is older.
+          # The daemon that answers, from doctor's lines `Background service  running` (this version),
+          # `running <old>, not <this>` (older) or `not running`.
           function Doctor { (& $new doctor 2>&1 | ForEach-Object { "$_" }) -join "`n" }
           function Is-Running($ver) {
             for ($i = 0; $i -lt 30; $i++) {
               $d = Doctor
               if ($ver -ceq $want) {
-                if ($d -cmatch '(?m)^[^\r\n]*Background service[^\r\n]*\brunning\b(?![^\r\n]*\bnot\b)') { return }
+                if ($d -cmatch '(?m)^Background service[ \t]+running[ \t]*\r?$') { return }
               } elseif ($d -cmatch "running $([regex]::Escape($ver)), not") { return }
               Start-Sleep -Seconds 1
             }

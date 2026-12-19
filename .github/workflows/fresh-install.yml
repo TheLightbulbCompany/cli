@@ -5,7 +5,8 @@ name: fresh-install
 # message → receipt (an invite is the approval: nothing waits for an Allow). It uses the released
 # CLI only and needs no secret. Run it after each release, once it is signed. `fresh-windows`
 # is the same on the two Windows runners; it can only pass once a signed Windows release exists,
-# and it starts only by hand or from a release, like the jobs above it.
+# and it starts by hand only (a release's own run races the uploads and would be red for a
+# release with no Windows files).
 
 on:
   workflow_dispatch:
@@ -100,13 +101,14 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   fresh-windows:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    # The steps below are written for PowerShell 7 and 5.1 alike. Without a checkout and without
+    # Steps run in PowerShell 7; only the install step runs in 5.1. Without a checkout and without
     # Rust: only the public install line, as a person on Windows 10 runs it (5.1).
     defaults:
       run:

@@ -30,17 +30,8 @@ async fn call(l: &mut Lines<BufReader<ReadHalf>>, w: &mut WriteHalf, req: Value)
     serde_json::from_str(&l.next_line().await.unwrap().unwrap()).unwrap()
 }
 
-/// Where a session's messaging socket is: a file in `home`; on Windows a pipe name nothing serves.
-fn socket_path(home: &Path, sock: &str) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(format!(r"\\.\pipe\lightbulb-test-{sock}"))
-    } else {
-        home.join(sock)
-    }
-}
-
 /// One Claude home for the whole binary (the env var is process-wide): this process is
-/// registered as three Claude sessions, `ok-conv` (socket `ok.sock`), `gone-conv` (`gone.sock`)
+/// registered as three Claude sessions, `ok-conv` (file `ok.sock`), `gone-conv` (`gone.sock`)
 /// and `assign-conv` (`assign.sock`).
 fn claude_home() -> &'static Path {
     static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -57,8 +48,12 @@ fn claude_home() -> &'static Path {
         ] {
             let entry = json!({"pid": me, "sessionId": conv, "cwd": "/tmp", "startedAt": started,
                 "kind": "interactive", "status": "idle",
-                "messagingSocketPath": socket_path(home.path(), sock)});
+                "messagingSocketPath": home.path().join(sock)});
             std::fs::write(dir.join(format!("{file}.json")), entry.to_string()).unwrap();
+            // Windows: a real file, so that only the gate that keeps Claude off there (`PEER_PID`)
+            // can refuse it. On Unix the tests bind a socket at that path.
+            #[cfg(windows)]
+            std::fs::write(home.path().join(sock), "").unwrap();
         }
         std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", home.path());
         home
@@ -66,7 +61,8 @@ fn claude_home() -> &'static Path {
     .path()
 }
 
-/// Starts a daemon; returns its connection and the key of Claude session `conv`, which it lists as push tier.
+/// Starts a daemon; returns its connection and the key of Claude session `conv`, which it lists as push tier
+/// (next step on Windows, where a file at that path is not enough).
 async fn start(
     conv: &str,
 ) -> (
@@ -209,8 +205,9 @@ async fn claude_push_frames_an_assignment_as_one() {
 
 #[tokio::test]
 async fn a_failed_push_leaves_the_mail_for_the_next_hook() {
-    // The socket file exists (so the session is push tier) but nothing listens on it. On Windows
-    // push is off, so nothing is tried and the mail waits just the same.
+    // Unix: the socket file exists (so the session is push tier) but nothing listens on it.
+    // Windows: the file is a plain one and push is off there, so nothing is tried; the mail waits
+    // just the same.
     #[cfg(unix)]
     drop(UnixListener::bind(claude_home().join("gone.sock")).unwrap());
     let (_dir, mut l, mut w, to) = start("gone-conv").await;
