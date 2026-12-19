@@ -24,7 +24,7 @@ jobs:
             asset: lightbulb-windows-arm64.zip
     name: windows (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
