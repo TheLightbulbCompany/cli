@@ -18,6 +18,8 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             asset: lightbulb-windows-arm64.zip
+            # This computer keeps Windows' own windows in front, which a dialog's yes needs.
+            skip: -- --skip the_button_pressed_is_the_answer
     name: windows (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -29,23 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # The arm computer opens with this window over everything; a dialog's yes needs the front.
-      - name: Close the sign-in window
-        shell: powershell
-        run: |
-          Add-Type -Namespace W -Name U -MemberDefinition '
-            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-            public static extern IntPtr FindWindow(string c, string t);
-            [DllImport("user32.dll")]
-            public static extern uint GetWindowThreadProcessId(IntPtr w, out uint id);'
-          $w = [W.U]::FindWindow([NullString]::Value, 'Microsoft account')
-          if ($w -ne [IntPtr]::Zero) {
-            [uint32]$id = 0
-            [void][W.U]::GetWindowThreadProcessId($w, [ref]$id)
-            Get-Process -Id $id -ErrorAction SilentlyContinue
-            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
-          }
-      - run: cargo test
+      - run: cargo test ${{ matrix.skip }}
       # The real memory model (one download), as in ci.yml.
       - run: cargo test --test embed_model --test memory_store -- --include-ignored
         env:

@@ -6,15 +6,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Inbound (1) and block (0) are the values `INetFwRule` holds, whatever language the computer
-/// speaks. A rule Windows made itself often holds a lower-case path, and others hold
-/// `%variables%`; `-eq` ignores case. The firewall's own object, not `Get-NetFirewall…`: those
-/// first load a module, then ask for each rule's program apart, and took over 10 s on Windows on arm.
-/// The action comes first: every look at a rule is a call, and few of the hundreds block.
-const SCRIPT: &str = "$n = 0; (New-Object -ComObject HNetCfg.FwPolicy2).Rules | \
-    Where-Object { $_.Action -eq 0 -and $_.Enabled -and $_.Direction -eq 1 -and \
-    $_.ApplicationName -and [Environment]::ExpandEnvironmentVariables($_.ApplicationName) -eq \
-    $env:LIGHTBULB_FIREWALL_EXE } | ForEach-Object { $n++ }; $n";
+/// The rules as Windows stores them, the computer's own and a company's, in the same words whatever
+/// language it speaks: `v2.31|Action=Block|Active=TRUE|Dir=In|App=C:\a.exe|` (MS-GPFAS).
+/// A rule Windows made itself often holds a lower-case path, and others hold `%variables%`;
+/// `-match` and `-eq` ignore case. Asking the firewall for its rules, by `Get-NetFirewall…` or its
+/// COM object, took over 20 s on Windows on arm.
+const SCRIPT: &str = r"$n = 0
+foreach ($p in 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy',
+    'SOFTWARE\Policies\Microsoft\WindowsFirewall') {
+  $k = Get-Item HKLM:\$p\FirewallRules -ErrorAction SilentlyContinue
+  if (-not $k) { continue }
+  foreach ($v in $k.GetValueNames()) {
+    $r = [string]$k.GetValue($v)
+    if ($r -match '\|Action=Block\|' -and $r -match '\|Active=TRUE\|' -and
+        $r -match '\|Dir=In\|' -and $r -match '\|App=([^|]+)\|' -and
+        [Environment]::ExpandEnvironmentVariables($Matches[1]) -eq $env:LIGHTBULB_FIREWALL_EXE) {
+      $n++
+    }
+  }
+}
+$n";
 
 /// Windows PowerShell, by its full path: nothing on PATH stands in for it.
 fn powershell() -> PathBuf {
@@ -26,7 +37,6 @@ fn powershell() -> PathBuf {
 
 /// Whether an enabled rule blocks what comes in to `exe`, by what its own filter names. A rule
 /// for another program is not counted. No rule, an error or no answer in 10 s: false.
-/// Not known: whether a block set by company policy is among the rules this object lists.
 pub fn firewall_blocks(exe: &Path) -> bool {
     let mut c = Command::new(powershell());
     c.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
