@@ -287,8 +287,17 @@ fn git_in(cwd: &Path) -> Option<(Option<String>, Option<String>)> {
 /// The repo key of origin `url`: `owner/name`, lowercase (the last two segments of its path),
 /// or the bare `name` when the path has one segment. The host, user and port are not part of
 /// it: `git@host:path`, `scheme://user@host:port/path` and a local path all give the path.
+/// Teammates see it: a local path must never go in whole.
 fn repo_key(url: &str) -> Option<String> {
-    let url = url.trim().to_lowercase();
+    repo_key_as(url, os::WINDOWS)
+}
+
+fn repo_key_as(url: &str, windows: bool) -> Option<String> {
+    let mut url = url.trim().to_lowercase();
+    if windows {
+        // As git keeps a path in its config: `C:\\dev\\api`, in quotes when it has a `;` or `#`.
+        url = url.replace('"', "").replace(r"\\", r"\").replace('\\', "/");
+    }
     let path = match url.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
         None => match url.split_once(':') {
@@ -296,7 +305,9 @@ fn repo_key(url: &str) -> Option<String> {
             _ => &url,
         },
     };
-    let mut segs = path.split('/').filter(|s| !s.is_empty()).rev();
+    // The drive of `file:///C:/api` is no folder.
+    let drive = |s: &str| windows && s.ends_with(':');
+    let mut segs = path.split('/').filter(|s| !s.is_empty() && !drive(s)).rev();
     let last = segs.next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
     if name.is_empty() {
@@ -779,6 +790,32 @@ mod tests {
         fs::create_dir_all(&linked).unwrap();
         symlink(main.join(".git"), linked.join(".git")).unwrap();
         assert_eq!(git(linked.to_str().unwrap()), (None, None));
+    }
+
+    #[test]
+    fn a_windows_path_as_origin_gives_its_last_two_parts_at_most() {
+        for (url, key) in [
+            (r"C:\\Users\\Ana\\dev\\api.git", Some("dev/api")),
+            (r"C:\Users\Ana\dev\api", Some("dev/api")),
+            (r"\\\\host\\share\\dev\\api.git", Some("dev/api")),
+            ("//host/share/dev/api.git", Some("dev/api")),
+            ("C:/Users/Ana/dev/api.git", Some("dev/api")),
+            ("file:///C:/Users/Ana/dev/api.git", Some("dev/api")),
+            (r"C:\\api.git", Some("api")),
+            ("C:/api", Some("api")),
+            ("file:///C:/api.git", Some("api")),
+            (r#""C:\\Users\\Ana\\a;b\\api.git""#, Some("a;b/api")),
+            (r"\\\\?\\C:\\Users\\Ana\\dev\\api", Some("dev/api")),
+            ("C:", None),
+            (r"C:\\", None),
+            ("git@github.com:Acme/api.git", Some("acme/api")),
+            ("ssh://git@host:22/acme/api", Some("acme/api")),
+        ] {
+            assert_eq!(repo_key_as(url, true).as_deref(), key, "{url}");
+        }
+        // Elsewhere a `\` is a letter like any other.
+        let key = repo_key_as(r"/srv/a\b.git", false);
+        assert_eq!(key.as_deref(), Some(r"srv/a\b"));
     }
 
     #[test]
