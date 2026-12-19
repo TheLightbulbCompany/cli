@@ -228,7 +228,8 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongW, PostMessageW, GWL_EXSTYLE, WM_CLOSE, WM_KEYDOWN, WS_EX_TOPMOST,
+        FindWindowW, GetWindowLongW, GetWindowTextW, PostMessageW, GWL_EXSTYLE, WM_CLOSE,
+        WM_KEYDOWN, WS_EX_TOPMOST,
     };
 
     const TAB: usize = 0x09;
@@ -236,9 +237,12 @@ mod tests {
     /// Less than `LIMIT_MS`, so that a test that fails does not wait that long.
     const SOON_MS: usize = 10_000;
     const JOIN: usize = FIRST as usize + 1;
+    /// One at a time: each takes the keyboard as it opens, and a yes needs it for `SETTLE_MS`.
+    static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// What `ask` answers once `act` was done to its window.
     fn asked(title: &str, limit_ms: usize, act: impl FnOnce(HWND)) -> Option<String> {
+        let _alone = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
         let name: Vec<u16> = title.encode_utf16().chain([0]).collect();
         let t = title.to_string();
         let asking = std::thread::spawn(move || {
@@ -286,9 +290,14 @@ mod tests {
     #[test]
     fn the_button_pressed_is_the_answer() {
         // Pressed until it is taken, which closes the window. It must be in front for that.
-        // SAFETY: the window, or one that is gone, which is refused; no pointers.
+        // SAFETY: the window, or one that is gone, which is refused; a buffer with its length.
         let press = |w| unsafe {
-            SetForegroundWindow(w);
+            // Shown when the test fails: which window had the keyboard, and was it given up.
+            let (mut name, front) = ([0u16; 80], GetForegroundWindow());
+            let len = GetWindowTextW(front, name.as_mut_ptr(), name.len() as i32);
+            let name = String::from_utf16_lossy(&name[..len as usize]);
+            let given = SetForegroundWindow(w);
+            println!("in front: {name:?}, ours: {}, given: {given}", front == w);
             PostMessageW(w, TDM_CLICK_BUTTON as u32, JOIN, 0) != 0
         };
         let got = asked("lightbulb test: join", SOON_MS, |w| {
