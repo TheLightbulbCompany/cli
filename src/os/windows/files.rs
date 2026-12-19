@@ -38,6 +38,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 /// The computer's own account (the services that index, back up and scan files).
 const SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
 
 /// Creates `p` (and its parents) for this user only; one that exists is narrowed.
 pub fn private_dir(p: &Path) -> io::Result<()> {
@@ -61,7 +62,7 @@ pub fn private_dir(p: &Path) -> io::Result<()> {
 /// be there.
 pub fn new_private_dir(p: &Path) -> io::Result<()> {
     own_what_we_create();
-    let sd = private_to_us(true)?;
+    let sd = Descriptor::parse(&private_to_us(true)?)?;
     let attributes = sd.attributes();
     let name = wide(p)?;
     // SAFETY: a NUL-terminated path, and a descriptor that lives across the call.
@@ -72,12 +73,50 @@ pub fn new_private_dir(p: &Path) -> io::Result<()> {
     make_private(p)
 }
 
-/// Makes `p` (a folder or a file) this user's only. A folder's files inherit that from it, also
-/// the ones already there.
-// ponytail: a file already there with entries of its own, not inherited, keeps them; only the
-// folder being open to others before could have made one.
+/// Makes `p` (a folder or a file) this user's only; one that belongs to another account is an
+/// error. A folder that was open to others is closed first, and then everything inside it is made
+/// this user's only too: on Windows a file can be opened by its path whatever its folder allows.
+/// Until all of that worked the folder is not private (`is_private`), and the next call starts over.
+// ponytail: what another account already holds open stays open to it until it lets go.
 pub fn make_private(p: &Path) -> io::Result<()> {
-    narrow(|access| open_acl(p, access))
+    let open = |access| open_acl(p, access);
+    let f = open(READ_CONTROL)?;
+    if !f.metadata()?.is_dir() {
+        return narrow(open);
+    }
+    if only_ours(&f, true)? {
+        return Ok(());
+    }
+    can_be_ours(&f)?;
+    let me = user_sid()?;
+    // Without the computer's own account's entry: the mark of a folder not done yet.
+    set(&open, &format!("O:{me}D:P(A;OICI;FA;;;{me})"))?;
+    narrow_inside(p)?;
+    set(&open, &private_to_us(true)?)?;
+    check(&f, true)
+}
+
+/// `make_private` for everything inside the folder `p`, following no link.
+fn narrow_inside(p: &Path) -> io::Result<()> {
+    for e in std::fs::read_dir(p)? {
+        let e = e?;
+        let inside = e.path();
+        let done = narrow(|access| {
+            OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&inside)
+        });
+        match done {
+            // Removed meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            r => r?,
+        }
+        if e.file_type()?.is_dir() {
+            narrow_inside(&inside)?;
+        }
+    }
+    Ok(())
 }
 
 /// `make_private` for an open file.
@@ -96,7 +135,7 @@ pub fn make_private_open(f: &File) -> io::Result<()> {
 
 /// Whether `p` is this user's only, as `make_private` leaves it.
 pub fn is_private(p: &Path) -> io::Result<bool> {
-    only_ours(&open_acl(p, READ_CONTROL)?)
+    only_ours(&open_acl(p, READ_CONTROL)?, true)
 }
 
 /// A file `o` creates is this user's only: it inherits that from its folder (`private_dir`).
@@ -163,7 +202,7 @@ fn open_acl(p: &Path, access: u32) -> io::Result<File> {
 }
 
 /// `p` for a call that takes a wide string, in the form that may be longer than 260 characters.
-fn wide(p: &Path) -> io::Result<Vec<u16>> {
+pub(super) fn wide(p: &Path) -> io::Result<Vec<u16>> {
     let p = std::path::absolute(p)?;
     let kind = match p.components().next() {
         Some(Component::Prefix(x)) => Some(x.kind()),
@@ -233,21 +272,41 @@ impl Drop for Descriptor {
 
 /// Full control for this user and the computer's own account, nothing inherited, this user the
 /// owner; what is made inside a `folder` inherits it.
-fn private_to_us(folder: bool) -> io::Result<Descriptor> {
+fn private_to_us(folder: bool) -> io::Result<String> {
     let (me, inherit) = (user_sid()?, if folder { "OICI" } else { "" });
-    Descriptor::parse(&format!(
+    Ok(format!(
         "O:{me}D:P(A;{inherit};FA;;;{me})(A;{inherit};FA;;;SY)"
     ))
 }
 
-/// Makes what `open` opens (for the access it is given) this user's only. Checked after: a disk
-/// that cannot keep an access list is an error, never taken for private.
+/// Makes what `open` opens (for the access it is given), not what is inside it, this user's only.
 fn narrow(open: impl Fn(u32) -> io::Result<File>) -> io::Result<()> {
     let f = open(READ_CONTROL)?;
-    if only_ours(&f)? {
+    if only_ours(&f, false)? {
         return Ok(());
     }
-    let sd = private_to_us(f.metadata()?.is_dir())?;
+    can_be_ours(&f)?;
+    set(&open, &private_to_us(f.metadata()?.is_dir())?)?;
+    check(&f, false)
+}
+
+/// An error when `f` belongs to an account that is neither this user nor the computer's: what it
+/// holds is not this user's, and an owner can always let itself back in.
+fn can_be_ours(f: &File) -> io::Result<()> {
+    let (owner, ..) = security_of(f)?;
+    match &*owner {
+        ADMINISTRATORS | SYSTEM => Ok(()),
+        o if o == user_sid()? => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "it, or something in it, belongs to another Windows account",
+        )),
+    }
+}
+
+/// The access list and owner `sddl` gives, on what `open` opens.
+fn set(open: &impl Fn(u32) -> io::Result<File>, sddl: &str) -> io::Result<()> {
+    let sd = Descriptor::parse(sddl)?;
     let (owner, acl) = sd.parts()?;
     // The access list first: it gives this user the right to take the ownership.
     for (access, what, owner, acl) in [
@@ -277,7 +336,12 @@ fn narrow(open: impl Fn(u32) -> io::Result<File>) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(e as i32));
         }
     }
-    match only_ours(&f)? {
+    Ok(())
+}
+
+/// A disk that cannot keep an access list is an error, never taken for private.
+fn check(f: &File, whole: bool) -> io::Result<()> {
+    match only_ours(f, whole)? {
         true => Ok(()),
         false => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -286,10 +350,8 @@ fn narrow(open: impl Fn(u32) -> io::Result<File>) -> io::Result<()> {
     }
 }
 
-/// Whether `f`, opened with `READ_CONTROL`, belongs to this user, and gives this user all and
-/// nobody else but the computer's own account anything. A folder must also pass that on to what
-/// is made inside it, and take nothing from the folder it is in.
-fn only_ours(f: &File) -> io::Result<bool> {
+/// `f`'s owner, its access list (null: everyone is let in), and the descriptor that list is in.
+fn security_of(f: &File) -> io::Result<(String, *mut ACL, Descriptor)> {
     let (mut owner, mut acl, mut sd) = (null_mut(), null_mut::<ACL>(), null_mut());
     // SAFETY: a live file handle and out pointers.
     let e = unsafe {
@@ -309,9 +371,21 @@ fn only_ours(f: &File) -> io::Result<bool> {
     }
     // `owner` and `acl` point into it.
     let sd = Descriptor(sd);
+    let owner = match owner.is_null() {
+        true => String::new(),
+        false => sid_text(owner)?,
+    };
+    Ok((owner, acl, sd))
+}
+
+/// Whether `f`, opened with `READ_CONTROL`, belongs to this user, and gives this user all and
+/// nobody else but the computer's own account anything. A folder must also pass that on to what
+/// is made inside it. With `whole` (a folder asked about for itself, not as part of one) it must
+/// take nothing from the folder it is in, and have the entry `make_private` adds last.
+fn only_ours(f: &File, whole: bool) -> io::Result<bool> {
+    let (owner, acl, sd) = security_of(f)?;
     let me = user_sid()?;
-    // No access list at all lets everyone in.
-    if owner.is_null() || acl.is_null() || sid_text(owner)? != me {
+    if acl.is_null() || owner != me {
         return Ok(false);
     }
     let (mut control, mut revision) = (0, 0);
@@ -320,10 +394,11 @@ fn only_ours(f: &File) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     let folder = f.metadata()?.is_dir();
-    if folder && control & SE_DACL_PROTECTED == 0 {
+    let whole = whole && folder;
+    if whole && control & SE_DACL_PROTECTED == 0 {
         return Ok(false);
     }
-    let mut mine = false;
+    let (mut mine, mut systems) = (false, false);
     // SAFETY: not null (above), and inside `sd`.
     for i in 0..unsafe { (*acl).AceCount } {
         let mut ace: *mut c_void = null_mut();
@@ -344,6 +419,7 @@ fn only_ours(f: &File) -> io::Result<bool> {
         if who != me && who != SYSTEM {
             return Ok(false);
         }
+        systems |= who == SYSTEM;
         let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
         let flags = u32::from(header.AceFlags) & (inherit | INHERIT_ONLY_ACE);
         mine |= who == me
@@ -354,7 +430,7 @@ fn only_ours(f: &File) -> io::Result<bool> {
                 flags & INHERIT_ONLY_ACE == 0
             };
     }
-    Ok(mine)
+    Ok(mine && (systems || !whole))
 }
 
 fn sid_text(sid: PSID) -> io::Result<String> {
@@ -630,6 +706,63 @@ mod tests {
         everyone(&out);
         make_private_open(&File::open(&out).unwrap()).unwrap();
         assert!(is_private(&out).unwrap());
+    }
+
+    fn icacls(p: &Path, args: &[&str]) {
+        let out = Command::new("icacls").arg(p).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    fn what_was_inside_an_open_folder_is_closed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state");
+        let sub = p.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in [p.join("own-entry"), sub.join("deep")] {
+            std::fs::write(&f, "x").unwrap();
+            icacls(&f, &["/inheritance:d", "/grant", "*S-1-1-0:F"]);
+        }
+        // A link out of the folder is not followed.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        icacls(&outside, &["/grant", "*S-1-1-0:R"]);
+        junction(&p.join("link"), &outside);
+        private_dir(&p).unwrap();
+        assert!(is_private(&p).unwrap());
+        for f in [p.join("own-entry"), sub.join("deep")] {
+            assert_eq!(acl(&f).2, ours());
+            assert_eq!(acl(&f).0, me());
+        }
+        assert!(acl(&outside).2.iter().any(|e| e.starts_with("S-1-1-0 ")));
+        // Anything made there from now on is private too.
+        std::fs::write(sub.join("new"), "x").unwrap();
+        assert!(is_private(&sub.join("new")).unwrap());
+    }
+
+    #[test]
+    fn a_folder_of_another_account_is_refused() {
+        // The "local service" account.
+        const OTHER: [&str; 2] = ["/setowner", "*S-1-5-19"];
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("theirs");
+        std::fs::create_dir(&p).unwrap();
+        icacls(&p, &OTHER);
+        assert!(private_dir(&p).is_err());
+        assert_eq!(acl(&p).0, "S-1-5-19", "nothing is changed");
+        // One of this user's that holds a file of theirs: refused each time, never private.
+        let p = dir.path().join("ours");
+        std::fs::create_dir(&p).unwrap();
+        let f = p.join("theirs");
+        std::fs::write(&f, "x").unwrap();
+        icacls(&f, &OTHER);
+        for _ in 0..2 {
+            assert!(private_dir(&p).is_err());
+            assert!(!is_private(&p).unwrap());
+        }
+        std::fs::remove_file(&f).unwrap();
+        private_dir(&p).unwrap();
+        assert!(is_private(&p).unwrap());
     }
 
     #[test]
