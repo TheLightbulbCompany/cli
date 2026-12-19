@@ -1433,8 +1433,8 @@ fn apply(d: &Daemon, pending: &mut Vec<Entry>, from: &str) -> Result<Vec<String>
 }
 
 /// Stores the `pending` entries whose parents `roster` or the store now holds, in order, until
-/// none is left that can be, in one commit: whether any was. On an error nothing was stored and
-/// all of them wait again.
+/// none is left that can be, in one commit: whether `roster` now lacks any. On an error nothing
+/// was stored and all of them wait again.
 fn accept_ready(
     store: &Store,
     roster: &Roster,
@@ -1455,10 +1455,13 @@ fn accept_ready(
                 let ready = !ended() && e.parents.iter().all(known);
                 if ready {
                     match roster::accept(store, e, now) {
-                        Ok(true) => {
-                            stored.insert(e.hash());
+                        // One the store held but memory does not: its install failed before.
+                        Ok(new) => {
+                            let hash = e.hash();
+                            if new || !roster.knows(&hash) {
+                                stored.insert(hash);
+                            }
                         }
-                        Ok(false) => {}
                         Err(err) => eprintln!("net: refused a roster entry from {from}: {err}"),
                     }
                 }
@@ -1762,6 +1765,10 @@ mod tests {
         assert!(accept_ready(&store, &roster, &mut pending, "ann").unwrap());
         assert!(pending.is_empty());
         assert_eq!(roster::entries(&store).unwrap().len(), 4);
+        // Held on disk but not in memory, as after an install that failed: sent again, it counts.
+        assert!(accept_ready(&store, &roster, &mut page.clone(), "ann").unwrap());
+        let roster = roster::replay(&roster::entries(&store).unwrap());
+        assert!(!accept_ready(&store, &roster, &mut page.clone(), "ann").unwrap());
     }
 
     #[tokio::test]

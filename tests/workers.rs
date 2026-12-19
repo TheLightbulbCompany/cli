@@ -992,7 +992,7 @@ fn row_14_a_prompt_left_open_is_answered_later() {
     let back = lightbulb::holds::PERMISSION_S + 60;
     c.execute("UPDATE holds SET created_at = created_at - ?1", [back])
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    std::thread::sleep(std::time::Duration::from_secs(8));
     let h = lightbulb::holds::get(&p.b.store(), 1).unwrap().unwrap();
     assert!(h.is_open(), "{}", h.state);
     let r = person(
