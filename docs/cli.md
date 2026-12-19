@@ -6,7 +6,8 @@ Run `lightbulb <command> --help` for the full text in your terminal.
 
 Commands that change who is in the team or how it connects (`held`, `remove`, `relay <url>`,
 `leave`) must be run by a person at a terminal, not by an agent. Run from an agent, they answer
-`Run this from your own terminal, not from an agent.` An agent may run `invite` (its
+`Run this from your own terminal, not from an agent.` On Windows, some of these are also refused in
+Git Bash: use PowerShell. An agent may run `invite` (its
 person presses Invite in a dialog first; always one-time; its person is told when it is used, with a
 Remove button), `join`, `approve` and
 `decline`.
