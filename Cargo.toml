@@ -27,7 +27,7 @@ rand = "0.10"
 rmcp = { version = "3.6.0", features = ["server", "transport-io"] }
 # The local embedding model (`embed_model`): static, pure Rust. tokenizers is named only to pick
 # its pure-Rust regex (fancy-regex), not onig or the C++ suffix array.
-model2vec-rs = { version = "0.3", default-features = false }
+model2vec-rs = { version = "0.5", default-features = false }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
 regex = "1"
