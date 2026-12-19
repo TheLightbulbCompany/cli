@@ -93,16 +93,15 @@ fn release(dir: &Path, tag: &str, sum: Option<&str>) {
     for p in &PROGRAMS[1..] {
         fs::copy(&made, stage.join(p)).unwrap();
     }
-    pack(dir, &[], &[]);
+    pack(dir, &[]);
     sign(dir, tag, sum);
 }
 
-/// The archive of `stage`'s programs and of `more`, made with tar's `options`. `-a`: a zip or a
-/// tar.gz, by its name.
-fn pack(dir: &Path, options: &[&str], more: &[&str]) {
+/// The archive of `stage`'s programs and of `more`, named from there. `-a`: a zip or a tar.gz, by
+/// its name; `-P`: a `../` stays.
+fn pack(dir: &Path, more: &[&str]) {
     let o = Command::new(os::system_program("tar"))
-        .args(["-a", "-cf", ASSET])
-        .args(options)
+        .args(["-a", "-P", "-cf", ASSET])
         .args(["-C", "stage"])
         .args(PROGRAMS)
         .args(more)
@@ -310,10 +309,20 @@ fn an_update_replaces_a_running_program() {
         c.kill().unwrap();
         c.wait().unwrap();
     }
-    for p in PROGRAMS {
-        os::proc::sweep_replaced(&bin.join(p));
+    let mut left = vec![];
+    // Windows can hold a program's file for a moment after it ended; a real start sweeps again.
+    for _ in 0..50 {
+        for p in PROGRAMS {
+            os::proc::sweep_replaced(&bin.join(p));
+        }
+        let all = fs::read_dir(&bin).unwrap();
+        left = all.map(|e| e.unwrap().file_name()).collect();
+        if left.len() == PROGRAMS.len() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert_eq!(fs::read_dir(&bin).unwrap().count(), PROGRAMS.len());
+    assert_eq!(left.len(), PROGRAMS.len(), "{left:?}");
     assert_eq!(installed(&env), "lightbulb 9.9.9");
 }
 
@@ -354,13 +363,8 @@ fn an_archive_entry_outside_the_folder_is_not_written() {
     let rel = tempfile::tempdir().unwrap();
     release(rel.path(), "v9.9.9", None);
     // One folder up from where it is unpacked is the installed programs' own.
-    fs::write(rel.path().join("stage/evil"), "evil").unwrap();
-    let up = if cfg!(target_os = "linux") {
-        "--transform=s,^evil,../evil," // GNU tar
-    } else {
-        "-s,^evil,../evil,"
-    };
-    pack(rel.path(), &["-P", up], &["evil"]);
+    fs::write(rel.path().join("evil"), "evil").unwrap();
+    pack(rel.path(), &["../evil"]);
     sign(rel.path(), "v9.9.9", None);
     let list = Command::new(os::system_program("tar"))
         .args(["-P", "-tf", ASSET])
