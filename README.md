@@ -23,7 +23,15 @@ The four-word code works once, for 10 minutes, while your computer is on. `invit
 
 Then each of you opens (or restarts) a Claude Code, Codex, Cursor, Grok CLI or OpenCode session in a project folder, and sees the others' sessions with `lightbulb who --all`.
 
-Runs on Apple-silicon Macs (macOS 13+) and Linux (arm64, x86_64); on Windows, use WSL. The installer checks the download's checksum, puts the binary at `~/.lightbulb/connect/bin/lightbulb`, adds `lightbulb` to your PATH (open a new terminal once), wires every supported agent, and on a Mac starts the background service. On Linux there is no service manager: the CLI starts the daemon when a command needs it, or run `lightbulb daemon` under tmux or systemd. Mac builds are signed and notarized.
+Runs on Apple-silicon Macs (macOS 13+), Linux (arm64, x86_64) and Windows 10/11 (x64, arm64; see below). The installer checks the download's checksum, puts the binary at `~/.lightbulb/connect/bin/lightbulb`, adds `lightbulb` to your PATH (open a new terminal once), wires every supported agent, and on a Mac starts the background service. On Linux there is no service manager: the CLI starts the daemon when a command needs it, or run `lightbulb daemon` under tmux or systemd. Mac builds are signed and notarized.
+
+**On Windows**, in PowerShell:
+
+```powershell
+irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
+```
+
+To join a team in the same step: `& ([scriptblock]::Create((irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1))) join five-fetal-flick-drone`. To pin a version, set `$env:LIGHTBULB_VERSION = '0.12.0'` first. The installer refuses a download whose checksum does not match. Windows builds are not signed yet, so Windows may warn; Smart App Control, if it is on, blocks unsigned programs and Lightbulb cannot run there until it is signed.
 
 Updates install themselves daily (`lightbulb update` does it now). `lightbulb setup --remove` takes everything out. To pin a version: `curl -fsSL https://thelightbulb.company/install.sh | LIGHTBULB_VERSION=v0.10.0 sh`. Homebrew (`brew install thelightbulbcompany/tap/lightbulb && lightbulb setup`) and npm (`npm i -g lightbulb-cli && lightbulb setup`) install the same binary on a Mac.
 
