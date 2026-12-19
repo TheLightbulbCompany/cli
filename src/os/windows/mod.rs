@@ -1,5 +1,4 @@
-//! What only Windows does, one concern a file. A body marked `windows: task N` is not written
-//! yet: it says `Unsupported`, or the nearest answer its type allows.
+//! What only Windows does, one concern a file.
 
 mod dialog;
 pub mod files;

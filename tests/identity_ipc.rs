@@ -89,7 +89,7 @@ impl Drop for TestKeychain {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")] // unix only: the Keychain is a Mac's; for the sealed file see `identity::tests`
 #[test]
 fn the_key_is_not_on_disk_on_macos() {
     use lightbulb::identity::Identity;
@@ -114,7 +114,7 @@ fn the_key_is_not_on_disk_on_macos() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")] // unix only: the Keychain is a Mac's; for the sealed file see `identity::tests`
 #[test]
 fn an_existing_key_file_moves_into_the_keychain_once() {
     use lightbulb::identity::Identity;

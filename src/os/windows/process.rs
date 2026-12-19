@@ -31,8 +31,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// Whether `ipc::peer_pid` works here (Claude pushes need it).
-// windows: task 21
+/// Whether a note is pushed into Claude Code here. No: nobody has read its messaging pipe, or how
+/// one signs in to it, on a signed-in Windows computer.
 pub const PEER_PID: bool = false;
 
 /// 1970-01-01 in `FILETIME`'s count: 100 ns steps since 1601.

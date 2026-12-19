@@ -1,7 +1,8 @@
 //! Stands in for the program that shows dialogs, in the Windows tests (`common::fake_dialog`).
 //! In its own folder it writes each dialog's arguments, a line each, to `args.<pid>` and `log`, its
 //! title to `started` and its pid to `pids`; then it answers by `rules`, or waits for a file
-//! `<title>.answer` and prints what that holds (nothing: Allow).
+//! `<title>.answer` and prints what that holds (nothing: Allow), or takes a file `answer`, the name
+//! of the button one dialog is clicked.
 
 use std::io::Write;
 use std::{env, fs, process, thread, time::Duration};
@@ -37,6 +38,11 @@ fn main() {
         if let Ok(answer) = fs::read_to_string(dir.join(format!("{title}.answer"))) {
             let allow = "button returned:Allow, gave up:false";
             return println!("{}", if answer.is_empty() { allow } else { &answer });
+        }
+        let mine = dir.join(format!("answer.{pid}"));
+        if fs::rename(dir.join("answer"), &mine).is_ok() {
+            let button = fs::read_to_string(mine).unwrap();
+            return println!("button returned:{button}, gave up:false");
         }
         thread::sleep(Duration::from_millis(20));
     }

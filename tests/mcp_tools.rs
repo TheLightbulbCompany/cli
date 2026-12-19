@@ -756,7 +756,7 @@ fn codex_calls_pick_their_thread_from_meta() {
     assert_eq!(this[0]["session_id"], t1.as_str());
 }
 
-#[cfg(unix)] // windows: task 21
+#[cfg(unix)] // unix only: nothing is pushed into Claude Code on Windows, so no push can fail
 #[test]
 fn a_failed_push_brings_the_unread_note_back() {
     let net = Net::new();

@@ -236,7 +236,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Mac paths; Windows' are in `cursor_is_its_cli_or_its_app_on_windows`
+    #[cfg(unix)] // unix only: Mac paths; Windows' are in `cursor_is_its_cli_or_its_app_on_windows`
     #[test]
     fn cursor_is_its_cli_or_its_app() {
         for path in [

@@ -872,7 +872,7 @@ mod tests {
     /// A same-uid process that made itself non-dumpable (`cua-spacesd`) hides its `exe`: it is
     /// named instead, so its step resolves (not an agent), and the same process installed as
     /// `claude` is still caught by that name.
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: PR_SET_DUMPABLE, which hides an exe, is Linux's
     #[test]
     fn a_hidden_same_uid_process_is_named() {
         let args = [
@@ -911,7 +911,7 @@ mod tests {
         claude.wait().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: PR_SET_DUMPABLE, which hides an exe, is Linux's
     #[test]
     #[ignore = "a helper the test above runs: non-dumpable, prints its pid, sleeps"]
     fn nondumpable_sleep() {

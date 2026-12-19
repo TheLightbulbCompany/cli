@@ -1122,14 +1122,13 @@ pub fn workers(args: &[String]) -> Result<i32> {
                 None => println!("No result yet."),
             }
             if let Some(c) = w["conversation"].as_str() {
-                let resume = match f(&w, "provider").as_str() {
-                    "codex" => format!("codex resume {c}"),
-                    "cursor" => format!("cursor-agent --resume {c}"),
-                    "grok" => format!("grok -r {c}"),
-                    "opencode" => format!("opencode -s {c}"),
-                    _ => format!("claude --resume {c}"),
-                };
-                println!("Resume it: cd {} && {resume}", f(&w, "folder"));
+                let (provider, folder) = (f(&w, "provider"), f(&w, "folder"));
+                let resume = |cwd| crate::sessions::resume(&provider, c, cwd).unwrap_or_default();
+                if os::WINDOWS {
+                    println!("Resume it: {}", resume(&folder));
+                } else {
+                    println!("Resume it: cd {folder} && {}", resume(""));
+                }
             }
         }
         ["stop", handle] => {
@@ -1900,7 +1899,7 @@ fn shell_profile(home: &Path) -> PathBuf {
     let shell = std::env::var("SHELL").unwrap_or_default();
     let name = match shell.rsplit('/').next().unwrap_or_default() {
         "zsh" => ".zshrc",
-        "bash" if cfg!(target_os = "macos") => ".bash_profile",
+        "bash" if os::MACOS => ".bash_profile",
         "bash" => ".bashrc",
         _ => ".profile",
     };
@@ -2287,7 +2286,7 @@ pub fn doctor() -> Result<i32> {
         };
         row("Relay", true, &state, "", "");
     }
-    if cfg!(target_os = "macos") && up && call("status").is_some_and(|r| r["lan"] == "blocked") {
+    if os::MACOS && up && call("status").is_some_and(|r| r["lan"] == "blocked") {
         let fix = "Allow lightbulb in System Settings > Privacy & Security > Local Network";
         row("Local network", false, "", "blocked by macOS", fix);
     }

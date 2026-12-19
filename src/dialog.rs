@@ -207,7 +207,7 @@ mod tests {
         assert!(a[i + 1..].contains(&t.to_string()));
     }
 
-    #[cfg(unix)] // on Windows: the tests of `os::windows::dialog`
+    #[cfg(unix)] // unix only: it reads osascript's arguments; on Windows see the tests of `os::windows::dialog`
     #[test]
     fn decline_is_the_default_button() {
         let a = args("T", "x", &["Decline", "Allow"]);

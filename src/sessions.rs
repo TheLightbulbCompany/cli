@@ -729,7 +729,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Windows' form: `resume_lines_work_in_powershell`
+    #[cfg(unix)] // unix only: Windows' form is `resume_lines_work_in_powershell`
     #[test]
     fn resume_starts_in_the_conversations_folder() {
         assert_eq!(

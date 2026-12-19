@@ -50,7 +50,7 @@ pub fn code_page() -> u32 {
     65001
 }
 
-/// Whether `ipc::peer_pid` works here (Claude pushes need it).
+/// Whether a note is pushed into Claude Code here: the push checks the socket's `ipc::peer_pid`.
 pub const PEER_PID: bool = true;
 
 pub fn home_dir() -> Option<PathBuf> {

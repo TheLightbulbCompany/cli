@@ -1018,7 +1018,7 @@ fn hook_command_quotes_the_executable() {
     assert!(!ctx.is_ours(&format!("'{APP}' local-session-hook grok stop")));
 }
 
-#[cfg(unix)] // files have no mode on Windows
+#[cfg(unix)] // unix only: files have no mode on Windows
 #[test]
 fn backups_and_rewrites_keep_the_source_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -1171,7 +1171,7 @@ fn a_codex_hook_in_a_shared_group_says_codex_will_ask() {
     assert!(config.contains(":session_start:0:0"), "{config}");
 }
 
-#[cfg(unix)] // OpenCode's line differs on Windows: `opencode_advice_on_windows_names_no_unix_command`
+#[cfg(unix)] // unix only: OpenCode's line differs, see `opencode_advice_on_windows_names_no_unix_command`
 #[test]
 fn the_closing_words_name_what_is_connected_and_the_command_to_type() {
     assert_eq!(

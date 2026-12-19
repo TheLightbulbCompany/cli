@@ -33,6 +33,7 @@ pub use windows::*;
 compile_error!("Lightbulb builds for macOS, Linux and Windows only");
 
 pub const WINDOWS: bool = cfg!(windows);
+pub const MACOS: bool = cfg!(target_os = "macos");
 /// Whether an agent's `team.join` waits for its person's yes: where the Spark app runs, whose
 /// agents a hosted page can drive.
 pub const ASKS_BEFORE_JOIN: bool = cfg!(any(target_os = "macos", windows));
@@ -112,7 +113,7 @@ mod tests {
         assert!(!dir.path().join("b").exists());
     }
 
-    #[cfg(unix)] // on Windows: the tests of `windows::process`
+    #[cfg(unix)] // unix only: launchd, systemd and parent_id; on Windows see the tests of `windows::process`
     #[test]
     fn own_process_and_parent_are_found() {
         let me = process(std::process::id()).unwrap();
@@ -141,7 +142,7 @@ mod tests {
 
     /// A birth is since boot, never on the epoch through `btime`, which a clock step moves
     /// (WSL's host sync): a birth read after one would match no registered session.
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: Linux counts a birth since boot, the others from a fixed day
     #[test]
     fn a_birth_does_not_move_with_the_clock() {
         let me = process(std::process::id()).unwrap();
@@ -168,7 +169,7 @@ mod tests {
 
     /// A refused `exe` is named by `comm`, or by `argv[0]` when that is an agent `comm` misses;
     /// every agent name `classify` matches fits `comm`'s 15 bytes.
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: only Linux names a process by `comm`
     #[test]
     fn a_refused_exe_is_named() {
         use crate::agents::caller::classify;
@@ -202,7 +203,7 @@ mod tests {
 
     /// An agent whose binary is replaced mid-session keeps its path (Linux says
     /// `<path> (deleted)`).
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")] // unix only: only Linux adds ` (deleted)` to the path
     #[test]
     fn a_replaced_binary_keeps_its_path() {
         let dir = tempfile::tempdir().unwrap();

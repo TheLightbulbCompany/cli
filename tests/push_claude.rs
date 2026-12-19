@@ -115,7 +115,7 @@ async fn receipt(
         .clone()
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // unix only: nothing is pushed into Claude Code on Windows
 #[tokio::test]
 async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered() {
     let listener = UnixListener::bind(claude_home().join("ok.sock")).unwrap();
@@ -159,7 +159,7 @@ async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered(
 }
 
 /// An assignment is pushed with its own header: its done_when and deadline, and how to answer.
-#[cfg(unix)]
+#[cfg(unix)] // unix only: nothing is pushed into Claude Code on Windows
 #[tokio::test]
 async fn claude_push_frames_an_assignment_as_one() {
     let listener = UnixListener::bind(claude_home().join("assign.sock")).unwrap();

@@ -1066,7 +1066,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"x");
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: it is about the names that Windows refuses
     #[test]
     fn a_name_only_windows_refuses_is_kept() {
         let out = tempfile::tempdir().unwrap();

@@ -489,7 +489,7 @@ fn an_agents_join_waits_for_the_person() {
 
 /// The desktop app exists only on macOS and Windows: elsewhere an agent joins as before, nobody
 /// asked.
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")] // unix only: Windows asks, as a Mac does
 #[test]
 fn off_macos_an_agent_joins_with_no_dialog() {
     let (a, b, t) = agent_joiner(&[dialog("Don't join")]);

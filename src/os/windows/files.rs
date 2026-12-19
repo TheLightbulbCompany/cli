@@ -638,8 +638,8 @@ pub fn make_executable(_p: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether this user owns `p`.
-// windows: task 21
+/// Whether this user owns `p`. Only a push into Claude Code asks, and none is tried here
+/// (`PEER_PID`); an error refuses it.
 pub fn is_ours(_p: &Path) -> io::Result<bool> {
     unsupported()
 }

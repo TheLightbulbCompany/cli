@@ -798,7 +798,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // there are no FIFOs on Windows
+    #[cfg(unix)] // unix only: there are no FIFOs on Windows
     #[test]
     fn a_fifo_named_head_does_not_block() {
         let d = tempfile::tempdir().unwrap();
