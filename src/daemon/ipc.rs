@@ -632,6 +632,8 @@ fn capture_op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, person: boo
             let Some(sid) = who(body) else {
                 return Err("bad".into());
             };
+            // One commit: the hook waits 250 ms for this answer.
+            let tx = store.begin()?;
             capture::set_tokens(
                 &store,
                 &sid,
@@ -647,6 +649,7 @@ fn capture_op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, person: boo
                 Some(key) => store.nudge(&sid, key, now() as i64)?,
                 None => false,
             };
+            tx.commit()?;
             Ok(json!({ "nudge": nudge }))
         }
         "capture.session_end" => {
