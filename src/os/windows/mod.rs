@@ -6,9 +6,11 @@ pub mod ipc;
 pub mod proc;
 mod process;
 mod secret;
+mod tools;
 
 pub use process::*;
 pub use secret::*;
+pub use tools::*;
 
 use std::ffi::OsString;
 use std::io;

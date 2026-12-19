@@ -3,6 +3,7 @@
 
 use super::acp::Acp;
 use super::driver::{find, uncommented};
+use crate::os;
 use crate::store::Store;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -28,9 +29,6 @@ pub const FOLDER_CONFIG: &str = "this worker's folder has a Grok CLI config that
 
 /// Exactly what follows the program: ACP over stdio, never joining a shared leader.
 pub const ARGS: &[&str] = &["agent", "--no-leader", "stdio"];
-
-/// Where installers put Grok CLI outside a home.
-const SYSTEM: [&str; 2] = ["/opt/homebrew/bin/grok", "/usr/local/bin/grok"];
 
 /// `permission-mode` values that skip the prompts.
 const BYPASS: [&str; 6] = [
@@ -82,7 +80,13 @@ pub fn here(knob: Option<&Path>, home: &Path, store: &Store) -> Result<Acp, &'st
 /// part of the start that reads the store.
 pub fn installed(knob: Option<&Path>, home: &Path, store: &Store) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
-    program(knob, home, &SYSTEM.map(Path::new), store, path.as_deref())
+    program(
+        knob,
+        home,
+        &os::tool_paths(home, "grok"),
+        store,
+        path.as_deref(),
+    )
 }
 
 /// `here` once the program is found (`installed`, `None`: not found): the person's config is
@@ -105,14 +109,14 @@ pub fn hosting(program: Option<PathBuf>, home: &Path) -> Result<Acp, &'static st
 pub fn program(
     knob: Option<&Path>,
     home: &Path,
-    system: &[&Path],
+    system: &[impl AsRef<Path>],
     store: &Store,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
     let known = system
         .iter()
-        .map(|p| p.to_path_buf())
-        .chain([home.join(".local/bin/grok")])
+        .map(|p| p.as_ref().to_path_buf())
+        .chain(os::program_files(&home.join(".local/bin/grok")))
         .collect();
     find(knob, known, store, "grok", &["grok", "grok-native"], path)
 }
@@ -243,7 +247,7 @@ mod tests {
         );
         let s = Store::open(&d.path().join("state.db")).unwrap();
         let system_exe = sys.join("grok");
-        let system = [system_exe.as_path()];
+        let system = os::program_files(&system_exe);
         let path = std::env::join_paths([&bin]).unwrap();
         let find = || program(None, &home, &system, &s, Some(&path));
         assert_eq!(find(), None);

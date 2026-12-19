@@ -76,6 +76,24 @@ pub fn resolve(p: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(p)
 }
 
+/// Where installers put coding tools outside a home: Homebrew's folders. A launchd daemon's
+/// `PATH` has neither.
+pub fn tool_dirs() -> Vec<PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .map(PathBuf::from)
+        .into()
+}
+
+/// The files a coding tool's installers make for its `program` that no other lookup finds.
+pub fn tool_paths(_home: &Path, program: &str) -> Vec<PathBuf> {
+    tool_dirs().into_iter().map(|d| d.join(program)).collect()
+}
+
+/// The files that run as the program `p`, in order: itself.
+pub fn program_files(p: &Path) -> Vec<PathBuf> {
+    vec![p.into()]
+}
+
 /// `t` broken down in local time; `None` when there is none to be had (an out-of-range time).
 pub fn local_tm(t: i64) -> Option<libc::tm> {
     // SAFETY: `tm` is plain data, and `localtime_r` writes only the one we pass it.
@@ -346,11 +364,6 @@ pub mod proc {
         }
     }
 
-    /// `c` leads its own process group (`Group::adopt` takes its pid).
-    pub fn own_group(c: &mut Command) -> &mut Command {
-        c.process_group(0)
-    }
-
     /// The pid in `dir`'s `daemon.lock`: of the daemon that holds it, or the last that did.
     pub fn lock_holder(dir: &Path) -> Option<u32> {
         let pid = std::fs::read_to_string(crate::daemon::lock_path(dir)).ok()?;
@@ -380,7 +393,7 @@ pub mod proc {
 
     /// A process group: a child and what it starts, unless one of those leaves it
     /// (`descendants`).
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct Group(i32);
 
     impl Group {
@@ -390,6 +403,13 @@ pub mod proc {
         ) -> io::Result<(tokio::process::Child, Group)> {
             let child = c.process_group(0).spawn()?;
             let group = Group(child.id().unwrap_or_default() as i32);
+            Ok((child, group))
+        }
+
+        /// `spawn`, off the async runtime.
+        pub fn spawn_std(c: &mut Command) -> io::Result<(std::process::Child, Group)> {
+            let child = c.process_group(0).spawn()?;
+            let group = Group(child.id() as i32);
             Ok((child, group))
         }
 
@@ -406,6 +426,11 @@ pub mod proc {
         /// Asks it to end.
         pub fn ask(&self) {
             self.signal(TERM);
+        }
+
+        /// Never returns: `ask` reaches the processes themselves here.
+        pub async fn asked(&self) {
+            std::future::pending().await
         }
 
         pub fn kill(&self) {

@@ -64,18 +64,19 @@ fn uuid(s: &str) -> bool {
 /// The `claude`s to ask, in order: `<home>/.local/bin/claude`, the executables of live Claude
 /// processes (pid files under `<home>/.claude/sessions`, checked as `scan_claude` checks them)
 /// that look like a Claude binary, then the first on `PATH` (a launchd daemon's `PATH` rarely
-/// has it).
+/// has it). Each as this system names a program (`os::program_files`).
 pub fn candidates(home: &Path) -> Vec<PathBuf> {
     let running = sessions::scan_claude(home, "")
         .into_iter()
         .filter_map(|s| os::process(s.pid).ok().map(|p| p.executable))
         .filter(|e| looks_like_claude(e));
-    let installed = Some(home.join(".local/bin/claude")).filter(|p| p.is_file());
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|d| d.join("claude"))
-            .find(|p| p.is_file())
-    });
+    let claude = |dir: &Path| {
+        let mut files = os::program_files(&dir.join("claude")).into_iter();
+        files.find(|p| p.is_file())
+    };
+    let installed = claude(&home.join(".local/bin"));
+    let on_path = std::env::var_os("PATH")
+        .and_then(|path| std::env::split_paths(&path).find_map(|d| claude(&d)));
     let mut out: Vec<PathBuf> = vec![];
     for exe in installed.into_iter().chain(running).chain(on_path) {
         if !out.contains(&exe) {
@@ -91,7 +92,7 @@ pub fn candidates(home: &Path) -> Vec<PathBuf> {
 fn looks_like_claude(exe: &Path) -> bool {
     let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase());
     if matches!(
-        name.as_deref(),
+        name.as_deref().map(|n| n.trim_end_matches(".exe")),
         None | Some("node" | "nodejs" | "bun" | "deno")
     ) {
         return false;
@@ -113,13 +114,14 @@ pub fn read(exes: &[PathBuf]) -> Option<Vec<Listed>> {
 
 /// One `exe`; killed with its process group if it has not finished by `deadline`.
 fn ask(exe: &Path, deadline: Instant) -> Option<Vec<Listed>> {
-    let mut child = os::proc::own_group(&mut Command::new(exe))
-        .args(["agents", "--json", "--all"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let (mut child, group) = os::proc::Group::spawn_std(
+        Command::new(exe)
+            .args(["agents", "--json", "--all"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     // Read on a thread: a long listing fills the pipe before the process exits.
     let mut out = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
@@ -127,13 +129,6 @@ fn ask(exe: &Path, deadline: Instant) -> Option<Vec<Listed>> {
         let mut text = String::new();
         let _ = tx.send(out.read_to_string(&mut text).map(|_| text));
     });
-    let kill_group = |pid: u32| {
-        // `own_group` made the child's pid its group's id. A reaped child's id is not reused
-        // while its group has members; with none this is ESRCH.
-        if let Some(g) = os::proc::Group::adopt(pid) {
-            g.kill();
-        }
-    };
     let mut status = None;
     let text = loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -145,8 +140,10 @@ fn ask(exe: &Path, deadline: Instant) -> Option<Vec<Listed>> {
         if status.is_none() {
             status = child.try_wait().ok().flatten();
             // It has answered and gone; a helper it left holding the pipe must not cost the answer.
+            // (A reaped child's id is not reused while its group has members; with none nothing
+            // is killed.)
             if status.is_some() {
-                kill_group(child.id());
+                group.kill();
             }
         }
     };
@@ -157,7 +154,8 @@ fn ask(exe: &Path, deadline: Instant) -> Option<Vec<Listed>> {
         }
     }
     if status.is_none() {
-        kill_group(child.id());
+        group.kill();
+        let _ = child.kill(); // so that `wait` returns even if the group could not be killed
         let _ = child.wait();
     }
     parse(&text?).filter(|_| status.is_some_and(|s| s.success()))
@@ -266,27 +264,20 @@ fn job_over(l: &Listed) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(unix)] // windows: task 4
     const PID: &str = "\"pid\": 4242";
 
     /// The fixture with its live rows' pid made this test process (a pid that lives).
-    #[cfg(unix)] // windows: task 4
     fn five() -> Vec<Listed> {
         let me = format!("\"pid\": {}", std::process::id());
         let text = include_str!("../../tests/fixtures/claude-agents/five.json").replace(PID, &me);
         parse(&text).unwrap()
     }
 
-    #[cfg(unix)] // windows: task 4
     const BUSY: &str = "4374580d-5ef8-454f-9896-a36e07a3108a";
-    #[cfg(unix)] // windows: task 4
     const BLOCKED: &str = "b1b2c3d4-0000-4000-8000-000000000002";
-    #[cfg(unix)] // windows: task 4
     const DONE: &str = "c1b2c3d4-0000-4000-8000-000000000003";
-    #[cfg(unix)] // windows: task 4
     const STOPPED: &str = "d1b2c3d4-0000-4000-8000-000000000004";
 
-    #[cfg(unix)] // windows: task 4
     #[test]
     fn parse_maps_claudes_words_and_skips_what_has_no_pid() {
         let rows = five();
@@ -336,9 +327,14 @@ mod tests {
     /// An executable script in `dir`, written by a child `sh`: a parallel test's fork inherits
     /// any write fd this process holds until it execs, and exec of a file open for writing fails
     /// (ETXTBSY), which `read` takes for a `claude` that cannot start.
-    #[cfg(unix)] // windows: task 20
-    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    /// On Windows, batch file `name.cmd` running `cmd`.
+    fn script(dir: &Path, name: &str, body: &str, cmd: &str) -> PathBuf {
         use std::io::Write;
+        if cfg!(windows) {
+            let exe = dir.join(format!("{name}.cmd"));
+            std::fs::write(&exe, format!("@echo off\r\n{cmd}\r\n")).unwrap();
+            return exe;
+        }
         let exe = dir.join(name);
         let mut sh = Command::new("/bin/sh")
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
@@ -353,15 +349,22 @@ mod tests {
         exe
     }
 
-    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_hanging_claude_and_its_children_are_gone_within_three_seconds() {
         let dir = tempfile::tempdir().unwrap();
         let child = dir.path().join("child");
+        std::fs::write(
+            dir.path().join("hang.py"),
+            "import subprocess,sys\n\
+             p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(10)'])\n\
+             open(sys.argv[1],'w').write(str(p.pid))\np.wait()\n",
+        )
+        .unwrap();
         let exe = script(
             dir.path(),
             "claude",
             &format!("sleep 10 &\necho $! > '{}'\nwait", child.display()),
+            "python \"%~dp0hang.py\" \"%~dp0child\"",
         );
         let t = Instant::now();
         assert!(read(&[exe]).is_none());
@@ -379,24 +382,27 @@ mod tests {
     }
 
     /// Its output is complete, but a helper it left behind still holds the pipe open.
-    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_claude_that_answered_and_exited_is_read_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = script(dir.path(), "claude", "sleep 10 &\necho '[]'");
+        let exe = script(
+            dir.path(),
+            "claude",
+            "sleep 10 &\necho '[]'",
+            "start \"\" /b cmd /c \"ping -n 11 127.0.0.1 >nul\"\r\necho []",
+        );
         let t = Instant::now();
         assert_eq!(read(&[exe]), Some(vec![]));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
-    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_candidate_that_cannot_answer_falls_through_to_the_next() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let fails = script(dir.path(), "fails", "exit 1");
-        let garbage = script(dir.path(), "garbage", "echo nonsense");
-        let works = script(dir.path(), "works", "echo '[]'");
+        let fails = script(dir.path(), "fails", "exit 1", "exit 1");
+        let garbage = script(dir.path(), "garbage", "echo nonsense", "echo nonsense");
+        let works = script(dir.path(), "works", "echo '[]'", "echo []");
         assert_eq!(
             read(&[missing, fails.clone(), garbage, works]),
             Some(vec![])
@@ -417,6 +423,7 @@ mod tests {
         for no in [
             "/usr/local/bin/node",
             "/opt/claude/node",
+            "/opt/claude/node.exe",
             "/Users/p/.bun/bin/bun",
             "/repo/target/debug/deps/mcp_tools-85428a",
         ] {
@@ -425,7 +432,6 @@ mod tests {
     }
 
     /// A live process that is not Claude's binary is passed over for the installed one.
-    #[cfg(unix)] // windows: task 20
     #[test]
     fn candidates_skip_a_running_executable_that_is_no_claude() {
         let home = tempfile::tempdir().unwrap();
@@ -442,7 +448,7 @@ mod tests {
         .unwrap();
         let bin = home.path().join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let installed = script(&bin, "claude", "exit 0");
+        let installed = script(&bin, "claude", "exit 0", "exit 0");
         let found = candidates(home.path());
         assert_eq!(found.first(), Some(&installed));
         assert!(!found.contains(&std::env::current_exe().unwrap()));
