@@ -2107,3 +2107,73 @@ fn service_start_installs_the_job_and_no_agent_config() {
     assert!(!h.join(".claude/settings.json").exists());
     assert!(!h.join(".claude.json").exists());
 }
+
+#[test]
+fn setup_remove_deletes_the_setup_marker() {
+    let e = Env::new();
+    assert!(e.person(&["setup", "--no-model"]).status.success());
+    let marker = e.state.path().join("setup-version");
+    assert!(marker.exists(), "setup leaves its marker");
+    assert!(e.person(&["setup", "--remove"]).status.success());
+    assert!(!marker.exists(), "a removed setup is not refreshed again");
+}
+
+/// An agent is refused even when no daemon answers; nothing is written.
+#[test]
+fn service_start_from_an_agent_with_no_daemon_changes_nothing() {
+    let e = Env::new();
+    let o = e
+        .cmd(&["service", "start"])
+        .env("LIGHTBULB_CONNECT_HOOK_CALLER", common::this_pin())
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("Run this from your own terminal"),
+        "{}",
+        err(&o)
+    );
+    assert!(!e.home.path().join(".lightbulb").exists());
+    assert!(!e.home.path().join("Library/LaunchAgents").exists());
+}
+
+fn fake_installed(e: &Env, body: &str) -> std::path::PathBuf {
+    let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
+    std::fs::create_dir_all(canon.parent().unwrap()).unwrap();
+    std::fs::write(&canon, body).unwrap();
+    std::fs::set_permissions(&canon, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    canon
+}
+
+/// A daemon that is not the installed version is replaced, and when the one that answers after
+/// is still not the installed version, the exit says so. (The fake install reports 99.0.0, a
+/// version no daemon here can be.)
+#[test]
+fn service_start_replaces_a_daemon_of_another_version() {
+    let e = Env::new();
+    assert!(e.run(&["who"]).status.success());
+    let lock = e.state.path().join("daemon.lock");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    fake_installed(&e, "#!/bin/sh\necho 'lightbulb 99.0.0'\n");
+    let o = e.person(&["service", "start"]);
+    let after = std::fs::read_to_string(&lock).unwrap();
+    assert_ne!(before, after, "the old daemon was stopped");
+    assert!(!o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("99.0.0"), "{}", err(&o));
+}
+
+/// An installed binary that fails or hangs on `--version` has no version: it is replaced.
+#[test]
+fn a_failing_or_hung_installed_binary_has_no_version() {
+    for body in [
+        "#!/bin/sh\necho 'lightbulb 99.0.0'\nexit 1\n",
+        "#!/bin/sh\nexec sleep 60\n",
+    ] {
+        let e = Env::new();
+        let canon = fake_installed(&e, body);
+        let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+        assert!(o.status.success(), "{}{}", out(&o), err(&o));
+        assert!(!out(&o).contains("Kept"), "{}", out(&o));
+        assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
+    }
+}

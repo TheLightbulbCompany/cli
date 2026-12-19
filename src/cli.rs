@@ -1714,9 +1714,11 @@ fn should_auto_update(current: &str, latest: &str, last: Option<&str>) -> bool {
 /// The version whose `setup` last ran, in the state dir.
 const SETUP_VERSION: &str = "setup-version";
 
-/// Whether `setup` must run again: the binary is not the version that last ran it.
+/// Whether `setup` must run again: it ran before (the marker is there) under another version.
+/// No marker means setup never ran, or was removed: nothing to refresh, and an app that only
+/// starts the service (`service start`) must not wire the agents through the daemon.
 fn setup_due(last: Option<&str>, current: &str) -> bool {
-    last.map(str::trim) != Some(current)
+    last.is_some_and(|l| l.trim() != current)
 }
 
 /// At a daemon's start on the real install: after a version change (an auto-update), runs the
@@ -2009,12 +2011,32 @@ pub fn install_running(home: &Path, no_downgrade: bool) -> Result<()> {
 
 /// The version the canonical binary reports (`lightbulb --version` prints `lightbulb x.y.z`).
 fn installed_version(home: &Path) -> Option<String> {
-    let o = Command::new(canonical(home))
+    use std::io::Read;
+    let mut c = Command::new(canonical(home))
         .arg("--version")
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    let text = String::from_utf8(o.stdout).ok()?;
-    text.split_whitespace().last().map(String::from)
+    // A binary that hangs has no version: 5 s, then it is killed.
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = c.try_wait().ok()? {
+            break s;
+        }
+        if std::time::Instant::now() > end {
+            let _ = c.kill();
+            let _ = c.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut text = String::new();
+    c.stdout.take()?.read_to_string(&mut text).ok()?;
+    status
+        .success()
+        .then(|| text.split_whitespace().last().map(String::from))?
 }
 
 /// The running daemon's version, when one answers.
@@ -2036,24 +2058,46 @@ fn restart_if_old() -> Result<()> {
 
 /// `service start`, which the Spark app runs: the canonical binary (never over a newer one) and
 /// the launchd job on a Mac, or the daemon elsewhere; no agent's config is touched. Refused
-/// before anything changes when an agent runs it. Exit 0 when the service runs, also if it did.
+/// before anything changes when an agent runs it. Exit 0 only when the installed version is the
+/// one that answers, also if it already did.
 pub fn service_start() -> Result<i32> {
+    // Before anything is written, with or without a daemon to ask.
+    if !daemon::net_ops::person_only(std::process::id()) {
+        return Err(refusal(&json!({"reason": "not_a_person"})).into());
+    }
     require_person()?;
     let home = home()?;
     install_running(&home, true)?;
-    // ponytail: a daemon that already answers (with its job in place) is left alone, even on an
-    // older binary; the daily auto-update or `setup` restarts it. Restart-on-newer if that bites.
-    let up = running_version().is_some();
-    if cfg!(target_os = "macos") {
-        if up && plist_path(&home).exists() {
-            println!("Background service: already running.");
-            return Ok(0);
+    let want = installed_version(&home);
+    let running = running_version();
+    let mac = cfg!(target_os = "macos");
+    // A daemon on another version than the installed one is replaced, never left running.
+    if running.is_none() || running != want || (mac && !plist_path(&home).exists()) {
+        if mac {
+            let code = install_job(&home, &canonical(&home))?;
+            if code != 0 {
+                return Ok(code);
+            }
+        } else if running.is_some() {
+            stop_daemon()?;
         }
-        return install_job(&home, &canonical(&home));
     }
+    // launchd accepting the job is not the daemon answering.
     daemon::ensure_running()?;
-    println!("Background service: running.");
-    Ok(0)
+    match running_version() {
+        v if v == want => {
+            println!("Background service: running.");
+            Ok(0)
+        }
+        v => {
+            eprintln!(
+                "Background service: runs {}, installed is {}.",
+                v.as_deref().unwrap_or("nothing"),
+                want.as_deref().unwrap_or("unknown")
+            );
+            Ok(1)
+        }
+    }
 }
 
 /// `daemon --install`: the canonical binary and alias, then the launchd job running it.
@@ -2407,6 +2451,8 @@ pub fn setup(
     if remove {
         // Before the agent configs are stripped: the daemon stop that follows is person-only.
         require_person()?;
+        // The marker goes with the wiring: a later daemon start must not wire it back.
+        let _ = fs::remove_file(paths::state_path().join(SETUP_VERSION));
     }
     let report = setup::run(&home, &executable, server.as_deref(), remove);
     let files = |a: &setup::AgentReport| {
@@ -2637,14 +2683,19 @@ mod tests {
 
     #[test]
     fn setup_reruns_after_a_version_change() {
-        assert!(super::setup_due(None, "0.3.3"));
+        assert!(
+            !super::setup_due(None, "0.3.3"),
+            "no marker: setup never ran, nothing to refresh"
+        );
         assert!(super::setup_due(Some("0.3.2\n"), "0.3.3"));
         assert!(!super::setup_due(Some("0.3.3\n"), "0.3.3"));
     }
 
     #[test]
     fn auto_update_skips_a_binary_outside_the_canonical_path() {
-        // A bundled copy (here: the test binary) never updates itself; no network is reached.
+        // A bundled copy (here: the test binary) never updates itself. With the guard gone this
+        // reaches the release host, a closed port here, and fails instead of installing.
+        std::env::set_var(super::RELEASE_BASE, "http://127.0.0.1:9");
         let dir = std::env::temp_dir();
         assert!(!super::auto_update(&dir).unwrap());
     }
