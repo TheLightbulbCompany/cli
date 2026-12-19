@@ -38,10 +38,12 @@ Check that the file named there exists, then log out and in, and run `setup` aga
 
 ### `Local network` on Windows
 
-The line says `on`, `off` or `no network`. When Windows Firewall has a rule that blocks lightbulb.exe,
-it adds: `Windows Firewall blocks direct connections; Lightbulb uses the relay. An administrator can
-allow lightbulb.exe in Windows Security.` Nothing else breaks: computers on other networks, and
-teammates through the relay, still connect. Only finding computers on the same network is lost.
+The line says `on`, `off` or `no network`. When an enabled Windows Firewall rule blocks
+lightbulb.exe from what comes in, it says `limited` and: `Windows Firewall blocks lightbulb.exe, so
+teammates on the same network may not be found or connect directly. Other routes still work. An
+administrator can allow lightbulb.exe in Windows Security.` It is not said when there is no network.
+Nothing else breaks: computers on other networks still connect. The check asks PowerShell and gives
+up after 10 s, saying nothing.
 
 ### `Local network        blocked by macOS`
 
@@ -54,12 +56,14 @@ addresses. Computers on other networks connect through a relay and do not need i
 
 ### `Key                  cannot be opened`
 
-Windows only. The computer's key opens only for the Windows account that made it. Fix, as the line
-says: `lightbulb leave`, then join again with a new invite.
+Windows only. When this line shows, `Background service` is also not running, and this fixes both. The computer's key opens
+only for the Windows account that made it. Fix, as the line says: `lightbulb leave`, then join again with a new invite.
 
 ### `State folder         readable by others`
 
 On Windows, `%USERPROFILE%\.lightbulb\connect` must belong to you alone. Fix: `lightbulb setup`.
+If it names a file that belongs to another Windows account, move or delete that file (an administrator can), then run
+it again.
 
 On macOS and Linux, `~/.lightbulb/connect` must be readable only by you (mode `700`, its socket `600`). Fix:
 `chmod 700 ~/.lightbulb/connect`. If the line stays red, the socket is too open: run

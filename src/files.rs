@@ -578,7 +578,9 @@ pub async fn receive_into(
         std::fs::remove_file(part)?;
         return Err(MISMATCH.into());
     }
-    Ok(os::files::rename(part, &part.with_file_name(sha256))?)
+    let (from, to) = (part.to_path_buf(), part.with_file_name(sha256));
+    // It can wait for another program to let go of the file.
+    Ok(tokio::task::spawn_blocking(move || os::files::rename(&from, &to)).await??)
 }
 
 /// Fetches `f` from member `member_key` into the store, going on from the part an earlier try

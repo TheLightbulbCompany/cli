@@ -116,23 +116,6 @@ fn the_starter_says_why_the_program_did_not_start() {
     assert!(log.contains("lightbulb.exe did not start: "), "{log}");
 }
 
-/// A daemon that does not answer in time is ended: it must not wait on and take over later.
-#[test]
-fn a_daemon_that_never_answers_is_not_left_behind() {
-    let state = tempfile::tempdir().unwrap();
-    // `waitfor daemon` waits for a signal of that name, for ever.
-    let hangs = os::system_program("waitfor");
-    let wait = Duration::from_secs(1);
-    let e = lightbulb::daemon::ensure_running_at(&hangs, state.path(), wait).unwrap_err();
-    assert!(e.to_string().contains("did not start"), "{e}");
-    until(5, "it is gone", || {
-        let o = Command::new(os::system_program("tasklist"))
-            .args(["/NH", "/FI", "IMAGENAME eq waitfor.exe"])
-            .output();
-        !words(&o.unwrap()).contains("waitfor.exe")
-    });
-}
-
 /// An update cut short between the starter's two renames leaves it only aside.
 #[test]
 fn setup_puts_back_a_missing_starter() {

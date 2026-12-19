@@ -328,6 +328,8 @@ pub fn signal_each(_pids: &[i32], _signal: i32) {}
 /// Nothing this process starts from here on holds its stdin, stdout or stderr unless it is given
 /// them. Windows hands a child every handle marked so, whatever its own three are: a daemon that
 /// held a caller's pipe would keep that caller waiting for as long as it runs.
+// ponytail: only these three. Any other handle our caller left inheritable still reaches the
+// daemon; std has no stable way to name the ones a child gets.
 pub fn keep_stdio() {
     for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         // SAFETY: no pointers; a missing handle is refused and changes nothing. std marks its own
@@ -412,6 +414,18 @@ pub fn sweep_replaced(dest: &Path) {
     }
 }
 
+/// Puts back a `dest` that a cut short `replace_exe` left only aside. One between its two renames
+/// looks the same, so it is given 2 s to finish.
+pub fn restore_missing(dest: &Path) {
+    let missing = || no_program(dest) && !aside(dest).is_empty();
+    if missing() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if missing() {
+            sweep_replaced(dest);
+        }
+    }
+}
+
 /// Runs `c` and exits with its code; returns only when it did not start. It shares this
 /// terminal, so it is not `quiet`.
 pub fn hand_over(mut c: Command) -> io::Error {
@@ -485,6 +499,27 @@ mod tests {
         sweep_replaced(dest);
         assert_eq!(text(dest), "MZ old l.exe");
         assert!(aside(dest).is_empty());
+    }
+
+    #[test]
+    fn a_swap_still_going_on_is_left_to_finish() {
+        let (dir, swaps) = programs(&["l.exe"]);
+        let (new, dest) = swaps[0].clone();
+        let old = dir.path().join("l.exe.old-1");
+        std::fs::rename(&dest, &old).unwrap();
+        let to = dest.clone();
+        let swap = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::rename(new, to).unwrap();
+        });
+        restore_missing(&dest);
+        swap.join().unwrap();
+        assert_eq!(text(&dest), "MZ new l.exe");
+        assert!(old.exists(), "the swap may still need it");
+        // Cut short: an empty program, and nobody finishes it.
+        std::fs::write(&dest, "").unwrap();
+        restore_missing(&dest);
+        assert_eq!(text(&dest), "MZ old l.exe");
     }
 
     #[test]

@@ -130,12 +130,16 @@ pub fn locked(dir: &Path) -> bool {
     fs::read(dir.join("identity.key")).is_ok_and(|b| os::unseal(&b).is_err())
 }
 
-/// Puts a `locked` key aside, so that the next start makes a new one.
+/// Puts a `locked` key aside under a name not yet taken, so that the next start makes a new one.
+/// The caller holds `daemon.lock`.
 pub fn set_aside(dir: &Path) -> Result<()> {
-    Ok(os::files::rename(
-        &dir.join("identity.key"),
-        &dir.join(UNOPENED),
-    )?)
+    let mut to = dir.join(UNOPENED);
+    let mut n = 1;
+    while to.symlink_metadata().is_ok() {
+        n += 1;
+        to = dir.join(format!("{UNOPENED}.{n}"));
+    }
+    Ok(os::files::rename(&dir.join("identity.key"), &to)?)
 }
 
 /// `identity.key`, when there is one; with `create`, made on first run (write then rename, so a
@@ -344,6 +348,19 @@ mod tests {
         assert!(!locked(dir.path()));
         assert_ne!(Identity::load_or_create(dir.path()).unwrap().key, me.key);
         assert_eq!(fs::read(dir.path().join(UNOPENED)).unwrap(), file);
+    }
+
+    #[test]
+    fn a_key_put_aside_overwrites_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["one", "two", "three"] {
+            fs::write(dir.path().join("identity.key"), n).unwrap();
+            set_aside(dir.path()).unwrap();
+        }
+        let read = |n: &str| fs::read_to_string(dir.path().join(n)).unwrap();
+        assert_eq!(read("identity.key.unopened"), "one");
+        assert_eq!(read("identity.key.unopened.2"), "two");
+        assert_eq!(read("identity.key.unopened.3"), "three");
     }
 
     #[cfg(windows)]

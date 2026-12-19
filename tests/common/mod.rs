@@ -376,7 +376,6 @@ mod orphan {
 
     #[test]
     #[ignore = "a helper process"]
-    #[expect(clippy::zombie_processes, reason = "it is to outlive this one")]
     fn start() {
         if std::env::var_os("D").is_none() {
             return;
@@ -384,7 +383,7 @@ mod orphan {
         let null = Stdio::null;
         let mut c = helper("run");
         c.stdin(null()).stdout(null()).stderr(null());
-        c.spawn().unwrap();
+        drop(c.spawn().unwrap()); // it outlives this process
     }
 
     #[test]

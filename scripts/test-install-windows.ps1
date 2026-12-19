@@ -67,7 +67,8 @@ New-Item -ItemType Directory $tmp | Out-Null
 $log = Join-Path $tmp 'requests.log'
 $bad = Join-Path $tmp 'bad'; New-Item -ItemType Directory $bad | Out-Null
 Copy-Item (Join-Path $Dir $asset) $bad
-Set-Content -NoNewline (Join-Path $bad "$asset.sha256") (('0' * 64) + "  $asset`n")
+# By name: PowerShell 5.1 takes the value for the path when -NoNewline comes first.
+Set-Content -Path (Join-Path $bad "$asset.sha256") -Value (('0' * 64) + "  $asset`n") -NoNewline
 $nosum = Join-Path $tmp 'nosum'; New-Item -ItemType Directory $nosum | Out-Null
 Copy-Item (Join-Path $Dir $asset) $nosum
 $jobs = @((Start-Server $Dir 18741 $log), (Start-Server $bad 18742 $log), (Start-Server $nosum 18743 $log))

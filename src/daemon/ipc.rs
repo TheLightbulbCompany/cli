@@ -90,7 +90,14 @@ pub async fn serve(mut listener: Listener, daemon: Arc<Daemon>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), conns.join_all()).await;
 }
 
-pub(super) async fn connection(stream: Stream, mut events: Receiver<Value>, daemon: Arc<Daemon>) {
+pub(super) async fn connection(
+    mut stream: Stream,
+    mut events: Receiver<Value>,
+    daemon: Arc<Daemon>,
+) {
+    if os::ipc::greet(&mut stream).await.is_err() {
+        return;
+    }
     // `None` when the OS will not say: person-only ops then refuse.
     let peer_pid = os::ipc::peer_pid(&stream).ok();
     let (read, mut write) = os::ipc::split(stream);
