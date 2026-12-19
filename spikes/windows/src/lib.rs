@@ -35,8 +35,10 @@ pub fn unique() -> String {
 }
 
 pub fn my_sid() -> String {
-    let out = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]);
-    let out = { out }.output().unwrap();
+    let out = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
     s.trim()
         .rsplit(',')
