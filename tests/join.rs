@@ -17,7 +17,6 @@ use lightbulb::net::JOIN_ALPN;
 use lightbulb::roster;
 use lightbulb::ticket::{self, Ticket};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 /// An open link's ticket: person-only.
@@ -447,6 +446,7 @@ fn the_dialog_says_what_happens_and_giving_up_is_no() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn an_agents_join_waits_for_the_person() {
+    use std::io::{BufRead, BufReader, Write};
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
     let fake = common::fake_dialog(
