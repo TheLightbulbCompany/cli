@@ -26,7 +26,7 @@ if (Test-Path $Asset) { Remove-Item $Asset }
 & $tar -a -c -f $Asset -C $out lightbulb.exe lightbulbw.exe
 if ($LASTEXITCODE) { throw 'tar failed' }
 $hash = (Get-FileHash $Asset -Algorithm SHA256).Hash.ToLower()
-$full = Join-Path (Get-Location).Path $Asset   # .NET's cwd is not PowerShell's
+$full = $(if ([IO.Path]::IsPathRooted($Asset)) { $Asset } else { Join-Path (Get-Location).Path $Asset })   # .NET's cwd is not PowerShell's; an absolute -Asset stays as is
 [IO.File]::WriteAllText("$full.sha256", "$hash  $(Split-Path $Asset -Leaf)`n", [Text.Encoding]::ASCII)
 
 # Check what we made, not what we meant to make.

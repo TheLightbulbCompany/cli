@@ -3,7 +3,8 @@
 # programs, adds them to your PATH and starts Lightbulb. Re-running it upgrades in place.
 #   irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1))) join <code>
-# Everything is inside one function, called on the last line: a download cut short runs nothing.
+# Everything is inside one function, called in the final block: a download cut short runs nothing (before the call
+# there is nothing to run; cut inside it, the script does not parse).
 function Install-Lightbulb {
   $ErrorActionPreference = 'Stop'
 
@@ -24,7 +25,7 @@ function Install-Lightbulb {
   # LIGHTBULB_BASE replaces the releases address; the test uses it.
   $root = if ($env:LIGHTBULB_BASE) { $env:LIGHTBULB_BASE } else { 'https://github.com/TheLightbulbCompany/cli/releases' }
   if ($env:LIGHTBULB_VERSION) {
-    if ($env:LIGHTBULB_VERSION -notmatch '^v?\d+\.\d+\.\d+$') { throw "LIGHTBULB_VERSION must look like 0.12.0 or v0.12.0, not '$($env:LIGHTBULB_VERSION)'." }
+    if ($env:LIGHTBULB_VERSION -cnotmatch '^v?\d+\.\d+\.\d+$') { throw "LIGHTBULB_VERSION must look like 0.12.0 or v0.12.0, not '$($env:LIGHTBULB_VERSION)'." }
     $tag = if ($env:LIGHTBULB_VERSION.StartsWith('v')) { $env:LIGHTBULB_VERSION } else { "v$($env:LIGHTBULB_VERSION)" }
     $base = "$root/download/$tag"
   } else {
@@ -33,7 +34,7 @@ function Install-Lightbulb {
 
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('lightbulb-' + [guid]::NewGuid())
   New-Item -ItemType Directory $tmp | Out-Null
-  Push-Location $tmp   # bare file names below: no quoting trouble from odd folder names
+  Push-Location $tmp; $pushed = $true   # bare file names below: no quoting trouble from odd folder names
   try {
     Write-Host 'Downloading Lightbulb...'
     foreach ($f in $asset, "$asset.sha256") {
@@ -46,6 +47,7 @@ function Install-Lightbulb {
 
     & $tar -x -f $asset
     if ($LASTEXITCODE) { throw 'Could not unpack the download; not installing.' }
+    Pop-Location; $pushed = $false   # no program started below may keep the temp folder as its current folder
     Write-Host 'Windows may warn about Lightbulb because it is not signed yet; the download was checked against its checksum.'
     & (Join-Path $tmp 'lightbulb.exe') setup
     if ($LASTEXITCODE) { throw "lightbulb setup failed (exit $LASTEXITCODE)." }
@@ -58,7 +60,7 @@ function Install-Lightbulb {
       if ($LASTEXITCODE) { throw "lightbulb join failed (exit $LASTEXITCODE)." }
     }
   } finally {
-    Pop-Location
+    if ($pushed) { Pop-Location }
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
 }

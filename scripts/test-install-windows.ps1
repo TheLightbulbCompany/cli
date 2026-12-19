@@ -3,6 +3,8 @@
 # Run it under both `powershell` (5.1) and `pwsh`; it runs install.ps1 in the shell it is started in.
 param([Parameter(Mandatory)][string]$Dir)
 $ErrorActionPreference = 'Stop'
+# The cleanup below removes the installed Lightbulb, so it must never run on a developer's computer.
+if (-not $env:GITHUB_ACTIONS) { throw 'This test removes the installed Lightbulb; it only runs on a GitHub Actions runner.' }
 $Dir = (Resolve-Path $Dir).Path
 $repo = Split-Path $PSScriptRoot -Parent
 $install = Join-Path $repo 'install.ps1'
@@ -50,6 +52,11 @@ function Run-Shell([string[]]$shellArgs) {
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
   } finally { $ErrorActionPreference = $old }
 }
+function Run-Shell-Exe([string]$exe, [string[]]$exeArgs) {   # the same stderr-safe run, for any program
+  $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try { $out = & $exe @exeArgs 2>&1 | Out-String; [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out } }
+  finally { $ErrorActionPreference = $old }
+}
 function Run-Install([string[]]$a) { Run-Shell (@('-File', $install) + $a) }
 $lbDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.lightbulb\connect\bin'
 $lbExe = Join-Path $lbDir 'lightbulb.exe'
@@ -65,10 +72,28 @@ $nosum = Join-Path $tmp 'nosum'; New-Item -ItemType Directory $nosum | Out-Null
 Copy-Item (Join-Path $Dir $asset) $nosum
 $jobs = @((Start-Server $Dir 18741 $log), (Start-Server $bad 18742 $log), (Start-Server $nosum 18743 $log))
 try {
-  Start-Sleep 2
-  # A clean start: a runner that already ran the other shell's test has Lightbulb installed.
-  if (Test-Path $lbExe) { & $lbExe setup --remove 2>&1 | Out-Null }
+  # Wait until each server answers (up to 30 s).
+  foreach ($port in 18741, 18742, 18743) {
+    $up = $false
+    for ($i = 0; $i -lt 60 -and -not $up; $i++) {
+      $c = New-Object Net.Sockets.TcpClient
+      try { $c.Connect('127.0.0.1', $port); $up = $true } catch { Start-Sleep -Milliseconds 500 } finally { $c.Close() }
+    }
+    Check $up "test server on port $port is up"
+  }
+  # A clean start: the runner may hold the other shell's install. `setup --remove` only unwires the agents,
+  # so also remove the programs, the user PATH entry and the scheduled task.
+  if (Test-Path $lbExe) { [void](Run-Shell-Exe $lbExe @('setup', '--remove')) }
   Stop-Lightbulb
+  Start-Sleep 1
+  Remove-Item -Recurse -Force $lbDir -ErrorAction SilentlyContinue
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  if ($userPath) {
+    $kept = ($userPath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ne $lbDir.TrimEnd('\')) }) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $kept, 'User')
+  }
+  Get-ScheduledTask -TaskName 'Lightbulb*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
+  Check (-not (Test-Path $lbExe)) 'starts with no installed lightbulb.exe'
   $env:LIGHTBULB_BASE = 'http://127.0.0.1:18741/releases'
   Remove-Item Env:LIGHTBULB_VERSION -ErrorAction SilentlyContinue
 
@@ -116,16 +141,18 @@ try {
   }
 
   # The route people really use: `irm | iex` in an interactive 5.1 window, where PSReadLine is loaded.
-  $r = Run-Shell @('-Command', "Import-Module PSReadLine -ErrorAction SilentlyContinue; Get-Content -Raw '$install' | iex; 'STILL-HERE'")
+  $r = Run-Shell @('-Command', "Import-Module PSReadLine; 'PSRL=' + [bool](Get-Module PSReadLine); Get-Content -Raw '$install' | iex; 'STILL-HERE'")
+  Check ($r.Out -match 'PSRL=True') 'PSReadLine really loaded before the iex route'
   Check ($r.Code -eq 0 -and $r.Out -match 'Downloading' -and $r.Out -match 'STILL-HERE') "iex route works (PSReadLine imported)`n$($r.Out)"
   $env:LIGHTBULB_BASE = 'http://127.0.0.1:18742/releases'
   $r = Run-Shell @('-Command', "Get-Content -Raw '$install' | iex; 'STILL-HERE'")
   Check ($r.Out -match 'Checksum mismatch' -and $r.Out -match 'STILL-HERE' -and $r.Out -notmatch 'At line') 'a refusal under iex is one plain line and does not close the window'
 
-  # `join <code>` is passed on: the program is asked to join and refuses the made-up code.
+  # `join <code>` is passed on: the program's own argument parser sees them.
   $env:LIGHTBULB_BASE = 'http://127.0.0.1:18741/releases'
-  $r = Run-Install @('join', 'not-a-real-code')
-  Check ($r.Code -ne 0 -and $r.Out -match 'not-a-real-code') "join and its code reach the program (exit $($r.Code))`n$($r.Out)"
+  # The program's argument parser refuses the extra word and names it ("unexpected argument '--lb-extra-arg' found").
+  $r = Run-Install @('join', 'some-ticket', '--lb-extra-arg')
+  Check ($r.Code -ne 0 -and $r.Out -match 'lb-extra-arg') "join and its arguments reach the program (exit $($r.Code))`n$($r.Out)"
 } finally {
   $jobs | Stop-Job -PassThru | Remove-Job
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
