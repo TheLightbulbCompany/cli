@@ -7,6 +7,8 @@ use std::path::PathBuf;
 mod hook_line;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, test))]
+mod local_name;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(unix)]

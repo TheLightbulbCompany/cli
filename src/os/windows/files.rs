@@ -1,7 +1,6 @@
 //! Private files, links, and received files on Windows.
 
 use super::unsupported;
-use std::borrow::Cow;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -468,16 +467,14 @@ pub(super) fn with_user<T>(f: impl FnOnce(HANDLE, PSID) -> io::Result<T>) -> io:
     f(token.as_raw_handle(), sid)
 }
 
-/// The name a received file called `wire` gets here: one Windows can hold.
-// windows: task 13
-pub fn local_name(wire: &str) -> Cow<'_, str> {
-    Cow::Borrowed(wire)
-}
+pub use crate::os::local_name::local_name;
 
-/// Marks a delivered file as downloaded, so Windows asks before it runs.
-// windows: task 13
-pub fn mark_downloaded(_p: &Path) -> io::Result<()> {
-    unsupported()
+/// Marks a delivered file as downloaded, as a browser does, so Windows asks before it runs. A
+/// disk that keeps no streams (FAT) cannot hold the mark: an error.
+pub fn mark_downloaded(p: &Path) -> io::Result<()> {
+    let mut stream = p.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
 }
 
 /// Files have no permission bits here.
