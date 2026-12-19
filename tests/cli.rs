@@ -694,6 +694,25 @@ fn doctor_reports_what_is_missing_and_the_fix() {
     assert_eq!(text.lines().last(), Some("Run: lightbulb setup"), "{text}");
 }
 
+/// Windows speaks Windows: its own rows, and none of another system's words.
+#[cfg(windows)] // windows: task 9 (this file compiles on Windows once tests/common is ported)
+#[test]
+fn doctor_on_windows_has_its_own_rows_and_no_mac_words() {
+    let e = Env::new();
+    let d = e.run(&["doctor"]);
+    assert_eq!(d.status.code(), Some(1));
+    let text = out(&d);
+    assert!(text.contains("Background service   not running"), "{text}");
+    assert!(text.contains("Key                  not made yet"), "{text}");
+    assert_eq!(text.lines().last(), Some("Run: lightbulb setup"), "{text}");
+    for word in ["macOS", "Keychain", "launchd", "chmod", "login item"] {
+        assert!(
+            !text.to_lowercase().contains(&word.to_lowercase()),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn doctor_checks_tools_too_and_names_the_command_to_type() {
     let e = Env::new();

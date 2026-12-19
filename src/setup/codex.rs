@@ -18,14 +18,18 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     // Trust key -> the hash to trust, or None to drop the key.
     let mut trust: Vec<(String, Option<String>)> = vec![];
     let mut shared = vec![];
-    edit_json(&hooks, !ctx.remove, r, |doc| {
+    edit_json(ctx, &hooks, r, |doc| {
         for e in CODEX_EVENTS {
             let timeout = match e {
                 Event::SessionEnd => 1,
                 Event::PermissionRequest => 2,
                 _ => 5,
             };
-            let command = ctx.hook_command("codex", e.arg());
+            let command = if ctx.remove {
+                String::new()
+            } else {
+                ctx.hook_command("codex", e.arg())?
+            };
             let label = e.arg().replace('-', "_");
             let group = (!ctx.remove).then(|| {
                 json!({"hooks": [{"type": "command", "command": command,
@@ -50,7 +54,7 @@ pub(super) fn configure(ctx: &Ctx, r: &mut AgentReport) -> Result<Owner> {
     let config = dir.join("config.toml");
     let mut fresh = false;
     let mut owner = Owner::Absent;
-    edit_toml(&config, !ctx.remove, r, |doc| {
+    edit_toml(ctx, &config, r, |doc| {
         let args = toml_edit::Array::from_iter(ctx.mcp_args());
         owner = set_toml_server(
             ctx,

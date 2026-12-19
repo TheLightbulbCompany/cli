@@ -105,13 +105,34 @@ enum SessionsCommand {
 enum Command {
     /// Print the version.
     Version,
-    /// Run the per-computer daemon in the foreground, or install/remove its launchd job.
+    #[cfg_attr(
+        not(windows),
+        doc = "Run the per-computer daemon in the foreground, or install/remove its launchd job."
+    )]
+    #[cfg_attr(
+        windows,
+        doc = "Run the per-computer daemon in the foreground, or install/remove its scheduled task."
+    )]
     #[command(hide = true)]
     Daemon {
-        /// Write the launchd job (and the `lightbulb` alias) and load it.
+        #[cfg_attr(
+            not(windows),
+            doc = "Write the launchd job (and the `lightbulb` alias) and load it."
+        )]
+        #[cfg_attr(
+            windows,
+            doc = "Make the scheduled task that starts the service at sign-in, and start it."
+        )]
         #[arg(long, conflicts_with = "uninstall")]
         install: bool,
-        /// Stop the daemon and remove the launchd job; state is kept.
+        #[cfg_attr(
+            not(windows),
+            doc = "Stop the daemon and remove the launchd job; state is kept."
+        )]
+        #[cfg_attr(
+            windows,
+            doc = "Stop the daemon and remove the scheduled task; state is kept."
+        )]
         #[arg(long)]
         uninstall: bool,
     },
@@ -157,7 +178,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check the daemon, state permissions, agent wiring, alias and launchd job.
+    #[cfg_attr(
+        not(windows),
+        doc = "Check the daemon, state permissions, agent wiring, alias and launchd job."
+    )]
+    #[cfg_attr(
+        windows,
+        doc = "Check the daemon, key, state folder, agent wiring, command name and scheduled task."
+    )]
     Doctor,
     /// Print this computer's join line (the reusable invite, unless a flag says otherwise).
     Invite {
@@ -263,8 +291,14 @@ enum Command {
         /// Take out only what setup wrote; backups are left as they are.
         #[arg(long)]
         remove: bool,
-        /// The engine binary the hooks, MCP entries and launchd job run (default: the canonical
-        /// copy, ~/.lightbulb/connect/bin/lightbulb, which setup installs from this one).
+        #[cfg_attr(
+            not(windows),
+            doc = "The engine binary the hooks, MCP entries and launchd job run (default: the canonical copy, ~/.lightbulb/connect/bin/lightbulb, which setup installs from this one)."
+        )]
+        #[cfg_attr(
+            windows,
+            doc = "The engine binary the hooks, MCP entries and scheduled task run (default: the canonical copy, %USERPROFILE%\\.lightbulb\\connect\\bin\\lightbulb.exe, which setup installs from this one)."
+        )]
         #[arg(long)]
         executable: Option<std::path::PathBuf>,
         /// The MCP server entry's name, also used in Cursor's and Grok's allow rules (default:
@@ -449,4 +483,35 @@ fn run() -> lightbulb::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// Every command's help, the commands under them included.
+    fn all_help(c: &mut clap::Command) -> String {
+        let mut text = c.render_long_help().to_string();
+        let names: Vec<String> = c
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        for n in names {
+            text += &all_help(c.find_subcommand_mut(&n).unwrap());
+        }
+        text
+    }
+
+    #[test]
+    fn help_names_the_service_this_system_has() {
+        let help = all_help(&mut super::Cli::command()).to_lowercase();
+        if cfg!(windows) {
+            for bad in ["launchd", "macos", "keychain", "login item", "chmod", "~/"] {
+                assert!(!help.contains(bad), "{bad}");
+            }
+            assert!(help.contains("scheduled task"));
+        } else {
+            assert!(help.contains("launchd job"));
+        }
+    }
 }

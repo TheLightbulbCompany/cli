@@ -305,9 +305,26 @@ pub fn shell_quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// `s` as one PowerShell word. Curly single quotes end a string there too, so each is doubled.
+fn powershell_quoted(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if "'‘’‚‛".contains(c) {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out + "'"
+}
+
 /// The command that resumes an ended conversation, on its owner's computer, from any folder: an
-/// agent looks its conversations up by the folder it starts in.
+/// agent looks its conversations up by the folder it starts in. On Windows it is for PowerShell,
+/// the shell its terminal opens, whose 5.1 has no `&&`.
 pub fn resume(provider: &str, conversation: &str, cwd: &str) -> Option<String> {
+    resume_as(provider, conversation, cwd, os::WINDOWS)
+}
+
+fn resume_as(provider: &str, conversation: &str, cwd: &str, windows: bool) -> Option<String> {
     let command = match provider {
         "claude" => "claude --resume",
         "codex" => "codex resume",
@@ -318,6 +335,9 @@ pub fn resume(provider: &str, conversation: &str, cwd: &str) -> Option<String> {
     };
     Some(if cwd.is_empty() {
         format!("{command} {conversation}")
+    } else if windows {
+        let folder = powershell_quoted(cwd);
+        format!("Set-Location -LiteralPath {folder}; {command} {conversation}")
     } else {
         format!("cd {} && {command} {conversation}", shell_quoted(cwd))
     })
@@ -689,6 +709,25 @@ mod tests {
         assert_eq!(pid_status(r#","updatedAt":101000"#), Status::Live);
     }
 
+    #[test]
+    fn resume_lines_work_in_powershell() {
+        for (cwd, line) in [
+            (
+                r"C:\it's",
+                r"Set-Location -LiteralPath 'C:\it''s'; claude --resume c1",
+            ),
+            (
+                r"C:\a [b] $c’; x",
+                r"Set-Location -LiteralPath 'C:\a [b] $c’’; x'; claude --resume c1",
+            ),
+            ("", "claude --resume c1"),
+        ] {
+            let got = resume_as("claude", "c1", cwd, true);
+            assert_eq!(got.as_deref(), Some(line));
+        }
+    }
+
+    #[cfg(unix)] // Windows' form: `resume_lines_work_in_powershell`
     #[test]
     fn resume_starts_in_the_conversations_folder() {
         assert_eq!(

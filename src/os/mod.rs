@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+mod hook_line;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -13,6 +14,10 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub use hook_line::*;
+pub mod words;
+#[cfg(unix)]
+pub use imp::{service, verify_signature, ASSET, CODESIGNED};
 #[cfg(target_os = "linux")]
 use linux as imp;
 #[cfg(target_os = "macos")]
@@ -41,6 +46,21 @@ pub struct Process {
     /// has a different birth. Never a wall-clock time: that is `started_ms`.
     pub birth_micros: u64,
     pub executable: PathBuf,
+}
+
+/// What the service manager says of the background service (`service::status`).
+pub struct Status {
+    /// It starts at login.
+    pub enabled: bool,
+    /// The service manager holds it now.
+    pub loaded: bool,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// `host`'s first label, trimmed, at most 64 characters.

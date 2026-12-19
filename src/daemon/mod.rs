@@ -505,13 +505,26 @@ async fn auto_update(daemon: Arc<Daemon>, dir: PathBuf) {
         if on {
             let dir = dir.clone();
             match tokio::task::spawn_blocking(move || cli::auto_update(&dir)).await {
-                Ok(Ok(true)) => return daemon.shutdown.notify_one(),
+                Ok(Ok(true)) => {
+                    idle(&daemon, os::WORKERS_OUTLIVE_THE_DAEMON).await;
+                    return daemon.shutdown.notify_one();
+                }
                 Ok(Ok(false)) => {}
                 Ok(Err(e)) => eprintln!("auto-update: {e}"),
                 Err(_) => eprintln!("auto-update: the check failed"),
             }
         }
         tokio::time::sleep(Duration::from_secs(86_400)).await;
+    }
+}
+
+/// Returns once ending the daemon ends no worker: at once where they outlive it, else when none
+/// runs.
+async fn idle(daemon: &Daemon, workers_outlive_us: bool) {
+    // Unreadable is taken for busy: the new program also starts at the next sign-in.
+    let busy = || (daemon.store.lock().unwrap().workers(true)).map_or(true, |w| !w.is_empty());
+    while !workers_outlive_us && busy() {
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -550,8 +563,8 @@ pub fn user_name() -> String {
 }
 
 /// Makes sure a daemon is listening on this user's socket, starting one if not. When the
-/// launchd job is installed (macOS, the default state dir), launchd starts it, so there is
-/// never a second owner; otherwise this binary spawns one.
+/// service is installed (the default state dir), the system's service manager starts it, so
+/// there is never a second owner; otherwise this binary spawns one.
 pub fn ensure_running() -> Result<()> {
     ensure_running_within(Duration::from_secs(5))
 }
@@ -568,24 +581,33 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
     if key_mismatch(&dir).unwrap_or(false) {
         return Err(KEY_MISMATCH.into());
     }
-    let launchd = cfg!(target_os = "macos")
-        && cli::use_launchctl()
-        && std::env::var_os(paths::HOME_ENV).is_none()
-        && os::home_dir().is_some_and(|h| cli::plist_path(&h).exists());
+    let installed = std::env::var_os(paths::HOME_ENV).is_none()
+        && os::home_dir().is_some_and(|h| os::service::installed(&h));
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
-    if launchd && cli::kickstart() {
+    if installed && os::service::kick() {
         let deadline = Instant::now() + wait;
+        let mut looked = 0;
         while Instant::now() < deadline {
             if answers_ping(&sock) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
+            looked += 1;
+            // Task Scheduler drops a start asked for while the last run is still ending.
+            if os::WINDOWS && looked % 10 == 0 {
+                os::service::kick();
+            }
         }
-        return Err(format!(
-            "launchd's daemon did not answer within {} s",
-            wait.as_secs()
-        )
-        .into());
+        // Task Scheduler says yes to a start it then cannot make (nobody is signed in at the
+        // screen, only over ssh): there, go on and spawn one.
+        if !os::WINDOWS {
+            return Err(format!(
+                "{}'s daemon did not answer within {} s",
+                os::service::KIND.unwrap_or_default(),
+                wait.as_secs()
+            )
+            .into());
+        }
     }
     ensure_running_at(&daemon_exe()?, &dir, wait)
 }
@@ -683,6 +705,32 @@ mod tests {
         };
         let (d, net) = boot(dir.path(), config).await.unwrap();
         (dir, d, net)
+    }
+
+    #[tokio::test]
+    async fn the_daily_update_waits_for_a_running_worker() {
+        let (_dir, d, _net) = booted().await;
+        let soon = Duration::from_millis(200);
+        let ready = |outlive| tokio::time::timeout(soon, idle(&d, outlive));
+        assert!(ready(false).await.is_ok(), "none runs");
+        let w = crate::store::Worker {
+            id: 0,
+            assignment: "a1".into(),
+            session: "m/claude:w1".into(),
+            provider: "claude".into(),
+            folder: "/f".into(),
+            pid: None,
+            started_at: 1,
+            ended_at: None,
+            state: "running".into(),
+            by: None,
+        };
+        let id = d.store.lock().unwrap().insert_worker(&w).unwrap();
+        assert!(ready(false).await.is_err(), "one runs");
+        assert!(ready(true).await.is_ok(), "it goes on without the daemon");
+        let ended = d.store.lock().unwrap().end_worker(id, "done", None, 2);
+        assert!(ended.unwrap());
+        assert!(ready(false).await.is_ok(), "it ended");
     }
 
     /// Message `id` from teammate `bbbbbbbbbbbb` to `d`'s Spark, listing `f`, stored at `at`.

@@ -149,6 +149,13 @@ mod tests {
     }
 
     #[test]
+    fn the_transcript_folder_matches_claude() {
+        let path = transcript(Path::new("h"), r"C:\Users\a\x.y", "c1");
+        let want = Path::new("h/.claude/projects/C--Users-a-x-y/c1.jsonl");
+        assert_eq!(path, want);
+    }
+
+    #[test]
     fn doing_reads_title_and_current_todo() {
         let home = tempfile::tempdir().unwrap();
         let fixtures =

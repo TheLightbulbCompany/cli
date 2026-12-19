@@ -19,9 +19,11 @@ mod claude;
 mod codex;
 mod cursor;
 mod grok;
+mod keep;
 mod opencode;
 
 use crate::os::files::{mode_of, with_mode};
+use crate::os::hook_line_as;
 use crate::Result;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -44,6 +46,8 @@ pub enum State {
     HooksOnly(String),
     /// Wiring it failed (a file it could not read or write); whether its hooks are in.
     Failed { why: String, hooks: bool },
+    /// No hook line is safe with this program's path, for this reason: nothing was written.
+    NoHookLine(String),
     /// `--remove` ran on it.
     Removed,
 }
@@ -67,6 +71,8 @@ pub(crate) struct Ctx<'a> {
     pub exe: &'a str,
     pub server: &'a str,
     pub remove: bool,
+    /// Whether to wire as on Windows: always `os::WINDOWS`, but in tests.
+    pub windows: bool,
 }
 
 /// The MCP server name when `--server-name` is not given: the one `lightbulb` server, which
@@ -89,9 +95,8 @@ fn replaceable(args: &[&str], url: Option<&str>) -> bool {
 
 /// Whether `command` runs a `lightbulb` binary (any copy of this engine).
 fn is_engine(command: &str) -> bool {
-    Path::new(command)
-        .file_name()
-        .is_some_and(|f| f == "lightbulb")
+    let name = command.rsplit(['/', '\\']).next();
+    matches!(name, Some("lightbulb" | "lightbulb.exe"))
 }
 
 /// Whether `name` can name the MCP server: it lands in TOML keys and allow rules.
@@ -113,7 +118,30 @@ pub fn wired(home: &Path, agent: &str) -> bool {
         "opencode" => opencode::PLUGIN,
         _ => return false,
     };
-    fs::read_to_string(home.join(file)).is_ok_and(|t| t.contains(&format!(" hook {agent} ")))
+    fs::read_to_string(home.join(file)).is_ok_and(|t| {
+        t.contains(&format!(" hook {agent} ")) || (agent == "claude" && runs_by_args(&t))
+    })
+}
+
+/// Whether Claude Code's settings `text` holds a `hook claude` written with `args`, as on Windows.
+fn runs_by_args(text: &str) -> bool {
+    let doc: Value = serde_json::from_str(unmarked(text)).unwrap_or_default();
+    let groups = doc["hooks"]
+        .as_object()
+        .into_iter()
+        .flat_map(|e| e.values());
+    let hooks = groups
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|g| g["hooks"].as_array());
+    hooks
+        .flatten()
+        .any(|h| h["args"][0] == "hook" && h["args"][1] == "claude")
+}
+
+/// `text` without the byte-order mark some Windows programs put before it.
+fn unmarked(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
 }
 
 /// `agent`'s MCP server entries under `home`, `(name, command)`; `""` for an entry with no
@@ -129,6 +157,7 @@ fn servers(home: &Path, agent: &str) -> Vec<(String, String)> {
     };
     let read = || -> Option<Vec<(String, String)>> {
         let text = fs::read_to_string(home.join(&file)).ok()?;
+        let text = unmarked(&text);
         let file = file.to_string_lossy();
         Some(if file.ends_with(".toml") {
             let doc: toml_edit::DocumentMut = text.parse().ok()?;
@@ -144,7 +173,7 @@ fn servers(home: &Path, agent: &str) -> Vec<(String, String)> {
                 .map(|(k, v)| (k.to_string(), command(v)))
                 .collect()
         } else {
-            let doc: Value = serde_json::from_str(&strip_jsonc(&text)).ok()?;
+            let doc: Value = serde_json::from_str(&strip_jsonc(text)).ok()?;
             let command = |v: &Value| json_command(v).unwrap_or_default().to_string();
             doc[key]
                 .as_object()?
@@ -172,6 +201,18 @@ fn in_the_way(server: &str) -> String {
 
 /// `agent`'s state as its files under `home` are (`doctor`).
 pub fn status(home: &Path, agent: &str, dir: &str) -> State {
+    let exe = crate::cli::canonical(home);
+    status_as(home, agent, dir, &exe, crate::os::WINDOWS)
+}
+
+fn status_as(home: &Path, agent: &str, dir: &str, exe: &Path, windows: bool) -> State {
+    let ctx = Ctx {
+        home,
+        exe: &exe.to_string_lossy(),
+        server: DEFAULT_SERVER,
+        remove: false,
+        windows,
+    };
     match (
         home.join(dir).is_dir(),
         wired(home, agent),
@@ -188,9 +229,13 @@ pub fn status(home: &Path, agent: &str, dir: &str) -> State {
             State::HooksOnly(in_the_way(DEFAULT_SERVER))
         }
         (_, true, None) => State::HooksOnly("tools missing (run setup)".into()),
-        (_, false, _) => State::Failed {
-            why: String::new(),
-            hooks: false,
+        // What setup would say, not "run setup".
+        (_, false, _) => match ctx.no_hook_line(agent) {
+            Some(why) => State::NoHookLine(why),
+            None => State::Failed {
+                why: String::new(),
+                hooks: false,
+            },
         },
     }
 }
@@ -198,6 +243,10 @@ pub fn status(home: &Path, agent: &str, dir: &str) -> State {
 /// `setup`'s closing words: what is connected (product names) and what to try next, with
 /// `cmd` the command name that works on this computer.
 pub fn summary(connected: &[&str], cmd: &str) -> String {
+    summary_as(connected, cmd, crate::os::WINDOWS)
+}
+
+fn summary_as(connected: &[&str], cmd: &str, windows: bool) -> String {
     let list = if connected.is_empty() {
         "none yet. Install Claude Code, Codex, Cursor, Grok CLI or OpenCode, then run setup again"
             .into()
@@ -206,7 +255,9 @@ pub fn summary(connected: &[&str], cmd: &str) -> String {
     };
     let first = connected.first().copied().unwrap_or("Claude Code");
     // OpenCode's shared service outlives its windows and reads plugins only at start.
-    let opencode = if connected.contains(&"OpenCode") {
+    let opencode = if connected.contains(&"OpenCode") && windows {
+        "OpenCode loads Lightbulb when it starts: close OpenCode and open it again.\n"
+    } else if connected.contains(&"OpenCode") {
         "OpenCode loads Lightbulb when its background service starts: stop it once (pkill -f 'opencode.* serve') and open OpenCode again.\n"
     } else {
         ""
@@ -259,6 +310,16 @@ pub const AGENTS: [(&str, &str); 5] = [
 /// Wires (or, `remove`, unwires) every installed agent. `server`: the MCP entry's name
 /// (`None`: `DEFAULT_SERVER`).
 pub fn run(home: &Path, executable: &Path, server: Option<&str>, remove: bool) -> Report {
+    run_as(home, executable, server, remove, crate::os::WINDOWS)
+}
+
+fn run_as(
+    home: &Path,
+    executable: &Path,
+    server: Option<&str>,
+    remove: bool,
+    windows: bool,
+) -> Report {
     let exe = executable.to_string_lossy();
     let server = server.unwrap_or(DEFAULT_SERVER);
     let configures: [Configure; 5] = [
@@ -279,12 +340,15 @@ pub fn run(home: &Path, executable: &Path, server: Option<&str>, remove: bool) -
             exe: &exe,
             server,
             remove,
+            windows,
         };
         r.state = if !home.join(dir).is_dir() {
             State::NotInstalled
         } else if !valid_server_name(server) {
             let why = "the server name takes letters, digits, - and _".into();
             State::Failed { why, hooks: false }
+        } else if let Some(why) = ctx.no_hook_line(name) {
+            State::NoHookLine(why)
         } else {
             match configure(&ctx, &mut r) {
                 Err(e) => State::Failed {
@@ -324,7 +388,9 @@ impl AgentReport {
             State::HooksOnly(why) | State::Failed { why, hooks: true } => {
                 format!("{who}: hooks added, but not its tools — {why}")
             }
-            State::Failed { why, .. } => format!("{who}: not connected — {why}"),
+            State::Failed { why, .. } | State::NoHookLine(why) => {
+                format!("{who}: not connected — {why}")
+            }
             State::Removed => format!("{who}: removed"),
         };
         if self.name == "grok" && self.connected() {
@@ -356,6 +422,7 @@ impl AgentReport {
             State::NotInstalled => "not installed".into(),
             State::Connected(_) => "connected".into(),
             State::HooksOnly(why) => format!("hooks only — {why}"),
+            State::NoHookLine(why) => format!("not connected — {why}"),
             State::Failed { .. } | State::Removed => "not connected".into(),
         }
     }
@@ -370,13 +437,46 @@ pub(crate) enum Owner {
 }
 
 impl Ctx<'_> {
-    pub fn hook_command(&self, agent: &str, event_arg: &str) -> String {
-        format!("{} hook {agent} {event_arg}", self.quoted())
+    /// The line that runs our hook, or why there is none (Windows only).
+    pub fn hook_command(&self, agent: &str, event_arg: &str) -> Result<String> {
+        let args = format!("hook {agent} {event_arg}");
+        hook_line_as(self.exe, &args, self.windows).ok_or_else(|| {
+            format!(
+                "the hooks that connect it cannot run from {}: some Windows shells misread that path. They need a folder on a drive (C:), with none of $ % [ ` “ ” „ in its path",
+                self.exe
+            )
+            .into()
+        })
     }
 
-    /// Whether a hook command runs our executable.
+    /// Why installing can give `agent` no hook line, if so. Only these three hand one to a shell; on
+    /// Windows the others start our program themselves.
+    fn no_hook_line(&self, agent: &str) -> Option<String> {
+        if self.remove || !["codex", "cursor", "grok"].contains(&agent) {
+            return None;
+        }
+        Some(self.hook_command(agent, "stop").err()?.to_string())
+    }
+
+    /// Whether a hook command runs our executable. On Windows, however its path is written.
     pub fn is_ours(&self, command: &str) -> bool {
-        command.starts_with(&format!("{} hook ", self.quoted()))
+        if self.windows {
+            return same_spelling(command).starts_with(&(same_spelling(self.exe) + " hook "));
+        }
+        let exe = crate::sessions::shell_quoted(self.exe);
+        command.starts_with(&format!("{exe} hook "))
+    }
+
+    /// Whether the hook `h` is ours: our line, or (Claude Code on Windows) our program with `args`.
+    pub fn is_ours_hook(&self, h: &Value) -> bool {
+        h["command"].as_str().is_some_and(|c| {
+            self.is_ours(c) || (self.windows && h["args"][0] == "hook" && self.is_exe(c))
+        })
+    }
+
+    /// Whether `program` names our executable.
+    pub fn is_exe(&self, program: &str) -> bool {
+        program == self.exe || (self.windows && same_spelling(program) == same_spelling(self.exe))
     }
 
     /// The MCP entry's `args`: `mcp`, plus `--server-name` when it is not the default.
@@ -388,8 +488,10 @@ impl Ctx<'_> {
         }
     }
 
-    fn quoted(&self) -> String {
-        crate::sessions::shell_quoted(self.exe)
+    /// `text` split after its byte-order mark, which the file keeps. On Windows only.
+    fn mark_of<'t>(&self, text: &'t str) -> (&'t str, &'t str) {
+        let body = if self.windows { unmarked(text) } else { text };
+        text.split_at(text.len() - body.len())
     }
 
     /// The owner of a server entry, given its command (`None`: the entry has none) and its
@@ -403,28 +505,35 @@ impl Ctx<'_> {
     ) -> Owner {
         match (exists, command) {
             (false, _) => Owner::Absent,
-            (true, Some(c)) if c == self.exe => Owner::Ours,
+            (true, Some(c)) if self.is_exe(c) => Owner::Ours,
             _ if !self.remove && replaceable(args, url) => Owner::Absent,
             _ => Owner::Foreign,
         }
     }
 }
 
+/// A Windows path one way: `/`, no quotes (no name holds one), lowercase (no name differs by case).
+fn same_spelling(path: &str) -> String {
+    path.replace('\\', "/").replace('"', "").to_lowercase()
+}
+
 /// Edits one JSON object file: `edit` runs on its contents (`{}` for a missing file when
-/// `create`; a missing file is skipped otherwise) and a changed result is written.
+/// installing; a missing file is skipped when removing) and a changed result is written. On
+/// Windows only what changed is written anew (`keep`).
 pub(crate) fn edit_json(
+    ctx: &Ctx,
     path: &Path,
-    create: bool,
     r: &mut AgentReport,
     edit: impl FnOnce(&mut Value) -> Result<()>,
 ) -> Result<()> {
-    let Some(text) = read(path, create)? else {
+    let Some(text) = read(path, !ctx.remove)? else {
         return Ok(());
     };
+    let (mark, text) = ctx.mark_of(&text);
     let mut doc: Value = if text.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?
+        serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?
     };
     if !doc.is_object() {
         return Err(format!("{} is not a JSON object", path.display()).into());
@@ -432,28 +541,41 @@ pub(crate) fn edit_json(
     let before = doc.clone();
     edit(&mut doc)?;
     if doc != before {
-        write(path, &(serde_json::to_string_pretty(&doc)? + "\n"), true, r)?;
+        let new = if ctx.windows && !text.trim().is_empty() {
+            keep::json(text, &doc)
+        } else {
+            serde_json::to_string_pretty(&doc)? + "\n"
+        };
+        write(path, &format!("{mark}{new}"), true, r)?;
     }
     Ok(())
 }
 
-/// `edit_json` for a TOML file; formatting and comments are kept.
+/// `edit_json` for a TOML file; formatting and comments are kept, on Windows line ends too.
 pub(crate) fn edit_toml(
+    ctx: &Ctx,
     path: &Path,
-    create: bool,
     r: &mut AgentReport,
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<()> {
-    let Some(text) = read(path, create)? else {
+    let Some(text) = read(path, !ctx.remove)? else {
         return Ok(());
     };
+    let (mark, text) = ctx.mark_of(&text);
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    let before = doc.to_string();
     edit(&mut doc)?;
-    let after = doc.to_string();
+    let mut after = doc.to_string();
+    if ctx.windows {
+        if after == before {
+            return Ok(()); // only line ends would differ
+        }
+        after = keep::line_ends(text, &after);
+    }
     if after != text {
-        write(path, &after, true, r)?;
+        write(path, &format!("{mark}{after}"), true, r)?;
     }
     Ok(())
 }
@@ -542,7 +664,7 @@ pub(crate) fn set_hook_group(
     event: &str,
     group: Option<Value>,
 ) -> Result<Option<usize>> {
-    let ours_hook = |h: &Value| h["command"].as_str().is_some_and(|c| ctx.is_ours(c));
+    let ours_hook = |h: &Value| ctx.is_ours_hook(h);
     let ours = |g: &Value| {
         g["hooks"]
             .as_array()
@@ -588,7 +710,7 @@ pub(crate) fn set_hook_group(
         None => {
             for g in list.iter_mut().filter(|g| ours(g)) {
                 if let Some(hs) = g["hooks"].as_array_mut() {
-                    hs.retain(|h| !h["command"].as_str().is_some_and(|c| ctx.is_ours(c)));
+                    hs.retain(|h| !ours_hook(h));
                 }
             }
             list.retain(|g| g["hooks"].as_array().is_none_or(|hs| !hs.is_empty()));

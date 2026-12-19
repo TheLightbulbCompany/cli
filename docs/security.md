@@ -259,7 +259,7 @@ download the release from GitHub. An update checks the tarball's SHA-256 against
 file of the same GitHub release: that proves the download is intact, with the same trust as
 the install script (whoever controls the release controls both). On macOS an update also
 requires the new binary to be signed with Lightbulb's Developer ID (team `WZX4U3C22Y`) and
-notarized. On Linux, `lightbulb update` also checks the checksum file's Ed25519 signature
+notarized. Programs on Windows are not signed yet: Windows may warn, and Smart App Control, when it is on, blocks them. A Windows update installs only what carries our signature (`.sha256.sig`, checked against a key built into the program). On Linux, `lightbulb update` also checks the checksum file's Ed25519 signature
 (`.sha256.sig`) against a key built into the binary. The install script checks the SHA-256 only. The background daily update never edits your shell
 profile. Only a command you run at a terminal (`setup`, or `update` there) adds `~/.local/bin`
 to your PATH, once, and never through a symlinked profile.

@@ -1,5 +1,6 @@
 //! Where the coding tools' programs are on Windows.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Folders to put on a harness's `PATH` beside the daemon's own: none. The installers put theirs
@@ -40,6 +41,13 @@ fn paths(home: &Path, local: &Path, roaming: &Path, program: &str) -> Vec<PathBu
     };
     let npm = roaming.join("npm").join(format!("{program}.cmd"));
     own.into_iter().chain([npm]).collect()
+}
+
+/// The folders of a `PATH` value to look for programs in: the absolute ones. `.` (or `\x`, `C:x`)
+/// is wherever a process stands, such as a worker's folder: a teammate's repository.
+pub fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
+    let dirs = std::env::split_paths(path);
+    dirs.filter(|d| d.is_absolute()).collect()
 }
 
 /// The files that run as the program `p`, in order: `p.exe`, then `p.cmd` (npm's shim). Never `p`
@@ -90,6 +98,15 @@ mod tests {
             let want: Vec<PathBuf> = want.into_iter().map(|p| home.join(p)).collect();
             assert_eq!(paths(home, &local, &roaming, program), want, "{program}");
         }
+    }
+
+    #[test]
+    fn a_relative_path_entry_is_no_place_for_a_program() {
+        let path = r".;C:\a;;bin;\b;C:c;..\d;D:\e f";
+        assert_eq!(
+            path_dirs(OsStr::new(path)),
+            [r"C:\a", r"D:\e f"].map(PathBuf::from)
+        );
     }
 
     #[test]

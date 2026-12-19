@@ -438,7 +438,7 @@ fn own_what_we_create() {
 }
 
 /// `f` of this process's token and the SID of the user it is for.
-fn with_user<T>(f: impl FnOnce(HANDLE, PSID) -> io::Result<T>) -> io::Result<T> {
+pub(super) fn with_user<T>(f: impl FnOnce(HANDLE, PSID) -> io::Result<T>) -> io::Result<T> {
     let mut token = null_mut();
     let access = TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
     // SAFETY: the current process's own pseudo handle, and one out pointer.
@@ -507,7 +507,6 @@ pub fn is_ours(_p: &Path) -> io::Result<bool> {
 }
 
 /// A link needs a privilege here: the install folder goes on PATH instead.
-// windows: task 14
 pub fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
     unsupported()
 }

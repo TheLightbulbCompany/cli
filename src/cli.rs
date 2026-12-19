@@ -5,6 +5,7 @@
 use crate::daemon::ipc;
 use crate::daemon::net_ops::Invite;
 use crate::hook::{self, Conn};
+pub use crate::os::ASSET;
 use crate::os::{self, passwd_home};
 use crate::{admission, daemon, paths, setup, Result};
 use serde_json::{json, Value};
@@ -15,11 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const LABEL: &str = "company.thelightbulb.connect";
 /// What `daemon --install/--uninstall` says off macOS (launchd is the only service it writes).
-const NO_SERVICE: &str = "Lightbulb's background service is macOS-only; run lightbulb daemon.";
-/// Set to skip every `launchctl` call (tests).
-const NO_LAUNCHCTL: &str = "LIGHTBULB_CONNECT_NO_LAUNCHCTL";
+pub(crate) const NO_SERVICE: &str =
+    "Lightbulb's background service is macOS-only; run lightbulb daemon.";
 /// Names a session the invocation speaks as (nothing sets it yet).
 const SESSION_ENV: &str = "LIGHTBULB_CONNECT_SESSION";
 /// (tests) Treat stdout as a terminal: a person at it (`install_running`).
@@ -39,12 +38,10 @@ pub fn home() -> Result<PathBuf> {
 }
 
 pub fn canonical(home: &Path) -> PathBuf {
-    home.join(".lightbulb/connect/bin/lightbulb")
-}
-
-pub(crate) fn plist_path(home: &Path) -> PathBuf {
-    home.join("Library/LaunchAgents")
-        .join(format!("{LABEL}.plist"))
+    // Collected, for one kind of slash throughout on Windows.
+    (home.join(".lightbulb/connect/bin").components())
+        .collect::<PathBuf>()
+        .join(os::PROGRAM)
 }
 
 /// Starts the daemon if needed, then opens a connection to it.
@@ -84,8 +81,12 @@ enum Link {
     Missing,
 }
 
-/// Who has `~/.local/bin/lightbulb`.
+/// Who has `~/.local/bin/lightbulb`; on Windows, whether the install folder is on PATH.
 fn short_link(home: &Path) -> Link {
+    if os::WINDOWS {
+        let there = os::on_user_path(canonical(home).parent().unwrap());
+        return if there { Link::Ours } else { Link::Missing };
+    }
     let path = home.join(".local/bin/lightbulb");
     match fs::read_link(&path) {
         Ok(t) if t == canonical(home) => Link::Ours,
@@ -1490,24 +1491,37 @@ fn relay_host(url: &str) -> String {
 // ---- alias and launchd ------------------------------------------------------------------
 
 /// Puts this executable at the canonical path (unless it is already there with the same
-/// bytes) and `~/.local/bin/lightbulb` at that, replacing any link there; a regular file there
+/// bytes), what belongs beside it (`os::HELPERS`) there too, and `~/.local/bin/lightbulb` at that, replacing any link there; a regular file there
 /// is left alone. Returns what to say; only a person's own run (`person`) edits their shell
-/// profile (`command_lines`).
+/// profile (`command_lines`). On Windows there is no link: the folder goes on the user's PATH,
+/// whoever runs it.
 pub fn install_alias(home: &Path, exe: &Path, person: bool) -> Result<String> {
     let canon = canonical(home);
     if exe != canon {
-        let same = fs::read(&canon)
-            .ok()
-            .zip(fs::read(exe).ok())
-            .is_some_and(|(a, b)| a == b);
-        if !same {
-            fs::create_dir_all(canon.parent().unwrap())?;
-            // Written beside and renamed over, so a running daemon's binary is never rewritten.
-            let tmp = canon.with_extension("tmp");
-            fs::copy(exe, &tmp)?;
-            os::files::make_executable(&tmp)?;
-            os::proc::replace_exe(&tmp, &canon)?;
+        let mut new = vec![];
+        // The helpers first: cut short between the two, the old program still runs with them.
+        let helpers = os::HELPERS.iter();
+        for (from, to) in helpers
+            .map(|h| (exe.with_file_name(h), canon.with_file_name(h)))
+            .chain([(exe.to_path_buf(), canon.clone())])
+        {
+            let same = fs::read(&to)
+                .ok()
+                .zip(fs::read(&from).ok())
+                .is_some_and(|(a, b)| a == b);
+            if !same {
+                fs::create_dir_all(canon.parent().unwrap())?;
+                // Written beside and renamed over, so a running daemon's binary is never rewritten.
+                let tmp = to.with_extension("tmp");
+                fs::copy(&from, &tmp).map_err(|e| format!("{}: {e}", from.display()))?;
+                os::files::make_executable(&tmp)?;
+                new.push((tmp, to));
+            }
         }
+        os::proc::replace_exe(&new)?;
+    }
+    if os::WINDOWS {
+        return Ok(path_entry(home, canon.parent().unwrap()));
     }
     let short = home.join(".local/bin/lightbulb");
     match short_link(home) {
@@ -1523,19 +1537,6 @@ pub fn install_alias(home: &Path, exe: &Path, person: bool) -> Result<String> {
 /// The release this binary is: `Cargo.toml`'s version.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://github.com/TheLightbulbCompany/cli/releases";
-/// This build's release asset (`install.sh` picks the same one).
-pub const ASSET: &str = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-    "lightbulb-linux-arm64.tar.gz"
-} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    "lightbulb-linux-x86_64.tar.gz"
-} else {
-    "lightbulb-macos-arm64.tar.gz"
-};
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-compile_error!("no release asset for this Linux architecture (arm64 and x86_64 only)");
 /// The oldest release `update` can install: earlier ones shipped a differently named binary.
 const FIRST_UPDATABLE: (u64, u64, u64) = (0, 2, 2);
 /// "(tests)" A release folder (`file://…`) used in place of GitHub: it holds the asset, its
@@ -1555,12 +1556,14 @@ pub(crate) fn curl(url: &str, head: bool) -> Result<Vec<u8>> {
 
 /// `curl` that gives up after `secs` seconds.
 pub(crate) fn curl_for(url: &str, head: bool, secs: u64) -> Result<Vec<u8>> {
-    let mut c = Command::new("curl");
+    let mut c = Command::new(os::system_program("curl"));
     // -q first: ignore ~/.curlrc. Bounded, so a stalled download cannot hang the daemon's daily check.
     c.arg("-q");
     c.args(["--connect-timeout", "30", "--max-time", &secs.to_string()]);
     c.arg(if head { "-fsSI" } else { "-fsSL" }).arg(url);
-    let out = c.output().map_err(|e| format!("curl: {e}"))?;
+    let out = os::proc::quiet(&mut c)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("Could not download {url}; nothing changed.").into());
     }
@@ -1586,36 +1589,9 @@ fn latest_tag(base: Option<&str>) -> Result<String> {
         .ok_or_else(|| "Could not learn the latest version; nothing changed.".into())
 }
 
-/// The code requirement every release binary must meet: Apple-anchored, our Developer ID team.
-#[cfg(target_os = "macos")]
-const REQUIREMENT: &str = "=anchor apple generic and certificate leaf[subject.OU] = \"WZX4U3C22Y\"";
-
-/// Refuses a binary that is not validly signed by our team; the old binary is untouched.
-#[cfg(target_os = "macos")]
-fn codesign_args(bin: &Path) -> Vec<std::ffi::OsString> {
-    ["--verify", "--strict", "-R", REQUIREMENT]
-        .into_iter()
-        .map(Into::into)
-        .chain([bin.as_os_str().to_owned()])
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn verify_signature(bin: &Path) -> Result<()> {
-    let ok = Command::new("codesign")
-        .args(codesign_args(bin))
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("The download is not signed by Lightbulb; nothing changed.".into())
-    }
-}
-
 /// The release-signing public key (Ed25519, 32 bytes). Its private half lives only on the
-/// signing Mac, which signs every Linux asset's `.sha256` (`docs/releasing.md`); a Linux or WSL
-/// update installs nothing else.
+/// signing Mac, which signs every Linux and Windows asset's `.sha256` (`docs/releasing.md`); an
+/// update there installs nothing else.
 const RELEASE_KEY: [u8; 32] = [
     0x5f, 0x56, 0xf6, 0x7c, 0xef, 0x03, 0x59, 0x00, 0xbf, 0xae, 0x7b, 0xca, 0x33, 0xe1, 0xee, 0x56,
     0x12, 0xda, 0xb8, 0x2f, 0xb8, 0xd9, 0xae, 0x3e, 0x31, 0x76, 0x82, 0xd0, 0x9a, 0x6a, 0x78, 0xdf,
@@ -1632,7 +1608,7 @@ fn release_key() -> Option<[u8; 32]> {
             .try_into()
             .ok();
     }
-    (!cfg!(target_os = "macos")).then_some(RELEASE_KEY)
+    (!os::CODESIGNED).then_some(RELEASE_KEY)
 }
 
 /// Whether `sig` (64 raw bytes, as `openssl pkeyutl -sign -rawin` writes it) is `key`'s
@@ -1674,30 +1650,24 @@ fn install_release(home: &Path, base: &str, tag: &str) -> Result<bool> {
         }
         fs::write(dir.join(ASSET), &tarball)?;
         // `--no-same-owner`: as root in a VM's user namespace, keeping the archive's owner fails.
-        let ok = Command::new("tar")
-            .arg("--no-same-owner")
-            .arg("-xzf")
-            .arg(dir.join(ASSET))
-            .arg("-C")
-            .arg(&dir)
-            .status()
-            .is_ok_and(|s| s.success());
-        let new = dir.join("lightbulb");
-        if !ok || !fs::symlink_metadata(&new).is_ok_and(|m| m.is_file()) {
+        // Run in the folder, with only plain names to read (Windows' tar garbles a home folder's
+        // accents), and told what to unpack: nothing else in the archive is written.
+        let mut tar = Command::new(os::system_program("tar"));
+        tar.args(["--no-same-owner", "-xzf", ASSET, os::PROGRAM])
+            .args(os::HELPERS)
+            .current_dir(&dir);
+        let ok = (os::proc::quiet(&mut tar).status()).is_ok_and(|s| s.success());
+        let new = dir.join(os::PROGRAM);
+        let whole = (os::HELPERS.iter().chain([&os::PROGRAM]))
+            .all(|p| fs::symlink_metadata(dir.join(p)).is_ok_and(|m| m.is_file()));
+        if !ok || !whole {
             return Err(
                 format!("The {tag} download holds no lightbulb binary; nothing changed.").into(),
             );
         }
         // "(tests)" debug builds only: a stub binary has no signature.
-        #[cfg(target_os = "macos")]
-        {
-            #[cfg(debug_assertions)]
-            let skip = std::env::var_os("LIGHTBULB_ALLOW_UNSIGNED").is_some();
-            #[cfg(not(debug_assertions))]
-            let skip = false;
-            if !skip {
-                verify_signature(&new)?;
-            }
+        if test_env("LIGHTBULB_ALLOW_UNSIGNED").is_none() {
+            os::verify_signature(&new)?;
         }
         install_alias(home, &new, false)?;
         Ok(true)
@@ -1738,23 +1708,30 @@ fn setup_due(last: Option<&str>, current: &str) -> bool {
 
 /// At a daemon's start on the real install: after a version change (an auto-update), runs the
 /// canonical binary's `setup` once so hooks, MCP entries and the skill follow it. The marker is
-/// written first, so a failing setup is not retried on every start.
+/// written first, so a failing setup is not retried on every start. Every start also clears what
+/// the last update put aside.
 pub fn refresh_setup(dir: &Path) {
     let Ok(home) = home() else { return };
     if !is_installed_exe(&home) {
         return;
+    }
+    let canon = canonical(&home);
+    os::proc::sweep_replaced(&canon);
+    for h in os::HELPERS {
+        os::proc::sweep_replaced(&canon.with_file_name(h));
     }
     let last = fs::read_to_string(dir.join(SETUP_VERSION)).ok();
     if !setup_due(last.as_deref(), VERSION) || fs::write(dir.join(SETUP_VERSION), VERSION).is_err()
     {
         return;
     }
-    let child = Command::new(canonical(&home))
+    let mut setup = Command::new(canonical(&home));
+    setup
         .args(["setup", "--refresh"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    let child = os::proc::quiet(&mut setup).spawn();
     if let Ok(mut c) = child {
         std::thread::spawn(move || c.wait());
     }
@@ -1789,7 +1766,7 @@ pub fn auto_update(dir: &Path) -> Result<bool> {
     }
     let want = parse_version(&tag).ok_or("not a version")?;
     let tag = format!("v{}.{}.{}", want.0, want.1, want.2);
-    if !cfg!(target_os = "macos") {
+    if os::service::KIND.is_none() {
         eprintln!("auto-update: {tag} is available; run: lightbulb update");
         return Ok(false);
     }
@@ -1836,6 +1813,16 @@ pub fn update(version: Option<String>) -> Result<i32> {
     let mut setup = Command::new(&canon);
     setup.arg("setup");
     Err(format!("{}: {}", canon.display(), os::proc::hand_over(setup)).into())
+}
+
+/// Puts `bin` on the Windows user's PATH; the line that says so.
+fn path_entry(home: &Path, bin: &Path) -> String {
+    let dir = bin.display();
+    match os::add_to_user_path(home, bin) {
+        Ok(false) => "Command: lightbulb".into(),
+        Ok(true) => format!("Command: lightbulb (added {dir} to your PATH; open a new terminal to use it)"),
+        Err(e) => format!("Command: lightbulb\nCould not add {dir} to your PATH ({e}). Add it yourself, then open a new terminal."),
+    }
 }
 
 /// `Command: lightbulb`. When `~/.local/bin` is not on this shell's PATH (a fresh Mac: the curl
@@ -1916,77 +1903,23 @@ fn relink(path: &Path, target: &Path) -> Result<()> {
     Ok(os::files::rename(&tmp, path)?)
 }
 
-fn launchctl(args: &[&str]) -> bool {
-    Command::new("launchctl")
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-/// (tests, debug builds) Let launchctl run from a temporary HOME (the macOS shim test).
-#[cfg(debug_assertions)]
-const LAUNCHCTL_ANYWHERE: &str = "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE";
-
 /// Whether HOME is the account's own home directory (the passwd entry) and no
 /// `LIGHTBULB_CONNECT_HOME` moves the state: anywhere else is a test or a sandbox, and the
-/// launchd label is fixed, so touching launchd there would replace the real background service.
-pub(crate) fn real_home() -> bool {
+/// service has one name per user, so touching it there would replace the real one.
+pub fn real_home() -> bool {
     real_home_given(
         std::env::var_os(paths::HOME_ENV).is_some(),
-        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os(os::HOME_VAR).map(PathBuf::from),
     )
 }
 
 /// `real_home`, given whether `LIGHTBULB_CONNECT_HOME` is set and what `HOME` says.
-fn real_home_given(state_moved: bool, home: Option<PathBuf>) -> bool {
+pub fn real_home_given(state_moved: bool, home: Option<PathBuf>) -> bool {
     let (false, Some(home), Some(passwd)) = (state_moved, home, passwd_home()) else {
         return false;
     };
     let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canon(&home) == canon(&passwd)
-}
-
-pub(crate) fn use_launchctl() -> bool {
-    #[cfg(debug_assertions)]
-    let anywhere = test_env(LAUNCHCTL_ANYWHERE).is_some();
-    #[cfg(not(debug_assertions))]
-    let anywhere = false;
-    test_env(NO_LAUNCHCTL).is_none() && (real_home() || anywhere)
-}
-
-/// Asks launchd to start the installed job if it is not running; whether launchctl agreed.
-pub(crate) fn kickstart() -> bool {
-    launchctl(&["kickstart", &job_target()])
-}
-
-/// launchd's name for our job in this user's domain.
-fn job_target() -> String {
-    format!("gui/{}/{LABEL}", os::uid())
-}
-
-fn xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn plist(exe: &Path, log: &Path) -> String {
-    let (exe, log) = (xml(&exe.to_string_lossy()), xml(&log.to_string_lossy()));
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array><string>{exe}</string><string>daemon</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{log}</string>
-  <key>StandardErrorPath</key><string>{log}</string>
-</dict>
-</plist>
-"#
-    )
 }
 
 /// Puts the running binary at the canonical path and the alias at that, printing the line; a
@@ -2018,13 +1951,12 @@ pub fn install_running(home: &Path, no_downgrade: bool) -> Result<bool> {
 /// copy, say); it is left as it is and the run is tried again.
 fn installed_version(exe: &Path) -> Result<Option<String>> {
     use std::io::Read;
-    let Ok(mut c) = Command::new(exe)
-        .arg("--version")
+    let mut c = Command::new(exe);
+    c.arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+        .stderr(std::process::Stdio::null());
+    let Ok(mut c) = os::proc::quiet(&mut c).spawn() else {
         return Ok(None);
     };
     let end = std::time::Instant::now() + Duration::from_secs(15);
@@ -2062,20 +1994,17 @@ fn running_version() -> Option<String> {
     s["version"].as_str().map(String::from)
 }
 
-/// Makes the daemon that answers the one `exe` is: left alone when it already is (and, on a
-/// Mac, the launchd job names `exe`), else replaced (Mac: `install_job`; elsewhere: stopped and
-/// started). launchd accepting the job is not a daemon answering, so it ends by starting one
+/// Makes the daemon that answers the one `exe` is: left alone when it already is (and the
+/// installed service names `exe`), else replaced (`install_job`; on Linux: stopped and started). launchd accepting the job is not a daemon answering, so it ends by starting one
 /// directly if needed and checking its version (`want`: `exe`'s, known without running a binary
 /// this process just copied: macOS scans a fresh binary slowly on its first run). Exit 0 only when `exe`'s version answers.
 fn ensure_service(home: &Path, exe: &Path, want: Option<String>) -> Result<i32> {
     let running = running_version();
-    let mac = cfg!(target_os = "macos");
-    let job_ok = !mac
-        || fs::read_to_string(plist_path(home)).ok().as_deref()
-            == Some(plist(exe, &paths::state_dir().join("daemon.log")).as_str());
+    let managed = os::service::KIND.is_some();
+    let job_ok = !managed || os::service::current(home, exe);
     if running.is_none() || running != want || !job_ok {
         // A refused job or an error here is said, and a daemon is still started below.
-        let done = if mac {
+        let done = if managed {
             install_job(home, exe).map(drop)
         } else if running.is_some() {
             stop_daemon()
@@ -2085,12 +2014,8 @@ fn ensure_service(home: &Path, exe: &Path, want: Option<String>) -> Result<i32> 
         if let Err(e) = done {
             eprintln!("Background service: {e}");
         }
-    } else if mac && use_launchctl() && !launchctl(&["print", &job_target()]) {
-        // The right daemon runs but launchd does not hold the job (a hook started it): load the
-        // job only. Its daemon waits on the lock this one holds, so nothing is dropped.
-        let file = plist_path(home).to_string_lossy().into_owned();
-        let domain = format!("gui/{}", os::uid());
-        let _ = launchctl(&["bootstrap", &domain, &file]) || launchctl(&["load", "-w", &file]);
+    } else if managed {
+        os::service::load(home);
     }
     // launchd's daemon is the first to run a fresh binary, which macOS scans slowly.
     daemon::ensure_running_within(Duration::from_secs(15))?;
@@ -2133,7 +2058,7 @@ pub fn service_start() -> Result<i32> {
 
 /// `daemon --install`: the canonical binary and alias, then the launchd job running it.
 pub fn daemon_install() -> Result<i32> {
-    if !cfg!(target_os = "macos") {
+    if os::service::KIND.is_none() {
         eprintln!("{NO_SERVICE}");
         return Ok(2);
     }
@@ -2197,87 +2122,19 @@ fn require_person() -> Result<()> {
     }
 }
 
-/// Writes and loads the launchd job that runs `exe daemon`, after stopping the daemon that
-/// runs now (`stop_daemon`), so the one that answers after is `exe`'s.
-pub fn install_job(home: &Path, exe: &Path) -> Result<i32> {
+/// Writes and starts the service that runs `exe` (`os::service::install`), unless an agent asks.
+fn install_job(home: &Path, exe: &Path) -> Result<i32> {
     require_person()?;
-    let path = plist_path(home);
-    let (domain, service, file) = (
-        format!("gui/{}", os::uid()),
-        job_target(),
-        path.to_string_lossy().into_owned(),
-    );
-    // The plist first: a folder that cannot be written fails before anything is stopped.
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, plist(exe, &paths::state_dir().join("daemon.log")))?;
-    // The loaded job goes first (result ignored): with it loaded, KeepAlive would restart the
-    // daemon `stop_daemon` stops, and the new one would hold the lock it waits on.
-    if use_launchctl() {
-        launchctl(&["bootout", &service]);
-    }
-    stop_daemon()?;
-    // Load the job so an update restarts it: bootstrap, and `kickstart -k` if that fails.
-    let sequence = format!("bootout {service}; bootstrap {domain} {file}; kickstart -k {service}");
-    if use_launchctl() {
-        let up = launchctl(&["bootstrap", &domain, &file])
-            || launchctl(&["load", "-w", &file])
-            || launchctl(&["kickstart", "-k", &service]);
-        if !up {
-            println!(
-                "Background service: could not start it ({}).",
-                path.display()
-            );
-            return Ok(1);
-        }
-        println!("Background service: running (starts at login).");
-    } else {
-        println!("Background service: launchctl skipped (would run: {sequence})");
-    }
-    Ok(0)
-}
-
-/// The job half of `setup --refresh`, which only the daemon runs, as its own child, after an
-/// auto-update (`refresh_setup`). It writes the plist when it changed and never touches
-/// launchctl: `install_job`'s bootout would kill this process along with the daemon it runs
-/// under, before its bootstrap, leaving no job loaded. launchd already runs the new binary (the
-/// plist names the canonical path, which an update overwrites), and a changed plist is read at
-/// the next load: login, or a person's `setup`.
-fn refresh_job(home: &Path, exe: &Path) -> Result<i32> {
-    let path = plist_path(home);
-    let want = plist(exe, &paths::state_dir().join("daemon.log"));
-    if fs::read_to_string(&path).ok().as_deref() != Some(want.as_str()) {
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&path, want)?;
-    }
-    println!("Background service: left running (starts at login).");
-    Ok(0)
-}
-
-/// Whether `launchctl print-disabled` output marks `label` disabled (`=> disabled`, or
-/// `=> true` on older macOS). A label it does not list is enabled.
-fn disabled_in(listing: &str, label: &str) -> bool {
-    let key = format!("\"{label}\"");
-    listing.lines().any(|l| {
-        let mut parts = l.trim().splitn(2, "=>");
-        parts.next().map(str::trim) == Some(key.as_str())
-            && matches!(parts.next().map(str::trim), Some("disabled" | "true"))
-    })
+    Ok(i32::from(!os::service::install(home, exe)?))
 }
 
 pub fn daemon_uninstall() -> Result<i32> {
-    if !cfg!(target_os = "macos") {
+    if os::service::KIND.is_none() {
         eprintln!("{NO_SERVICE}");
         return Ok(2);
     }
     require_person()?;
-    let path = plist_path(&home()?);
-    if use_launchctl() {
-        launchctl(&["bootout", &job_target()]);
-    }
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    os::service::uninstall(&home()?)?;
     // Stop a running daemon (the job is gone, so it will not come back); state stays.
     stop_daemon()?;
     let state = paths::state_path();
@@ -2293,6 +2150,29 @@ pub fn daemon_uninstall() -> Result<i32> {
 }
 
 // ---- doctor -----------------------------------------------------------------------------
+
+/// Whether Windows Firewall has an enabled rule that blocks what comes in to `exe`. No rule, or
+/// no answer from `netsh` (or none off Windows): false, and `doctor` says nothing.
+fn firewall_blocks_us(exe: &Path) -> bool {
+    if !os::WINDOWS {
+        return false;
+    }
+    let mut c = Command::new(os::system_program("netsh"));
+    c.args(["advfirewall", "firewall", "show", "rule", "name=all"]);
+    c.arg(format!("program={}", exe.display()));
+    os::proc::quiet(&mut c)
+        .output()
+        .is_ok_and(|o| os::words::firewall_blocks(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// What `doctor` tells a person to do about an agent that is not connected. `setup` cannot fix
+/// a program path no shell can take: there the reason is the fix.
+fn agent_fix<'a>(state: &'a setup::State, setup: &'a str) -> &'a str {
+    match state {
+        setup::State::NoHookLine(why) => why,
+        _ => setup,
+    }
+}
 
 /// `doctor`: one line per check, then `All good.` or the command that fixes the first that
 /// failed. (Whether macOS let it read a folder is not something it can ask.)
@@ -2344,6 +2224,15 @@ pub fn doctor() -> Result<i32> {
         let fix = "Unlock your login keychain (open Keychain Access), then run: lightbulb setup";
         row("Keychain", false, "", "cannot be read", fix);
     }
+    // Windows seals the key to the account: another account's copy cannot be opened.
+    if os::WINDOWS {
+        let sealed = fs::read(dir.join("identity.key")).ok();
+        match sealed.map(|b| os::unseal(&b)) {
+            Some(Err(e)) => row("Key", false, "", "cannot be opened", &e.to_string()),
+            Some(Ok(_)) => row("Key", true, "opens", "", ""),
+            None => row("Key", true, "not made yet", "", ""),
+        }
+    }
     if let Some(l) = up.then(|| call("relay.get")).flatten() {
         let first = l["urls"][0].as_str().map(cell).unwrap_or_default();
         let state = match l["source"].as_str().unwrap_or("none") {
@@ -2358,23 +2247,24 @@ pub fn doctor() -> Result<i32> {
         let fix = "Allow lightbulb in System Settings > Privacy & Security > Local Network";
         row("Local network", false, "", "blocked by macOS", fix);
     }
-    if cfg!(target_os = "macos") {
-        // Installed to start at login: the plist is there and launchd has not disabled it.
-        // Loaded now is a separate fact, shown so a job that is not running under launchd
-        // (no KeepAlive until the next login) is visible.
-        let installed = plist_path(&home).exists();
-        let (enabled, loaded) = if use_launchctl() {
-            let uid = os::uid();
-            let listing = Command::new("launchctl")
-                .args(["print-disabled", &format!("gui/{uid}")])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            let loaded = launchctl(&["print", &format!("gui/{uid}/{LABEL}")]);
-            (!disabled_in(&listing, LABEL), loaded)
-        } else {
-            (true, true)
-        };
+    if os::WINDOWS && up {
+        let lan = call("status").and_then(|r| r["lan"].as_str().map(String::from));
+        if let Some(lan) = lan {
+            let blocked = lan != "off" && firewall_blocks_us(&canonical(&home));
+            let said = if blocked {
+                format!("{lan}. {}", os::words::FIREWALL_BLOCKS)
+            } else {
+                lan
+            };
+            row("Local network", true, &said, "", "");
+        }
+    }
+    if os::service::KIND.is_some() {
+        // Installed to start at login: it is written down and the system has not disabled it.
+        // Loaded now is a separate fact, shown so a service that is not kept alive until the
+        // next login is visible.
+        let installed = os::service::installed(&home);
+        let os::Status { enabled, loaded } = os::service::status(&home);
         let good = if loaded {
             "yes"
         } else {
@@ -2387,7 +2277,7 @@ pub fn doctor() -> Result<i32> {
     let socket = dir.join(paths::SOCKET);
     if dir.exists() {
         let private = private(&dir) && (!socket.exists() || private(&socket));
-        let fix = format!("Run: chmod 700 {}", dir.display());
+        let fix = os::words::state_folder_fix(&dir, &setup);
         row(
             "State folder",
             private,
@@ -2404,7 +2294,13 @@ pub fn doctor() -> Result<i32> {
         };
         let ok = matches!(r.state, setup::State::NotInstalled) || r.connected();
         let short = r.short();
-        row(&r.product(), ok, &short, &short, &setup);
+        row(
+            &r.product(),
+            ok,
+            &short,
+            &short,
+            agent_fix(&r.state, &setup),
+        );
     }
     if crate::agents::listing::candidates(&home).is_empty() {
         row(
@@ -2480,7 +2376,7 @@ pub fn setup(
     let home = home()?;
     if !remove && install_running(&home, no_downgrade)? {
         // The newer copy's hooks and skill are the ones to write: it runs this setup. It is not
-        // newer than itself, so it cannot come back here.
+        // newer than itself, so it cannot come back here. It shares this terminal: not `quiet`.
         let mut c = Command::new(canonical(&home));
         c.arg("setup");
         if let Some(e) = &executable {
@@ -2515,7 +2411,7 @@ pub fn setup(
             println!("{}: removed", a.product());
             files(a);
         }
-        return if cfg!(target_os = "macos") {
+        return if os::service::KIND.is_some() {
             daemon_uninstall()
         } else {
             Ok(0)
@@ -2549,11 +2445,9 @@ pub fn setup(
     }
     // Before the daemon starts: it must not run a second refresh over this setup.
     let _ = fs::write(paths::state_path().join(SETUP_VERSION), VERSION);
-    if refresh && cfg!(target_os = "macos") {
-        let code = refresh_job(&home, &executable)?;
-        if code != 0 {
-            return Ok(code);
-        }
+    if refresh && os::service::KIND.is_some() {
+        os::service::refresh(&home, &executable)?;
+        println!("Background service: left running (starts at login).");
     } else {
         // This binary was just copied to the canonical path (unless a newer one was kept, above).
         let want = if executable == canonical(&home) {
@@ -2589,6 +2483,15 @@ pub fn setup(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_path_no_shell_can_take_is_not_fixed_by_setup() {
+        let fix = "Run: lightbulb setup";
+        let state = crate::setup::State::NoHookLine("move it to C:\\x".into());
+        assert_eq!(super::agent_fix(&state, fix), "move it to C:\\x");
+        let failed = crate::setup::State::NotInstalled;
+        assert_eq!(super::agent_fix(&failed, fix), fix);
+    }
 
     #[test]
     fn who_says_how_long_ago() {
@@ -2653,7 +2556,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)] // windows: task 14
     #[test]
     fn a_home_is_real_only_if_it_is_the_accounts() {
         let account = super::passwd_home().unwrap();
@@ -2667,16 +2569,6 @@ mod tests {
             false,
             Some("/nonexistent/x".into())
         ));
-    }
-
-    #[test]
-    fn print_disabled_marks_only_the_disabled_label() {
-        let l = "\tdisabled services = {\n\t\t\"a.b\" => disabled\n\t\t\"c.d\" => enabled\n\t\t\"e.f\" => true\n\t}\n";
-        assert!(super::disabled_in(l, "a.b"));
-        assert!(super::disabled_in(l, "e.f"));
-        assert!(!super::disabled_in(l, "c.d"));
-        assert!(!super::disabled_in(l, "missing"));
-        assert!(!super::disabled_in(l, "a"));
     }
 
     #[test]
@@ -2698,28 +2590,6 @@ mod tests {
         ));
         // Not the release key's signature.
         assert!(!super::signed_by(&super::RELEASE_KEY, sum, &sig));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_signature_requirement_is_pinned_to_our_team() {
-        let bin = std::path::Path::new("/x/lightbulb");
-        assert_eq!(
-            super::REQUIREMENT,
-            "=anchor apple generic and certificate leaf[subject.OU] = \"WZX4U3C22Y\""
-        );
-        let want: Vec<std::ffi::OsString> = [
-            "--verify",
-            "--strict",
-            "-R",
-            super::REQUIREMENT,
-            "/x/lightbulb",
-        ]
-        .map(Into::into)
-        .to_vec();
-        assert_eq!(super::codesign_args(bin), want);
-        // Apple-signed, but not by our team.
-        assert!(super::verify_signature(std::path::Path::new("/bin/ls")).is_err());
     }
 
     #[test]

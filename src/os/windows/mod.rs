@@ -6,17 +6,27 @@ pub mod ipc;
 pub mod proc;
 mod process;
 mod secret;
+pub mod service;
 mod tools;
 
 pub use process::*;
 pub use secret::*;
+pub use service::{add_to_user_path, on_user_path};
 pub use tools::*;
 
 use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+
+/// The system code page: how programs that predate Unicode, PowerShell 5.1 among them, read a file.
+pub fn code_page() -> u32 {
+    // SAFETY: takes nothing, only reads a setting.
+    unsafe { windows_sys::Win32::Globalization::GetACP() }
+}
 
 fn unsupported<T>() -> io::Result<T> {
     Err(io::ErrorKind::Unsupported.into())
@@ -28,15 +38,52 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// The account's home directory, whatever the environment says.
-// windows: task 14
 pub fn passwd_home() -> Option<PathBuf> {
-    None
+    files::with_user(|token, _| {
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        // SAFETY: a live token handle, and a buffer whose length is passed alongside it.
+        if unsafe { GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Ok(OsString::from_wide(&buf[..end]).into())
+    })
+    .ok()
 }
 
-/// launchd's name for this user's domain: only code for macOS asks.
-// windows: task 14
-pub fn uid() -> u32 {
-    0
+/// The variable that names the home folder.
+pub const HOME_VAR: &str = "USERPROFILE";
+
+/// The program, as it is installed.
+pub const PROGRAM: &str = "lightbulb.exe";
+/// What is installed beside it: the starter (`bin/lightbulbw.rs`).
+pub const HELPERS: &[&str] = &["lightbulbw.exe"];
+
+/// This build's release asset (`install.ps1` picks the same one).
+#[cfg(target_arch = "x86_64")]
+pub const ASSET: &str = "lightbulb-windows-x86_64.zip";
+#[cfg(target_arch = "aarch64")]
+pub const ASSET: &str = "lightbulb-windows-arm64.zip";
+
+/// The release key signs what is installed here (`cli::release_key`), not codesign.
+pub const CODESIGNED: bool = false;
+
+/// Nothing to check in the program itself (`CODESIGNED`).
+pub fn verify_signature(_bin: &Path) -> crate::Result<()> {
+    Ok(())
+}
+
+/// A worker ends with the daemon that started it (`proc::Group`).
+pub const WORKERS_OUTLIVE_THE_DAEMON: bool = false;
+
+/// Windows' own program `name`, by its full path: Git's `tar`, when it is first on PATH, opens
+/// no zip.
+pub fn system_program(name: &str) -> PathBuf {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut p = PathBuf::from(windows);
+    p.extend(["System32", &format!("{name}.exe")]);
+    p
 }
 
 /// `p` with links and `..` resolved, without the `\\?\` that programs and people do not expect;
