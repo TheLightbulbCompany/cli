@@ -416,7 +416,7 @@ fn test_capture_write_failure_is_silent() {
             .write_all(p.to_string().as_bytes())
             .unwrap();
         let o = child.wait_with_output().unwrap();
-        assert!(o.status.success() && o.stdout.is_empty(), "{arg}");
+        assert!(o.status.success() && o.stdout.is_empty(), "{arg}: {o:?}");
     }
     // Garbage on stdin, with a live daemon.
     e.daemon(false, "", &[]);

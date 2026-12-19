@@ -20,9 +20,16 @@ pub fn state_path() -> PathBuf {
 
 /// `state_path`, created for this user only (mode 0700).
 pub fn state_dir() -> PathBuf {
+    try_state_dir().unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// `state_dir`, for a caller that must not panic: a hook never fails its agent.
+pub fn try_state_dir() -> crate::Result<PathBuf> {
     let dir = state_path();
-    os::files::private_dir(&dir).unwrap_or_else(|e| panic!("cannot create {}: {e}", dir.display()));
-    dir
+    match os::files::private_dir(&dir) {
+        Ok(()) => Ok(dir),
+        Err(e) => Err(format!("cannot create {}: {e}", dir.display()).into()),
+    }
 }
 
 pub fn socket() -> PathBuf {

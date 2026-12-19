@@ -621,7 +621,7 @@ pub fn ensure_running() -> Result<()> {
 
 /// `ensure_running`, waiting up to `wait` for the daemon to answer.
 pub fn ensure_running_within(wait: Duration) -> Result<()> {
-    let dir = paths::state_dir();
+    let dir = paths::try_state_dir()?;
     let sock = dir.join(paths::SOCKET);
     if answers_ping(&sock) {
         return Ok(());
