@@ -1963,6 +1963,11 @@ pub(crate) fn kickstart() -> bool {
     ])
 }
 
+/// launchd's name for our job in this user's domain.
+fn job_target() -> String {
+    format!("gui/{}/{LABEL}", unsafe { libc::getuid() })
+}
+
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2048,7 +2053,10 @@ fn installed_version(exe: &Path) -> Result<Option<String>> {
     }
     Ok(status
         .success()
-        .then(|| text.split_whitespace().last().map(String::from))
+        .then(|| match text.split_whitespace().collect::<Vec<_>>()[..] {
+            ["lightbulb", v] if parse_version(v).is_some() => Some(v.to_string()),
+            _ => None,
+        })
         .flatten())
 }
 
@@ -2070,14 +2078,26 @@ fn ensure_service(home: &Path, exe: &Path, want: Option<String>) -> Result<i32> 
         || fs::read_to_string(plist_path(home)).ok().as_deref()
             == Some(plist(exe, &paths::state_dir().join("daemon.log")).as_str());
     if running.is_none() || running != want || !job_ok {
-        if mac {
-            // A refused job is said by `install_job`; a daemon is still started below.
-            install_job(home, exe)?;
+        // A refused job or an error here is said, and a daemon is still started below.
+        let done = if mac {
+            install_job(home, exe).map(drop)
         } else if running.is_some() {
-            stop_daemon()?;
+            stop_daemon()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = done {
+            eprintln!("Background service: {e}");
         }
+    } else if mac && use_launchctl() && !launchctl(&["print", &job_target()]) {
+        // The right daemon runs but launchd does not hold the job (a hook started it): load the
+        // job only. Its daemon waits on the lock this one holds, so nothing is dropped.
+        let file = plist_path(home).to_string_lossy().into_owned();
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let _ = launchctl(&["bootstrap", &domain, &file]) || launchctl(&["load", "-w", &file]);
     }
-    daemon::ensure_running()?;
+    // launchd's daemon is the first to run a fresh binary, which macOS scans slowly.
+    daemon::ensure_running_within(Duration::from_secs(15))?;
     match running_version() {
         v if v == want => {
             println!("Background service: running.");
@@ -2187,14 +2207,15 @@ pub fn install_job(home: &Path, exe: &Path) -> Result<i32> {
         format!("gui/{uid}/{LABEL}"),
         path.to_string_lossy().into_owned(),
     );
+    // The plist first: a folder that cannot be written fails before anything is stopped.
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, plist(exe, &paths::state_dir().join("daemon.log")))?;
     // The loaded job goes first (result ignored): with it loaded, KeepAlive would restart the
     // daemon `stop_daemon` stops, and the new one would hold the lock it waits on.
     if use_launchctl() {
         launchctl(&["bootout", &service]);
     }
     stop_daemon()?;
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, plist(exe, &paths::state_dir().join("daemon.log")))?;
     // Load the job so an update restarts it: bootstrap, and `kickstart -k` if that fails.
     let sequence = format!("bootout {service}; bootstrap {domain} {file}; kickstart -k {service}");
     if use_launchctl() {

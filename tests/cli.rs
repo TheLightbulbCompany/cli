@@ -2253,3 +2253,91 @@ fn service_start_starts_a_daemon_when_launchd_refuses_the_job() {
     assert!(e.run(&["who"]).status.success());
     assert!(e.state.path().join("sock").exists());
 }
+
+/// `launchctl` shim: logs each call's verb; `print` (is the job loaded?) says no, so does `fail`.
+#[cfg(target_os = "macos")]
+fn shim_env(fail_all: bool) -> (tempfile::TempDir, std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let shim = tempfile::tempdir().unwrap();
+    let log = shim.path().join("calls");
+    let bin = shim.path().join("launchctl");
+    let body = if fail_all {
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\nexit 1\n", log.display())
+    } else {
+        format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\n[ \"$1\" = print ] && exit 1\nexit 0\n",
+            log.display()
+        )
+    };
+    std::fs::write(&bin, body).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("PATH={}:/usr/bin:/bin", shim.path().display());
+    (shim, log, path)
+}
+
+#[cfg(target_os = "macos")]
+fn person_with_shim(e: &Env, path: &str, args: &[&str]) -> Output {
+    let mut argv = vec![
+        "/usr/bin/perl",
+        "-e",
+        "exit(system(@ARGV) >> 8)",
+        "/usr/bin/env",
+        "-u",
+        "LIGHTBULB_CONNECT_NO_LAUNCHCTL",
+        "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE=1",
+        path,
+        common::EXE,
+    ];
+    argv.extend_from_slice(args);
+    e.detached(&argv, "")
+}
+
+/// A right daemon with the right plist but no loaded job: only the load step runs; the daemon
+/// is not stopped and the job is not booted out.
+#[cfg(target_os = "macos")]
+#[test]
+fn service_start_loads_an_unloaded_job_without_stopping_the_daemon() {
+    let e = Env::new();
+    assert!(e.person(&["service", "start"]).status.success());
+    let lock = e.state.path().join("daemon.lock");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    let (_shim, log, path) = shim_env(false);
+    let o = person_with_shim(&e, &path, &["service", "start"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("bootstrap"), "{calls}");
+    assert!(
+        !calls.contains("bootout") && !calls.contains("kickstart -k"),
+        "{calls}"
+    );
+    assert_eq!(before, std::fs::read_to_string(&lock).unwrap());
+}
+
+/// A plist that cannot be written leaves the old daemon running, and the run still ends with one.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unwritable_launchagents_dir_leaves_a_daemon_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    assert!(e.run(&["who"]).status.success());
+    let la = e.home.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&la).unwrap();
+    std::fs::set_permissions(&la, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (_shim, log, path) = shim_env(false);
+    let o = person_with_shim(&e, &path, &["service", "start"]);
+    std::fs::set_permissions(&la, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(e.run(&["who"]).status.success(), "{}{}", out(&o), err(&o));
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!calls.contains("bootout"), "nothing was stopped: {calls}");
+}
+
+/// Only output that reads exactly `lightbulb x.y.z` is a version.
+#[test]
+fn only_a_lightbulb_version_line_counts_as_the_installed_version() {
+    let e = Env::new();
+    let canon = fake_installed(&e, "#!/bin/sh\necho 'something else 99.0.0'\n");
+    let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains("Kept"), "{}", out(&o));
+    assert!(!std::fs::read(&canon).unwrap().starts_with(b"#!/bin/sh"));
+}
