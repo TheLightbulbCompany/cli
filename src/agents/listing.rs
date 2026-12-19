@@ -76,7 +76,7 @@ pub fn candidates(home: &Path) -> Vec<PathBuf> {
     };
     let installed = claude(&home.join(".local/bin"));
     let on_path = std::env::var_os("PATH")
-        .and_then(|path| std::env::split_paths(&path).find_map(|d| claude(&d)));
+        .and_then(|path| os::path_dirs(&path).into_iter().find_map(|d| claude(&d)));
     let mut out: Vec<PathBuf> = vec![];
     for exe in installed.into_iter().chain(running).chain(on_path) {
         if !out.contains(&exe) {

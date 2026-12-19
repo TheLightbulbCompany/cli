@@ -168,7 +168,7 @@ pub fn named(p: &Path, names: &[&str]) -> bool {
 /// The files program `name` may have in each directory of `path`.
 pub fn on_path(path: Option<&OsStr>, name: &str) -> Vec<PathBuf> {
     path.into_iter()
-        .flat_map(std::env::split_paths)
+        .flat_map(os::path_dirs)
         .flat_map(|d| os::program_files(&d.join(name)))
         .collect()
 }
@@ -339,9 +339,9 @@ pub fn spawn(
     Ok(Group::spawn(&mut command)?)
 }
 
-/// The `PATH` a harness runs with: its own folder, the installers' (`os::tool_dirs`)
-/// and `~/.local/bin` before the daemon's (a launchd agent's is the bare system one; an npm-installed Claude Code needs
-/// `node`).
+/// The `PATH` a harness runs with: its own folder, the installers' (`os::tool_dirs`) and
+/// `~/.local/bin` before the daemon's (a launchd agent's is the bare system one; an
+/// npm-installed Claude Code needs `node`).
 fn child_path(program: &str) -> std::ffi::OsString {
     let own = Path::new(program).parent().map(Path::to_path_buf);
     let inherited = std::env::var_os("PATH").unwrap_or_default();
@@ -349,7 +349,7 @@ fn child_path(program: &str) -> std::ffi::OsString {
         .into_iter()
         .chain(os::tool_dirs())
         .chain(os::home_dir().map(|h| h.join(".local/bin")))
-        .chain(std::env::split_paths(&inherited))
+        .chain(os::path_dirs(&inherited))
         .filter(|d| !d.as_os_str().is_empty());
     std::env::join_paths(dirs).unwrap_or_default()
 }
@@ -577,6 +577,16 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the worker outlived its driver");
+    }
+
+    #[test]
+    fn a_relative_path_entry_is_searched_on_unix_only() {
+        let abs = std::env::temp_dir();
+        let path = std::env::join_paths([Path::new("."), &abs]).unwrap();
+        let found = super::on_path(Some(&path), "claude");
+        let here = found.iter().filter(|p| p.is_relative()).count();
+        assert_eq!(here, usize::from(cfg!(unix)), "{found:?}");
+        assert!(found.iter().any(|p| p.starts_with(&abs)), "{found:?}");
     }
 
     #[cfg(unix)] // unix only: Homebrew's folders
