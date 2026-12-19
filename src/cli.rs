@@ -2146,6 +2146,20 @@ pub fn daemon_uninstall() -> Result<i32> {
 
 // ---- doctor -----------------------------------------------------------------------------
 
+/// Whether Windows Firewall has an enabled rule that blocks what comes in to `exe`. No rule, or
+/// no answer from `netsh` (or none off Windows): false, and `doctor` says nothing.
+fn firewall_blocks_us(exe: &Path) -> bool {
+    if !os::WINDOWS {
+        return false;
+    }
+    let mut c = Command::new(os::system_program("netsh"));
+    c.args(["advfirewall", "firewall", "show", "rule", "name=all"]);
+    c.arg(format!("program={}", exe.display()));
+    os::proc::quiet(&mut c)
+        .output()
+        .is_ok_and(|o| os::words::firewall_blocks(&String::from_utf8_lossy(&o.stdout)))
+}
+
 /// `doctor`: one line per check, then `All good.` or the command that fixes the first that
 /// failed. (Whether macOS let it read a folder is not something it can ask.)
 pub fn doctor() -> Result<i32> {
@@ -2196,6 +2210,15 @@ pub fn doctor() -> Result<i32> {
         let fix = "Unlock your login keychain (open Keychain Access), then run: lightbulb setup";
         row("Keychain", false, "", "cannot be read", fix);
     }
+    // Windows seals the key to the account: another account's copy cannot be opened.
+    if os::WINDOWS {
+        let sealed = fs::read(dir.join("identity.key")).ok();
+        match sealed.map(|b| os::unseal(&b)) {
+            Some(Err(e)) => row("Key", false, "", "cannot be opened", &e.to_string()),
+            Some(Ok(_)) => row("Key", true, "opens", "", ""),
+            None => row("Key", true, "not made yet", "", ""),
+        }
+    }
     if let Some(l) = up.then(|| call("relay.get")).flatten() {
         let first = l["urls"][0].as_str().map(cell).unwrap_or_default();
         let state = match l["source"].as_str().unwrap_or("none") {
@@ -2209,6 +2232,18 @@ pub fn doctor() -> Result<i32> {
     if cfg!(target_os = "macos") && up && call("status").is_some_and(|r| r["lan"] == "blocked") {
         let fix = "Allow lightbulb in System Settings > Privacy & Security > Local Network";
         row("Local network", false, "", "blocked by macOS", fix);
+    }
+    if os::WINDOWS && up {
+        let lan = call("status").and_then(|r| r["lan"].as_str().map(String::from));
+        if let Some(lan) = lan {
+            let blocked = lan != "off" && firewall_blocks_us(&canonical(&home));
+            let said = if blocked {
+                format!("{lan}. {}", os::words::FIREWALL_BLOCKS)
+            } else {
+                lan
+            };
+            row("Local network", true, &said, "", "");
+        }
     }
     if os::service::KIND.is_some() {
         // Installed to start at login: it is written down and the system has not disabled it.
@@ -2228,7 +2263,7 @@ pub fn doctor() -> Result<i32> {
     let socket = dir.join(paths::SOCKET);
     if dir.exists() {
         let private = private(&dir) && (!socket.exists() || private(&socket));
-        let fix = format!("Run: chmod 700 {}", dir.display());
+        let fix = os::words::state_folder_fix(&dir, &setup);
         row(
             "State folder",
             private,

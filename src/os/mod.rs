@@ -15,6 +15,7 @@ mod unix;
 mod windows;
 
 pub use hook_line::*;
+pub mod words;
 #[cfg(unix)]
 pub use imp::{service, verify_signature, ASSET, CODESIGNED};
 #[cfg(target_os = "linux")]

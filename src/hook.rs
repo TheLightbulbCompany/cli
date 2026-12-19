@@ -678,14 +678,28 @@ impl Conn {
 /// What a person is told when the daemon does not answer within `waited`.
 fn no_answer(waited: Duration) -> String {
     format!(
-        "The background service did not answer in {} s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.",
-        waited.as_secs()
+        "The background service did not answer in {} s. {}",
+        waited.as_secs(),
+        os::words::NO_ANSWER_HINT
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_person_is_told_when_the_service_is_silent() {
+        let said = no_answer(Duration::from_secs(1));
+        if cfg!(windows) {
+            assert_eq!(
+                said,
+                "The background service did not answer in 1 s. Try again."
+            );
+        } else {
+            assert_eq!(said, "The background service did not answer in 1 s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again.");
+        }
+    }
 
     #[cfg(unix)] // windows: task 8
     #[test]
