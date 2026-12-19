@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -326,10 +326,20 @@ pub(crate) fn lock_path(dir: &Path) -> PathBuf {
     dir.join("daemon.lock")
 }
 
+/// Whether, on Windows, the file this process was started from has been replaced or is gone since
+/// the first call: an update puts the new program there while the old one runs.
+fn replaced() -> bool {
+    static FIRST: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    let now = || os::files::file_id(&std::env::current_exe().ok()?).ok();
+    let first = *FIRST.get_or_init(now);
+    os::WINDOWS && now() != first
+}
+
 /// `dir`'s `daemon.lock`, held (and our pid written in it) until the file drops: one daemon
 /// per state dir. With `wait` it blocks until the holder is gone;
-/// without, it fails at once.
+/// without, it fails at once. It also fails when we were `replaced` in the meantime.
 pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
+    replaced(); // notes the file before the wait
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -341,16 +351,61 @@ pub(crate) fn lock_dir(dir: &Path, wait: bool) -> Result<File> {
     } else if lock.try_lock().is_err() {
         return Err("already running: another engine holds this state dir".into());
     }
+    if replaced() {
+        return Err("this program was replaced by another; start that one".into());
+    }
     os::proc::note_holder(dir, &lock)?;
     Ok(lock)
 }
 
+/// Set for a daemon that `ensure_running` started itself, on Windows: it waits `DIRECT_WAIT` for
+/// the lock, not for ever. Whoever started it may be gone (an agent ends its hook after 5 s) and
+/// cannot stop it; it would take over much later, perhaps after an update, as the old program.
+const DIRECT_ENV: &str = "LIGHTBULB_CONNECT_DIRECT";
+const DIRECT_WAIT: Duration = Duration::from_secs(3);
+
+/// `lock_dir`, waiting up to `limit` for the holder to go.
+fn lock_dir_within(dir: &Path, limit: Duration) -> Result<File> {
+    let until = Instant::now() + limit;
+    loop {
+        match lock_dir(dir, false) {
+            Err(_) if Instant::now() < until && !replaced() => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Runs the daemon for `dir` until a `shutdown` op. While another daemon holds `daemon.lock`
 /// it waits, touching nothing, and takes over when that one exits: so launchd's copy, started
-/// while a spawned daemon serves, neither exits into a respawn loop nor serves twice.
+/// while a spawned daemon serves, neither exits into a respawn loop nor serves twice. One started
+/// directly on Windows gives up instead (`DIRECT_ENV`), and one whose program was replaced while
+/// it waited runs the new one in its place.
 pub async fn run(dir: &Path) -> Result<()> {
     // Blocks this (otherwise idle) thread; nothing else runs until the lock is ours.
-    let _lock = lock_dir(dir, true)?;
+    let lock = if os::WINDOWS && std::env::var_os(DIRECT_ENV).is_some() {
+        lock_dir_within(dir, DIRECT_WAIT)
+    } else {
+        lock_dir(dir, true)
+    };
+    if lock.is_err() && replaced() {
+        // At once, and as our child: what watches us (`lightbulbw`) watches it.
+        let mut new = Command::new(std::env::current_exe()?);
+        new.arg("daemon");
+        return Err(os::proc::hand_over(new).into());
+    }
+    let _lock = lock?;
+    // We hold the lock, so any socket file left behind is stale.
+    let sock = dir.join(paths::SOCKET);
+    let unlink = || match fs::remove_file(&sock) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    if os::WINDOWS {
+        // At once: it names a pipe that is gone, and anyone may make one of that name by now.
+        unlink()?;
+    }
     let config = Config::load(dir)?;
     let (daemon, net) = boot(dir, config).await?;
     // Workers whose process went with the last daemon end; live ones are re-adopted.
@@ -359,12 +414,7 @@ pub async fn run(dir: &Path) -> Result<()> {
     crate::holds::reraise(&daemon);
     crate::files::resume(&daemon);
 
-    // We hold the lock, so any socket file left behind is stale.
-    let sock = dir.join(paths::SOCKET);
-    match fs::remove_file(&sock) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    unlink()?;
     // The secret patterns compile now, not inside the first capture write the hook waits for.
     crate::memory::refuse_secret("");
     let listener = os::ipc::bind(&sock)?;
@@ -505,13 +555,26 @@ async fn auto_update(daemon: Arc<Daemon>, dir: PathBuf) {
         if on {
             let dir = dir.clone();
             match tokio::task::spawn_blocking(move || cli::auto_update(&dir)).await {
-                Ok(Ok(true)) => return daemon.shutdown.notify_one(),
+                Ok(Ok(true)) => {
+                    idle(&daemon, os::WORKERS_OUTLIVE_THE_DAEMON).await;
+                    return daemon.shutdown.notify_one();
+                }
                 Ok(Ok(false)) => {}
                 Ok(Err(e)) => eprintln!("auto-update: {e}"),
                 Err(_) => eprintln!("auto-update: the check failed"),
             }
         }
         tokio::time::sleep(Duration::from_secs(86_400)).await;
+    }
+}
+
+/// Returns once ending the daemon ends no worker: at once where they outlive it, else when none
+/// runs.
+async fn idle(daemon: &Daemon, workers_outlive_us: bool) {
+    // Unreadable is taken for busy: the new program also starts at the next sign-in.
+    let busy = || (daemon.store.lock().unwrap().workers(true)).map_or(true, |w| !w.is_empty());
+    while !workers_outlive_us && busy() {
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -541,17 +604,17 @@ async fn housekeeping(daemon: Arc<Daemon>) {
     }
 }
 
-/// This person's name: `$USER`, else `me`.
+/// This person's name: `$USER` (Windows sets `USERNAME` instead), else `me`.
 pub fn user_name() -> String {
-    std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
+    let set = |name| std::env::var(name).ok().filter(|u| !u.is_empty());
+    set("USER")
+        .or_else(|| set("USERNAME").filter(|_| os::WINDOWS))
         .unwrap_or_else(|| "me".into())
 }
 
 /// Makes sure a daemon is listening on this user's socket, starting one if not. When the
-/// launchd job is installed (macOS, the default state dir), launchd starts it, so there is
-/// never a second owner; otherwise this binary spawns one.
+/// service is installed (the default state dir), the system's service manager starts it, so
+/// there is never a second owner; otherwise this binary spawns one.
 pub fn ensure_running() -> Result<()> {
     ensure_running_within(Duration::from_secs(5))
 }
@@ -568,26 +631,50 @@ pub fn ensure_running_within(wait: Duration) -> Result<()> {
     if key_mismatch(&dir).unwrap_or(false) {
         return Err(KEY_MISMATCH.into());
     }
-    let launchd = cfg!(target_os = "macos")
-        && cli::use_launchctl()
-        && std::env::var_os(paths::HOME_ENV).is_none()
-        && os::home_dir().is_some_and(|h| cli::plist_path(&h).exists());
+    let installed = std::env::var_os(paths::HOME_ENV).is_none()
+        && os::home_dir().is_some_and(|h| os::service::installed(&h));
+    let began = Instant::now();
+    if let (true, Some(h)) = (installed, os::home_dir()) {
+        // The task cannot run a program that an update cut short left only aside.
+        for p in cli::programs(&h) {
+            os::proc::restore_missing(&p);
+        }
+    }
     // A job launchd does not know (booted out) cannot be kickstarted: spawn instead.
-    if launchd && cli::kickstart() {
-        let deadline = Instant::now() + wait;
+    if installed && os::service::kick() {
+        // Windows: 2 s of a hook's 5, so a daemon started directly still has its turn.
+        let share = if os::WINDOWS { wait * 2 / 5 } else { wait };
+        let deadline = Instant::now() + share;
+        let mut looked = 0;
         while Instant::now() < deadline {
             if answers_ping(&sock) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
+            looked += 1;
+            // Task Scheduler drops a start asked for while the last run is still ending.
+            if os::WINDOWS && looked % 10 == 0 {
+                os::service::kick();
+            }
         }
-        return Err(format!(
-            "launchd's daemon did not answer within {} s",
-            wait.as_secs()
-        )
-        .into());
+        // Task Scheduler says yes to a start it then cannot make (nobody is signed in at the
+        // screen, only over ssh): there, go on and spawn one.
+        if !os::WINDOWS {
+            return Err(format!(
+                "{}'s daemon did not answer within {} s",
+                os::service::KIND.unwrap_or_default(),
+                wait.as_secs()
+            )
+            .into());
+        }
     }
-    ensure_running_at(&daemon_exe()?, &dir, wait)
+    let left = if os::WINDOWS {
+        wait.saturating_sub(began.elapsed())
+            .max(Duration::from_secs(1))
+    } else {
+        wait
+    };
+    ensure_running_at(&daemon_exe()?, &dir, left)
 }
 
 /// The binary a daemon is started from: for the real install (the default state dir) the
@@ -644,13 +731,20 @@ fn spawn_daemon(exe: &Path, dir: &Path) -> Result<Child> {
         .append(true)
         .open(dir.join("daemon.log"))?;
     let mut cmd = Command::new(exe);
+    if os::WINDOWS {
+        cmd.env(DIRECT_ENV, "1");
+    }
+    // The default folder needs no naming, and a daemon told its folder is not the installed one
+    // (`cli::refresh_setup`, `cli::auto_update`).
+    let default = std::env::var_os(paths::HOME_ENV).is_none() && dir == paths::state_path();
+    if !(os::WINDOWS && default) {
+        cmd.env(paths::HOME_ENV, dir);
+    }
     cmd.arg("daemon")
-        .env(paths::HOME_ENV, dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    os::proc::detach(&mut cmd);
-    Ok(cmd.spawn()?)
+    Ok(os::proc::spawn_detached(&mut cmd)?)
 }
 
 /// A bare connect can land in the backlog of a daemon that is shutting down,
@@ -684,6 +778,44 @@ mod tests {
         };
         let (d, net) = boot(dir.path(), config).await.unwrap();
         (dir, d, net)
+    }
+
+    #[test]
+    fn a_wait_for_the_lock_can_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_dir(dir.path(), false).unwrap();
+        let began = Instant::now();
+        let limit = Duration::from_millis(300);
+        assert!(lock_dir_within(dir.path(), limit).is_err());
+        assert!(began.elapsed() >= limit);
+        drop(held);
+        lock_dir_within(dir.path(), limit).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_daily_update_waits_for_a_running_worker() {
+        let (_dir, d, _net) = booted().await;
+        let soon = Duration::from_millis(200);
+        let ready = |outlive| tokio::time::timeout(soon, idle(&d, outlive));
+        assert!(ready(false).await.is_ok(), "none runs");
+        let w = crate::store::Worker {
+            id: 0,
+            assignment: "a1".into(),
+            session: "m/claude:w1".into(),
+            provider: "claude".into(),
+            folder: "/f".into(),
+            pid: None,
+            started_at: 1,
+            ended_at: None,
+            state: "running".into(),
+            by: None,
+        };
+        let id = d.store.lock().unwrap().insert_worker(&w).unwrap();
+        assert!(ready(false).await.is_err(), "one runs");
+        assert!(ready(true).await.is_ok(), "it goes on without the daemon");
+        let ended = d.store.lock().unwrap().end_worker(id, "done", None, 2);
+        assert!(ended.unwrap());
+        assert!(ready(false).await.is_ok(), "it ended");
     }
 
     /// Message `id` from teammate `bbbbbbbbbbbb` to `d`'s Spark, listing `f`, stored at `at`.
@@ -884,7 +1016,6 @@ mod tests {
     }
 
     /// One thread, so the daemon's side stands still whenever this test does not await.
-    #[cfg(unix)] // windows: task 8
     #[tokio::test]
     async fn mail_stays_in_the_mailbox_until_its_files_are_copied() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -899,11 +1030,16 @@ mod tests {
             s.put_mailbox(&desk.0, "m", 1, i64::MAX).unwrap();
         }
         let out = tempfile::tempdir().unwrap();
+        let sock = out.path().join("sock");
+        let mut listener = os::ipc::bind(&sock).unwrap();
         let unread = || mail::unread(&d.store.lock().unwrap(), &desk, 1).unwrap();
         // An `inbox` call, its connection open.
-        let call = async || {
-            let (mut mine, theirs) = tokio::net::UnixStream::pair().unwrap();
-            tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
+        let mut call = async || {
+            let (mine, _) = tokio::join!(os::ipc::connect(&sock), async {
+                let theirs = os::ipc::accept(&mut listener).await.unwrap();
+                tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
+            });
+            let mut mine = mine.unwrap();
             let req = json!({"id": 1, "op": "inbox", "key": desk.0, "wait_secs": 1,
                 "files_to": out.path()});
             let line = format!("{req}\n");
@@ -921,7 +1057,7 @@ mod tests {
             }
             panic!("never copied");
         };
-        let answer = async |c: tokio::net::UnixStream| {
+        let answer = async |c: os::ipc::Stream| {
             let mut line = String::new();
             let mut c = tokio::io::BufReader::new(c);
             c.read_line(&mut line).await.unwrap();

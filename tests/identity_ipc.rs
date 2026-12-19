@@ -1,17 +1,14 @@
-#![cfg(unix)] // windows: task 9
-
+use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{daemon, paths};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 
-async fn connect(dir: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
+async fn connect(dir: &Path) -> (Lines<BufReader<ReadHalf>>, WriteHalf) {
     for _ in 0..50 {
-        if let Ok(s) = UnixStream::connect(dir.join(paths::SOCKET)).await {
-            let (r, w) = s.into_split();
+        if let Ok(s) = ipc::connect(&dir.join(paths::SOCKET)).await {
+            let (r, w) = ipc::split(s);
             return (BufReader::new(r).lines(), w);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -19,11 +16,7 @@ async fn connect(dir: &Path) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf
     panic!("daemon socket never came up");
 }
 
-async fn call(
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
-    w: &mut OwnedWriteHalf,
-    req: Value,
-) -> Value {
+async fn call(lines: &mut Lines<BufReader<ReadHalf>>, w: &mut WriteHalf, req: Value) -> Value {
     w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
 }

@@ -195,8 +195,9 @@ fn parent_id(pid: u32) -> io::Result<u32> {
     Err(io::ErrorKind::NotFound.into())
 }
 
-/// Opens `pid` to ask about it.
-fn open(pid: u32) -> io::Result<OwnedHandle> {
+/// Opens `pid` to ask about it; while the handle lives, Windows gives that pid to no other
+/// process.
+pub(super) fn open(pid: u32) -> io::Result<OwnedHandle> {
     // SAFETY: no pointers; the result is checked before it is owned.
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {

@@ -12,12 +12,15 @@ use lightbulb::daemon::net_ops;
 use lightbulb::identity::{self, Identity};
 use lightbulb::net::frames::{self, Frame, Remote};
 use lightbulb::net::{ALPN, PROTOCOL};
+use lightbulb::os::ipc::{connect_blocking, Blocking};
 use lightbulb::roster::{self, Entry, Kind};
 use lightbulb::store::Store;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
+use std::os::windows::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -50,13 +53,14 @@ impl Env {
             // Never the real model download: a closed port (`embed_model`).
             .env("LIGHTBULB_CONNECT_DEBUG_MODEL_URL", "http://127.0.0.1:9")
             .env("HOME", self.home.path())
+            .env("USERPROFILE", self.home.path())
             .env("USER", "prasiddha");
         c
     }
 
     /// One daemon request on a fresh connection (the CLI starts the daemon on first use).
     pub fn ask(&self, body: Value) -> Value {
-        let mut s = UnixStream::connect(self.state.path().join("sock")).unwrap();
+        let mut s = connect(self).unwrap();
         writeln!(s, "{body}").unwrap();
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).unwrap();
@@ -101,16 +105,21 @@ impl Env {
             c.env_remove("LIGHTBULB_CONNECT_DIALOG");
         }
         c.stdout(log.try_clone().unwrap()).stderr(log);
+        // Stops the daemon when this test process is gone (killed, so no `Env` was dropped): its
+        // job ends then.
+        #[cfg(windows)]
+        let (mut child, job) = lightbulb::os::proc::Group::spawn_std(&mut c).unwrap();
+        #[cfg(unix)]
         let mut child = c.spawn().unwrap();
-        // Stops the daemon when this test process is gone (killed, so no `Env` was dropped): the
-        // pipe's end it reads closes then.
+        // The same here: the pipe's end it reads closes then.
+        #[cfg(unix)]
         let mut watch = Command::new("/bin/sh")
             .args(["-c", "read _; kill $0", &child.id().to_string()])
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
         let ping = || {
-            UnixStream::connect(self.state.path().join("sock")).is_ok_and(|mut s| {
+            connect(self).is_ok_and(|mut s| {
                 let mut line = String::new();
                 writeln!(s, r#"{{"id":0,"op":"ping"}}"#).is_ok()
                     && BufReader::new(s).read_line(&mut line).is_ok()
@@ -124,9 +133,11 @@ impl Env {
         });
         std::thread::spawn(move || {
             let _ = child.wait();
+            #[cfg(windows)]
+            drop(job);
             // Not `wait`: that closes the pipe, and the pid may name another process by now.
-            let _ = watch.kill();
-            watch.wait()
+            #[cfg(unix)]
+            let _ = watch.kill().and_then(|()| watch.wait());
         });
     }
 
@@ -205,17 +216,30 @@ impl Env {
         )
     }
 
-    /// Runs `argv` reparented to launchd, so no agent is above it even when the tests run
-    /// under one: the daemon sees a person, as at a terminal.
+    /// Runs `argv` reparented to launchd (on Windows see `orphan`), so no agent is above
+    /// it even when the tests run under one: the daemon sees a person, as at a terminal.
     pub fn detached(&self, argv: &[&str], stdin: &str) -> Output {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("in"), stdin).unwrap();
-        let script =
-            r#"( "$@" <"$D/in" >"$D/out" 2>"$D/err"; echo $? >"$D/c"; mv "$D/c" "$D/code" ) &"#;
-        let mut c = self.base_cmd(Command::new("/bin/sh"));
-        c.args(["-c", script, "sh"])
-            .args(argv)
-            .env("D", d.path())
+        #[cfg(unix)]
+        let mut c = {
+            let script =
+                r#"( "$@" <"$D/in" >"$D/out" 2>"$D/err"; echo $? >"$D/c"; mv "$D/c" "$D/code" ) &"#;
+            let mut c = self.base_cmd(Command::new("/bin/sh"));
+            c.args(["-c", script, "sh"]).args(argv);
+            c
+        };
+        #[cfg(windows)]
+        let mut c = {
+            std::fs::write(d.path().join("argv"), json!(argv).to_string()).unwrap();
+            let mut c = self.base_cmd(orphan::helper(match self.pin {
+                Some(_) => "start",
+                None => "run",
+            }));
+            c.stdout(Stdio::null());
+            c
+        };
+        c.env("D", d.path())
             .env_remove("LIGHTBULB_CONNECT_HOOK_CALLER");
         if let Some(pin) = &self.pin {
             c.env("LIGHTBULB_CONNECT_HOOK_CALLER", pin);
@@ -230,7 +254,10 @@ impl Env {
             std::thread::sleep(Duration::from_millis(20));
         };
         Output {
+            #[cfg(unix)]
             status: ExitStatus::from_raw(code << 8),
+            #[cfg(windows)]
+            status: ExitStatus::from_raw(code as u32),
             stdout: std::fs::read(d.path().join("out")).unwrap(),
             stderr: std::fs::read(d.path().join("err")).unwrap(),
         }
@@ -243,6 +270,105 @@ impl Drop for Env {
         if self.state.path().join("sock").exists() {
             socket_call(self, &json!({"id":1,"op":"shutdown"}));
         }
+    }
+}
+
+/// A connection to `e`'s daemon.
+pub fn connect(e: &Env) -> std::io::Result<Blocking> {
+    connect_blocking(&e.state.path().join("sock"))
+}
+
+/// Ends `pid` at once, with no chance to tidy up.
+pub fn kill_9(pid: u32) {
+    let pid = pid.to_string();
+    let mut c = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
+    match cfg!(windows) {
+        true => c.args(["/F", "/PID", &pid]),
+        false => c.args(["-9", &pid]),
+    };
+    assert!(c.status().unwrap().success());
+}
+
+/// A program that does nothing for 30 s.
+pub fn sleeper() -> Command {
+    let mut c = Command::new(if cfg!(windows) { "ping" } else { "/bin/sleep" });
+    match cfg!(windows) {
+        true => c.args(["-n", "31", "127.0.0.1"]),
+        false => c.arg("30"),
+    };
+    c
+}
+
+/// Windows' `detached`: these helpers are the test binary itself, run as another process. `run`
+/// starts the program. Where the daemon takes this test for an agent (`pin`), `start` starts
+/// `run` and is gone first.
+// ponytail: without a pin the tests' own ancestors stay above it, so a Windows run under an agent
+// fails; they run on CI.
+#[cfg(windows)]
+mod orphan {
+    use super::*;
+    use std::fs::{read, read_to_string, rename, write, File};
+    use std::path::PathBuf;
+
+    pub fn helper(name: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", &format!("common::orphan::{name}")])
+            .args(["--ignored", "--nocapture"]);
+        c
+    }
+
+    #[test]
+    #[ignore = "a helper process"]
+    fn start() {
+        if std::env::var_os("D").is_none() {
+            return;
+        }
+        let null = Stdio::null;
+        let mut c = helper("run");
+        c.stdin(null()).stdout(null()).stderr(null());
+        drop(c.spawn().unwrap()); // it outlives this process
+    }
+
+    #[test]
+    #[ignore = "a helper process"]
+    fn run() {
+        let Some(d) = std::env::var_os("D").map(PathBuf::from) else {
+            return;
+        };
+        if std::env::var_os("LIGHTBULB_CONNECT_HOOK_CALLER").is_some() {
+            let me = std::process::id();
+            until(20, "the parent is gone", || {
+                lightbulb::os::parent(me).map_or(true, |p| p.pid == 0)
+            });
+        }
+        let argv: Vec<String> = serde_json::from_slice(&read(d.join("argv")).unwrap()).unwrap();
+        let code = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(File::open(d.join("in")).unwrap())
+            .stdout(File::create(d.join("out")).unwrap())
+            .stderr(File::create(d.join("err")).unwrap())
+            .status()
+            .unwrap()
+            .code()
+            .unwrap();
+        write(d.join("c"), code.to_string()).unwrap();
+        rename(d.join("c"), d.join("code")).unwrap();
+    }
+
+    /// Sends its stdin's line to the daemon, and prints the answer on a line of its own.
+    #[test]
+    #[ignore = "a helper process"]
+    fn ask() {
+        let Some(d) = std::env::var_os("D").map(PathBuf::from) else {
+            return;
+        };
+        let state = PathBuf::from(std::env::var_os("LIGHTBULB_CONNECT_HOME").unwrap());
+        let mut s = connect_blocking(&state.join("sock")).unwrap();
+        s.write_all(read_to_string(d.join("in")).unwrap().as_bytes())
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        println!("\n{line}");
     }
 }
 
@@ -366,6 +492,7 @@ pub fn err(o: &Output) -> String {
 /// An executable `/bin/sh` script `dir/osascript` running `body` (a fake `osascript`).
 // Written by a child `sh`, not by this process: on Linux a parallel test's fork inherits any
 // write fd we hold until it execs, and exec of a file open for writing fails (ETXTBSY).
+#[cfg(unix)]
 pub fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     use std::io::Write;
     let p = dir.join("osascript");
@@ -384,18 +511,35 @@ pub fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     p
 }
 
-/// One request from a person: a line over `e`'s socket from a detached `perl`, which returns
+/// One request from a person: a line over `e`'s socket from a detached `perl` (on Windows
+/// `orphan::ask`), which returns
 /// as soon as the answer arrives (the daemon refuses person-only ops from an agent's tree).
 pub fn person(e: &Env, req: Value) -> Value {
     let o = socket_call(e, &req);
-    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}{}", out(&o), err(&o)))
+    // On Windows the test harness prints around it.
+    let answer = out(&o)
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .map(String::from);
+    serde_json::from_str(&answer.unwrap_or_default())
+        .unwrap_or_else(|_| panic!("{}{}", out(&o), err(&o)))
 }
 
 /// One request on `e`'s socket, from a process with no agent above it.
 fn socket_call(e: &Env, req: &Value) -> Output {
+    #[cfg(windows)]
+    {
+        let ask = orphan::helper("ask");
+        let argv = std::iter::once(ask.get_program()).chain(ask.get_args());
+        let argv: Vec<&str> = argv.map(|a| a.to_str().unwrap()).collect();
+        e.detached(&argv, &format!("{req}\n"))
+    }
+    #[cfg(unix)]
     let sock = e.state.path().join("sock");
+    #[cfg(unix)]
     let script = "my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die $!; \
                   print $s scalar <STDIN>; print scalar <$s>;";
+    #[cfg(unix)]
     e.detached(
         &[
             "/usr/bin/perl",

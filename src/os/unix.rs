@@ -2,6 +2,7 @@
 
 use super::{imp, short_name, Process};
 use crate::Result;
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,11 @@ pub fn hostname() -> String {
     short_name(&String::from_utf8_lossy(&buf[..end]))
 }
 
+/// The system code page (Windows): here text is UTF-8.
+pub fn code_page() -> u32 {
+    65001
+}
+
 /// Whether `ipc::peer_pid` works here (Claude pushes need it).
 pub const PEER_PID: bool = true;
 
@@ -64,6 +70,37 @@ pub fn passwd_home() -> Option<PathBuf> {
         // SAFETY: neither pointer is null (above), and `pw_dir` is NUL-terminated.
         unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes(),
     )))
+}
+
+/// No firewall here blocks the program: nothing to say (`doctor`).
+pub fn firewall_blocks(_exe: &Path) -> bool {
+    false
+}
+
+/// The variable that names the home folder.
+pub const HOME_VAR: &str = "HOME";
+
+/// The program, as it is installed.
+pub const PROGRAM: &str = "lightbulb";
+/// What is installed beside it.
+pub const HELPERS: &[&str] = &[];
+
+/// Whether a worker keeps running when the daemon that started it ends.
+pub const WORKERS_OUTLIVE_THE_DAEMON: bool = true;
+
+/// The system's own program `name`.
+pub fn system_program(name: &str) -> PathBuf {
+    name.into()
+}
+
+/// Whether the install folder itself is on this user's PATH: a link in `~/.local/bin` is, here.
+pub fn on_user_path(_dir: &Path) -> bool {
+    false
+}
+
+/// Nothing to add (`on_user_path`).
+pub fn add_to_user_path(_home: &Path, _dir: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// This user's id (launchd's name for its domain).
@@ -88,6 +125,11 @@ pub fn tool_dirs() -> Vec<PathBuf> {
 /// The files a coding tool's installers make for its `program` that no other lookup finds.
 pub fn tool_paths(_home: &Path, program: &str) -> Vec<PathBuf> {
     tool_dirs().into_iter().map(|d| d.join(program)).collect()
+}
+
+/// The folders of a `PATH` value to look for programs in: all of them.
+pub fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path).collect()
 }
 
 /// The files that run as the program `p`, in order: itself.
@@ -312,6 +354,11 @@ pub mod ipc {
         Ok(l.accept().await?.0)
     }
 
+    /// Nothing to say: a socket in our own folder is ours.
+    pub async fn greet(_s: &mut Stream) -> io::Result<()> {
+        Ok(())
+    }
+
     pub async fn connect(sock: &Path) -> io::Result<Stream> {
         Stream::connect(sock).await
     }
@@ -340,8 +387,8 @@ pub mod proc {
     use std::fs::File;
     use std::io::{self, Write};
     use std::os::unix::process::CommandExt;
-    use std::path::Path;
-    use std::process::Command;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
 
     /// What `signal_each` sends: asked to end, and killed.
     pub const TERM: i32 = libc::SIGTERM;
@@ -352,8 +399,14 @@ pub mod proc {
         c
     }
 
-    /// `c` outlives the caller, and what ends the caller.
-    pub fn detach(c: &mut Command) {
+    /// Whether `c`'s command line is short enough to start. Never too long as far as this system
+    /// says before it tries: the spawn fails then.
+    pub fn fits(_c: &Command) -> bool {
+        true
+    }
+
+    /// Starts `c` so that it outlives the caller, and what ends the caller.
+    pub fn spawn_detached(c: &mut Command) -> io::Result<Child> {
         // Its own session, not only its own group: an agent's sandbox that ends a command by
         // killing that command's session (a VM's shell tool) leaves the daemon running.
         // SAFETY: setsid is async-signal-safe and touches no memory.
@@ -363,6 +416,7 @@ pub mod proc {
                 Ok(())
             });
         }
+        c.spawn()
     }
 
     /// The pid in `dir`'s `daemon.lock`: of the daemon that holds it, or the last that did.
@@ -530,14 +584,18 @@ pub mod proc {
         }
     }
 
-    /// Puts `new` at `dest`, which may be running: renamed over it, so the running one keeps its
-    /// own file.
-    pub fn replace_exe(new: &Path, dest: &Path) -> io::Result<()> {
-        std::fs::rename(new, dest)
+    /// Puts each `new` at its `dest`, which may be running: renamed over it, so the running one
+    /// keeps its own file.
+    pub fn replace_exe(new: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+        new.iter()
+            .try_for_each(|(new, dest)| std::fs::rename(new, dest))
     }
 
     /// Removes what `replace_exe` left beside `dest`: nothing, here.
     pub fn sweep_replaced(_dest: &Path) {}
+
+    /// Puts back a `dest` that a cut short `replace_exe` left only aside: never so, here.
+    pub fn restore_missing(_dest: &Path) {}
 
     /// Becomes `c`; returns only when that failed.
     pub fn hand_over(mut c: Command) -> io::Error {

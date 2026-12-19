@@ -968,7 +968,8 @@ pub fn op(
 
 /// Stops worker `worker_id` for `reason` (`stopped`, `cancelled`, `timed_out`) by `by`: its
 /// task is told why, its process group is asked to end (SIGTERM; on Windows its stdin closes),
-/// and killed 5 s later if any of it is left. A second stop of the same worker does nothing; one not running here is an error.
+/// and killed 5 s later if any of it is left. A second stop of the same worker does nothing; one
+/// not running here is an error.
 pub fn stop(d: &Arc<Daemon>, worker_id: i64, reason: &'static str, by: &str) -> Result<()> {
     stop_in(&d.workers, worker_id, reason, by)
 }

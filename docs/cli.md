@@ -51,7 +51,7 @@ lightbulb service start
 `--help`: Install this binary (never over a newer one) and run the background service, without touching any agent's config. Exit 0 when it runs.
 
 Installs this binary as `~/.lightbulb/connect/bin/lightbulb` unless a newer one is there, and
-starts the background service from it (the login job on macOS). A running older service is
+starts the background service from it (the login job on macOS, the scheduled task on Windows). A running older service is
 replaced. It never edits a coding tool's settings, and never runs `setup`. A person must run it:
 from an agent it answers `Run this from your own terminal, not from an agent.` and changes
 nothing. Exit 0 only when the installed version is the one that answers (also if it already did);
@@ -65,11 +65,15 @@ When you use it: when something does not work.
 lightbulb doctor
 ```
 
-`--help`: Check the daemon, state permissions, agent wiring, alias and launchd job.
+`--help`: Check the daemon, state permissions, agent wiring, alias and launchd job
 
-Checks the background service, the relay, the local network (macOS only), the login item (macOS
-only), the state folder, each agent, the `lightbulb` command, the memory model, auto-update, and
-prints the fix for the first thing that is wrong.
+On Windows `--help` says: Check the daemon, key, state folder, agent wiring, command name and scheduled task
+
+Checks the background service, the key (Windows), the relay, the local network (macOS and
+Windows), whether the service starts at login (macOS and Windows), the state folder, each agent, the
+`lightbulb` command, the memory model, auto-update, and prints the fix for the first thing that is
+wrong. On Windows `Key` says `opens`, `not made yet`, `cannot be read`, or that Windows cannot open
+it (it opens only for the account that made it), and the service is a scheduled task.
 Exits 1 when something is wrong. Every line: [troubleshooting](troubleshooting.md).
 
 ### invite
@@ -440,4 +444,4 @@ answered within 10 ms (250 ms for the end-of-turn answer that decides the nudge)
 ## Commands the agents and macOS run
 
 `hook`, `mcp` and `daemon` are not for typing. The agents run `lightbulb hook <agent> <event>`
-and `lightbulb mcp`; macOS's login service runs `lightbulb daemon` (off macOS, run it yourself, or let the CLI start it). `setup` wires them.
+and `lightbulb mcp`; macOS's login service runs `lightbulb daemon` (on Windows a scheduled task does, at sign-in, and checks every minute that it still runs; on Linux, run it yourself, or let the CLI start it). `setup` wires them.

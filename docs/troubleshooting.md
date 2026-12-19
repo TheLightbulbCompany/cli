@@ -14,7 +14,7 @@ It prints one line per check, then `All good.` or the fix for the first check th
 ### `Background service   not running`
 
 The background service is not answering. Fix: `lightbulb setup`. It installs the service and
-starts it. Off macOS there is no service manager: any `lightbulb` command starts the daemon, or run
+starts it. On Windows the service is a scheduled task that starts at sign-in and is checked every minute; `lightbulb setup` makes it again if it is gone. On Linux there is no service manager: any `lightbulb` command starts the daemon, or run
 `lightbulb daemon` and keep it running (for example in tmux, or a systemd `--user` unit).
 
 A line `running 0.3.6, not 0.3.7` means a daemon started before an update still runs. `lightbulb setup`
@@ -26,11 +26,24 @@ says.
 
 ### `Starts at login      no`
 
-macOS only; Linux has no such line. The login item (`~/Library/LaunchAgents/company.thelightbulb.connect.plist`) is not loaded, so
+On Windows the scheduled task is missing or turned off. Fix: `lightbulb setup`. If it says a task made
+from an administrator terminal is in the way, open PowerShell as administrator and run the
+`schtasks /Delete` line it prints, then run `lightbulb setup` again.
+
+On macOS (Linux has no such line). The login item (`~/Library/LaunchAgents/company.thelightbulb.connect.plist`) is not loaded, so
 the service will not start at login. Fix: `lightbulb setup`.
 
 If `setup` prints `Background service: could not start it (…)`, macOS refused to load the job.
 Check that the file named there exists, then log out and in, and run `setup` again.
+
+### `Local network` on Windows
+
+The line says `on`, `off` or `no network`. When an enabled Windows Firewall rule blocks
+lightbulb.exe from what comes in, it says `limited` and: `Windows Firewall blocks lightbulb.exe, so
+teammates on the same network may not be found or connect directly. Other routes still work. An
+administrator can allow lightbulb.exe in Windows Security.` It is not said when there is no network.
+Nothing else breaks: computers on other networks still connect. The check asks PowerShell and gives
+up after 10 s, saying nothing.
 
 ### `Local network        blocked by macOS`
 
@@ -41,9 +54,16 @@ lightbulb. macOS asks once; if you missed the question, the switch is there.
 Joins on the same Wi-Fi still work while it is blocked, because the invite carries your Mac's
 addresses. Computers on other networks connect through a relay and do not need it.
 
+### `Key                  cannot be opened`
+
+Windows only. When this line shows, `Background service` is also not running, and this fixes both. The computer's key opens
+only for the Windows account that made it. Fix, as the line says: `lightbulb leave`, then join again with a new invite.
+
 ### `State folder         readable by others`
 
-`~/.lightbulb/connect` must be readable only by you (mode `700`, its socket `600`). Fix:
+On Windows, `%USERPROFILE%\.lightbulb\connect` must belong to you alone. Fix: `lightbulb setup`.
+
+On macOS and Linux, `~/.lightbulb/connect` must be readable only by you (mode `700`, its socket `600`). Fix:
 `chmod 700 ~/.lightbulb/connect`. If the line stays red, the socket is too open: run
 `lightbulb setup` to restart the service, which makes the socket again.
 
@@ -122,7 +142,8 @@ The curl install line, and `lightbulb update` in a later release, always replace
 
 The full text ends `If macOS is asking whether lightbulb may read a folder, click Allow, then try
 again.` Look for a macOS permission window, answer it, and run the command again. If no window
-is open, run `lightbulb doctor`.
+is open, run `lightbulb doctor`. On Windows the text is `The background service did not answer in
+10 s. Try again.`; run the command again, then `lightbulb doctor`.
 
 ### No dialog appears (Linux)
 

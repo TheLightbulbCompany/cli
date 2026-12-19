@@ -770,10 +770,7 @@ impl Net {
         if lan {
             local::publish(&daemon.identity.key, port);
             if daemon.peers.lan_status() == "blocked" {
-                eprintln!(
-                    "net: macOS refuses this program the local network, so computers on it cannot find this one. \
-                     Allow lightbulb in System Settings > Privacy & Security > Local Network."
-                );
+                eprintln!("{}", os::words::LAN_BLOCKED);
             }
         }
         let _ = daemon.peers.endpoint.set(endpoint.clone());
