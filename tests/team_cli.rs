@@ -47,7 +47,11 @@ impl Env {
 
     /// The binary with `args`, run by a person (`detached`).
     fn run(&self, args: &[&str]) -> Output {
-        self.detached(&[[EXE].as_slice(), args].concat(), "")
+        let o = self.detached(&[[EXE].as_slice(), args].concat(), "");
+        if !o.status.success() {
+            eprintln!("{args:?}: {}", err(&o)); // shown when the test fails
+        }
+        o
     }
 
     fn team_id(&self) -> String {
