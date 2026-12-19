@@ -318,10 +318,14 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// `Path` as it is stored in this user's registry key `key`: its type, and its text with names
-/// like `%USERPROFILE%` left as they are. `None`: there is none.
 fn path_in(key: &str) -> io::Result<Option<(u32, Vec<u16>)>> {
-    let (key, value) = (wide(key), wide("Path"));
+    text_in(key, "Path")
+}
+
+/// The text `value` as it is stored in this user's registry key `key`: its type, and its text
+/// with names like `%USERPROFILE%` left as they are. `None`: there is none.
+pub(super) fn text_in(key: &str, value: &str) -> io::Result<Option<(u32, Vec<u16>)>> {
+    let (key, value) = (wide(key), wide(value));
     let mut text = vec![0u16; 1024];
     loop {
         let (mut kind, mut len) = (0, (text.len() * 2) as u32);

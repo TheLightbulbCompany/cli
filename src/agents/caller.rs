@@ -179,11 +179,12 @@ fn above((parent, instead): (Process, Option<PathBuf>)) -> crate::Result<Process
 }
 
 /// Whether a Windows program carries over what Linux (WSL) starts: who asked is on that side,
-/// where nothing here can see whether it was an agent.
+/// where nothing here can see whether it was an agent. (`os::process` refuses a distribution's own
+/// launcher, `ubuntu.exe`, which no name list can cover.)
 fn is_wsl(path: &Path, windows: bool) -> bool {
     let (name, full) = names(path);
     windows
-        && (matches!(&*name, "wsl" | "wslhost" | "wslrelay")
+        && (matches!(&*name, "wsl" | "wslg" | "wslhost" | "wslrelay")
             || full.ends_with("/system32/bash.exe"))
 }
 
@@ -390,6 +391,7 @@ mod tests {
     fn what_wsl_carries_over_is_no_persons() {
         for path in [
             r"C:\Program Files\WSL\wsl.exe",
+            r"C:\Program Files\WSL\wslg.exe",
             r"C:\Windows\System32\wslhost.exe",
             r"C:\WINDOWS\system32\bash.exe",
         ] {
