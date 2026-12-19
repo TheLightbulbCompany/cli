@@ -12,7 +12,7 @@ pub const NO_ANSWER_HINT: &str = "Try again.";
 #[cfg(not(windows))]
 pub const LAN_BLOCKED: &str = "net: macOS refuses this program the local network, so computers on it cannot find this one. Allow lightbulb in System Settings > Privacy & Security > Local Network.";
 #[cfg(windows)]
-pub const LAN_BLOCKED: &str = FIREWALL_BLOCKS;
+pub const LAN_BLOCKED: &str = "net: this program was refused a send to the local network, so computers on it may not find this one. Other routes still work.";
 
 /// What `doctor` says of `Local network` when Windows Firewall blocks the program.
 pub const FIREWALL_BLOCKS: &str = "Windows Firewall blocks lightbulb.exe, so teammates on the same network may not be found or connect directly. Other routes still work. An administrator can allow lightbulb.exe in Windows Security.";

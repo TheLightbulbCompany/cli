@@ -82,15 +82,19 @@ async fn text_is_never_a_command() {
         args(title, "a\nb %PATH% \" & calc", &["Decline", "Allow"]),
     );
     let name: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    until(10, "the dialog shows", || {
+    let mut shown = false;
+    until(10, "the dialog shows, and goes when it is closed", || {
         // SAFETY: no class, and a NUL-terminated title; then a message without pointers.
-        unsafe {
+        let there = unsafe {
             let w = FindWindowW(std::ptr::null(), name.as_ptr());
             !w.is_null() && PostMessageW(w, WM_CLOSE, 0, 0) != 0
-        }
+        };
+        shown |= there;
+        shown && !there
     });
+    let answer = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
     assert_eq!(
-        rx.recv().await.unwrap(),
+        answer.expect("an answer").unwrap(),
         ("1".into(), Some("Decline".into()))
     );
 }

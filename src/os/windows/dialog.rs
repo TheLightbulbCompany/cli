@@ -6,22 +6,28 @@ use std::io;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, S_FALSE, S_OK, WPARAM};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_FLAGS, UOI_NAME,
+    USEROBJECTFLAGS,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::{
     TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
-    TDF_CALLBACK_TIMER, TDM_CLICK_BUTTON, TDN_CREATED, TDN_TIMER,
+    TDF_CALLBACK_TIMER, TDM_CLICK_BUTTON, TDM_ENABLE_BUTTON, TDN_BUTTON_CLICKED, TDN_CREATED,
+    TDN_TIMER,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos, HWND_TOPMOST, SWP_NOMOVE,
-    SWP_NOSIZE, WSF_VISIBLE,
+    GetForegroundWindow, SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos,
+    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, WSF_VISIBLE,
 };
 
 /// How long the question stays up.
 const LIMIT_MS: usize = 600_000;
+/// How long the dialog has the keyboard before a button other than the first can be pressed: what
+/// a person was typing into another window (Tab, Enter) must not be a yes.
+const SETTLE_MS: usize = 1_500;
 /// The first button's id, the others' after it: none is an id Windows uses itself (Esc and the
 /// close box answer 2).
 const FIRST: i32 = 100;
@@ -61,32 +67,67 @@ pub fn ask_person(args: &[String]) -> i32 {
 }
 
 /// Whether a person could see a window of this process: not from a service or over ssh, which have
-/// a desktop nobody looks at.
+/// a desktop nobody looks at, nor on a private desktop some program made.
 fn on_a_persons_desktop() -> bool {
-    let (mut session, mut flags) = (0, USEROBJECTFLAGS::default());
-    // SAFETY: one out pointer; then this process's own window station, which is not to be closed,
-    // and a buffer of the size given.
-    unsafe {
-        ProcessIdToSessionId(std::process::id(), &mut session) != 0
-            && session != 0
-            && GetUserObjectInformationW(
-                GetProcessWindowStation(),
-                UOI_FLAGS,
-                (&raw mut flags).cast(),
-                size_of::<USEROBJECTFLAGS>() as u32,
+    /// Asks window station or desktop `of` for `what`.
+    fn about<T>(of: HANDLE, what: i32, mut into: T) -> Option<T> {
+        // SAFETY: a handle (a null one is refused) and a buffer of the size given. `T` is only
+        // ever a struct or an array of plain numbers.
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                of,
+                what,
+                (&raw mut into).cast(),
+                size_of::<T>() as u32,
                 null_mut(),
-            ) != 0
-            && flags.dwFlags & WSF_VISIBLE as u32 != 0
+            )
+        };
+        (ok != 0).then_some(into)
     }
+    let mut session = 0;
+    // SAFETY: one out pointer.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 || session == 0 {
+        return false;
+    }
+    // SAFETY: no pointers; this process's own, neither of which is to be closed.
+    let (station, desktop) = unsafe {
+        (
+            GetProcessWindowStation(),
+            GetThreadDesktop(GetCurrentThreadId()),
+        )
+    };
+    let seen = about(station, UOI_FLAGS, USEROBJECTFLAGS::default())
+        .is_some_and(|f| f.dwFlags & WSF_VISIBLE as u32 != 0);
+    // A longer name does not fit, and is not it.
+    let name = about(desktop, UOI_NAME, [0u16; 16]).map(|n| String::from_utf16_lossy(&n));
+    seen && name.is_some_and(|n| n.trim_end_matches('\0').eq_ignore_ascii_case("Default"))
 }
 
 struct Asked {
     limit_ms: usize,
     gave_up: Cell<bool>,
+    /// How many buttons there are.
+    buttons: usize,
+    /// When it last came to the foreground, in milliseconds since it opened; `None` while it is
+    /// behind.
+    front_since: Cell<Option<usize>>,
+    /// Whether every button can be pressed, not only the first.
+    ready: Cell<bool>,
+}
+
+impl Asked {
+    /// Lets the buttons after the first be pressed, or not.
+    fn set_ready(&self, dialog: HWND, ready: bool) {
+        self.ready.set(ready);
+        for id in (FIRST as usize..).take(self.buttons).skip(1) {
+            // SAFETY: the dialog's own window, and a message without pointers.
+            unsafe { SendMessageW(dialog, TDM_ENABLE_BUTTON as u32, id, ready.into()) };
+        }
+    }
 }
 
 /// Shows `text` and waits: the button pressed, or `None` after `limit_ms`. Enter, Esc and closing
-/// the window are the first of `buttons`.
+/// the window are the first of `buttons`; the others work once it has been in front for `SETTLE_MS`.
 fn ask(title: &str, text: &str, buttons: &[String], limit_ms: usize) -> io::Result<Option<String>> {
     if !on_a_persons_desktop() {
         return Err(io::Error::other("no desktop"));
@@ -104,6 +145,9 @@ fn ask(title: &str, text: &str, buttons: &[String], limit_ms: usize) -> io::Resu
     let asked = Asked {
         limit_ms,
         gave_up: Cell::new(false),
+        buttons: buttons.len(),
+        front_since: Cell::new(None),
+        ready: Cell::new(false),
     };
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -133,7 +177,8 @@ fn ask(title: &str, text: &str, buttons: &[String], limit_ms: usize) -> io::Resu
     Ok(Some(buttons.get(at).unwrap_or(&buttons[0]).clone()))
 }
 
-/// Puts the dialog over every other window as it opens, and ends it once its time is up.
+/// Puts the dialog over every other window as it opens, holds back its yes until the person can
+/// have seen it, and ends it once its time is up.
 unsafe extern "system" fn on_event(
     hwnd: HWND,
     event: u32,
@@ -146,17 +191,32 @@ unsafe extern "system" fn on_event(
     match event as i32 {
         // Windows may keep the keyboard where the person is typing; the dialog is in front anyway.
         TDN_CREATED => {
+            asked.set_ready(hwnd, false);
             // SAFETY: the dialog's own window.
             unsafe {
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 SetForegroundWindow(hwnd);
             }
         }
-        // `wparam`: how many milliseconds it has been up.
-        TDN_TIMER if wparam >= asked.limit_ms && !asked.gave_up.replace(true) => {
-            // SAFETY: the dialog's own window, and a message without pointers.
-            unsafe { SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, FIRST as usize, 0) };
+        // About five times a second. `wparam`: how many milliseconds it has been up.
+        TDN_TIMER => {
+            if wparam >= asked.limit_ms && !asked.gave_up.replace(true) {
+                // SAFETY: the dialog's own window, and a message without pointers.
+                unsafe { SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, FIRST as usize, 0) };
+                return S_OK;
+            }
+            // SAFETY: takes nothing.
+            let front = unsafe { GetForegroundWindow() } == hwnd;
+            let since = front.then(|| asked.front_since.get().unwrap_or(wparam));
+            asked.front_since.set(since);
+            let ready = since.is_some_and(|s| wparam.saturating_sub(s) >= SETTLE_MS);
+            if ready != asked.ready.get() {
+                asked.set_ready(hwnd, ready);
+            }
         }
+        // `wparam`: the button's id. However it was pressed, a yes before its time is not taken and
+        // the dialog stays.
+        TDN_BUTTON_CLICKED if wparam > FIRST as usize && !asked.ready.get() => return S_FALSE,
         _ => {}
     }
     S_OK
@@ -171,7 +231,11 @@ mod tests {
         FindWindowW, GetWindowLongW, PostMessageW, GWL_EXSTYLE, WM_CLOSE, WM_KEYDOWN, WS_EX_TOPMOST,
     };
 
+    const TAB: usize = 0x09;
     const ENTER: usize = 0x0d;
+    /// Less than `LIMIT_MS`, so that a test that fails does not wait that long.
+    const SOON_MS: usize = 10_000;
+    const JOIN: usize = FIRST as usize + 1;
 
     /// What `ask` answers once `act` was done to its window.
     fn asked(title: &str, limit_ms: usize, act: impl FnOnce(HWND)) -> Option<String> {
@@ -194,8 +258,8 @@ mod tests {
             assert!(Instant::now() < end, "no dialog in front");
             std::thread::sleep(Duration::from_millis(20));
         };
-        // Until its window takes input.
-        std::thread::sleep(Duration::from_millis(500));
+        // Until its window takes input, and well before `SETTLE_MS`.
+        std::thread::sleep(Duration::from_millis(300));
         act(window);
         asking.join().unwrap().unwrap()
     }
@@ -207,7 +271,7 @@ mod tests {
 
     #[test]
     fn enter_declines() {
-        let got = asked("lightbulb test: enter", LIMIT_MS, |w| {
+        let got = asked("lightbulb test: enter", SOON_MS, |w| {
             post(w, WM_KEYDOWN, ENTER)
         });
         assert_eq!(got.as_deref(), Some("Don't join"));
@@ -215,17 +279,43 @@ mod tests {
 
     #[test]
     fn closing_the_window_declines() {
-        let got = asked("lightbulb test: close", LIMIT_MS, |w| post(w, WM_CLOSE, 0));
+        let got = asked("lightbulb test: close", SOON_MS, |w| post(w, WM_CLOSE, 0));
         assert_eq!(got.as_deref(), Some("Don't join"));
     }
 
     #[test]
     fn the_button_pressed_is_the_answer() {
-        let join = FIRST as usize + 1;
-        let got = asked("lightbulb test: join", LIMIT_MS, |w| {
-            post(w, TDM_CLICK_BUTTON as u32, join)
+        // Pressed until it is taken, which closes the window. It must be in front for that.
+        // SAFETY: the window, or one that is gone, which is refused; no pointers.
+        let press = |w| unsafe {
+            SetForegroundWindow(w);
+            PostMessageW(w, TDM_CLICK_BUTTON as u32, JOIN, 0) != 0
+        };
+        let got = asked("lightbulb test: join", SOON_MS, |w| {
+            while press(w) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         });
         assert_eq!(got.as_deref(), Some("Join"));
+    }
+
+    #[test]
+    fn a_press_in_the_first_second_does_nothing() {
+        let got = asked("lightbulb test: early", SOON_MS, |w| {
+            post(w, TDM_CLICK_BUTTON as u32, JOIN);
+            post(w, WM_CLOSE, 0);
+        });
+        assert_eq!(got.as_deref(), Some("Don't join"));
+    }
+
+    /// What a person types in a terminal, as the dialog opens over it.
+    #[test]
+    fn tab_and_enter_at_once_are_no_yes() {
+        let got = asked("lightbulb test: tab", SOON_MS, |w| {
+            post(w, WM_KEYDOWN, TAB);
+            post(w, WM_KEYDOWN, ENTER);
+        });
+        assert_ne!(got.as_deref(), Some("Join"));
     }
 
     #[test]

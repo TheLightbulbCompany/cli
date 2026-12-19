@@ -17,6 +17,7 @@ use lightbulb::net::JOIN_ALPN;
 use lightbulb::roster;
 use lightbulb::ticket::{self, Ticket};
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 /// An open link's ticket: person-only.
@@ -461,7 +462,16 @@ fn an_agents_join_waits_for_the_person() {
         fake.display().to_string(),
     )]);
     std::thread::scope(|s| {
-        let joining = s.spawn(|| agent_join(&b, &t));
+        let joining = s.spawn(|| {
+            // Not `agent_join`: should an assertion below fail, this ends in 30 s, not in 600.
+            let mut c = common::connect(&b).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let ask = json!({"id": 1, "op": "team.join", "ticket": t, "name": "bob"});
+            writeln!(c, "{ask}").unwrap();
+            let mut line = String::new();
+            BufReader::new(c).read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
         until(10, "the person is asked", || {
             std::fs::read_to_string(dir.path().join("log")).is_ok_and(|l| l.contains("Don't join"))
         });

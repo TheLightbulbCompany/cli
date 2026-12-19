@@ -112,7 +112,8 @@ the default, and it gives up after 10 minutes as a no. With no dialog
 (over SSH, say) the join is refused, and the person runs `lightbulb join` in their own terminal. A
 person's terminal and an agent's join on Linux are not asked. This confirm stops a prompted agent from joining by the normal route; it isn't a boundary
 against code running as the person, which can also detach or edit local state, or, on Windows, press the dialog's button itself: Windows lets a
-program do that to the windows of any other that runs as the same user.
+program do that to the windows of any other that runs as the same user. On macOS an ordinary program
+needs the Accessibility permission for the same thing.
 
 The other prompts are that notice for an agent's invite and the request to start a fresh worker
 on this computer (`lightbulb held`, `approve H<n>`). That request is answered by the person only,

@@ -158,6 +158,9 @@ pub fn lan_refused(_e: &io::Error) -> bool {
 
 /// Whether an interface other than loopback would carry a multicast: Windows is asked which
 /// address it would send one from (nothing is sent).
+// ponytail: it asks about one route. With a VPN or a virtual switch (Hyper-V, WSL) that route can
+// be theirs, and this says yes without a real local network; listing the adapters
+// (`GetAdaptersAddresses`) and telling them apart would be the next step.
 pub fn multicast_up() -> bool {
     use std::net::{Ipv4Addr, UdpSocket};
     let from = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
