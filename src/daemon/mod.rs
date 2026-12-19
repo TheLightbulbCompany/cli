@@ -995,7 +995,8 @@ mod tests {
                 },
             );
         };
-        put("res", now + 2, now - 3_600);
+        // Time for the writes below, a second or two in all where the disk is slow.
+        put("res", now + 6, now - 3_600);
         // Past its deadline but just arrived: its files get their chance.
         put("late", now - 60, now);
         files::resume(&d);
@@ -1020,6 +1021,11 @@ mod tests {
     async fn mail_stays_in_the_mailbox_until_its_files_are_copied() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let (_dir, d, _net) = booted().await;
+        // The readers are another program, which runs on while the daemon stands still: Windows
+        // closes a dropped end only once the runtime it is on has run.
+        let mut readers = tokio::runtime::Builder::new_multi_thread();
+        let readers = readers.worker_threads(1).enable_all().build().unwrap();
+        let readers: &'static _ = Box::leak(Box::new(readers)); // dropped here it would panic
         let (here, _) = here_and_missing(&d);
         let desk = Key(format!("{}/desk", d.identity.short));
         {
@@ -1035,11 +1041,13 @@ mod tests {
         let unread = || mail::unread(&d.store.lock().unwrap(), &desk, 1).unwrap();
         // An `inbox` call, its connection open.
         let mut call = async || {
-            let (mine, _) = tokio::join!(os::ipc::connect(&sock), async {
+            let at = sock.clone();
+            let mine = readers.spawn(async move { os::ipc::connect(&at).await });
+            let (mine, _) = tokio::join!(mine, async {
                 let theirs = os::ipc::accept(&mut listener).await.unwrap();
                 tokio::spawn(ipc::connection(theirs, d.events.subscribe(), d.clone()));
             });
-            let mut mine = mine.unwrap();
+            let mut mine = mine.unwrap().unwrap();
             let req = json!({"id": 1, "op": "inbox", "key": desk.0, "wait_secs": 1,
                 "files_to": out.path()});
             let line = format!("{req}\n");
@@ -1068,6 +1076,7 @@ mod tests {
         assert_eq!(unread(), 1, "taken before its files were handed over");
         // Its reader is gone: nothing is taken.
         drop(first);
+        std::thread::sleep(Duration::from_millis(300));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(unread(), 1);
         // Two readers at once: one gets it, the other nothing.
