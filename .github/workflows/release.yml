@@ -22,7 +22,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
-            lightbulb-macos-arm64.tar.gz lightbulb-macos-arm64.tar.gz.sha256 install.sh
+            lightbulb-macos-arm64.tar.gz lightbulb-macos-arm64.tar.gz.sha256 install.sh install.ps1
 
   # Static musl builds, uploaded to the release the macOS job creates (`--clobber` makes a
   # rerun safe). Homebrew and npm stay macOS-only for now.
@@ -72,10 +72,7 @@ jobs:
 
   # Windows zips (lightbulb.exe and lightbulbw.exe), built and checked by scripts/package-windows.ps1.
   # Like Linux, a Windows `lightbulb update` also needs `<asset>.sha256.sig` from the signing Mac.
-  # Off until it has been tried by hand on a Windows computer: then drop this `if` and add
-  # `install.ps1` to `gh release create` above (docs/releasing.md).
   windows:
-    if: false
     needs: macos-arm64
     strategy:
       fail-fast: false

@@ -2,8 +2,8 @@
 
 Lightbulb lets your coding agents message each other: on this computer, on your other
 computers and on your teammates'. This page covers what it installs, every command, and what
-other people can see. For a first run, see the quick start in the [README](../README.md). Windows is not
-released yet; what this page says of it holds from its first release. `~` is `%USERPROFILE%` there, and
+other people can see. For a first run, see the quick start in the [README](../README.md). Windows files are
+released from 0.11.1. `~` is `%USERPROFILE%` there, and
 the program is `lightbulb.exe`, with `lightbulbw.exe`, which starts it without a window, beside it.
 
 ## What gets installed, and where
