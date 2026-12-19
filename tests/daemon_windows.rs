@@ -103,6 +103,30 @@ fn a_daemon_keeps_nobodys_output_open() {
     assert!(o.status.success() && up, "{o:?}");
 }
 
+/// Windows keeps every process's current folder from being deleted: the daemon must not sit in the
+/// project of whoever started it. The state folder is named from there, and keeps its meaning.
+#[test]
+fn a_daemon_does_not_hold_its_callers_folder() {
+    let (state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let relative = Path::new("..").join(state.path().file_name().unwrap());
+    let mut child = starter(&relative)
+        .env("LIGHTBULB_CONNECT_CLAUDE_HOME", state.path())
+        .current_dir(project.path())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let (path, gone) = (project.path().to_path_buf(), project.close());
+    let up = ask(state.path(), "ping").is_some();
+    if up {
+        shutdown(state.path());
+    }
+    assert!(up, "no daemon answers in {}", state.path().display());
+    gone.unwrap();
+    assert!(!path.exists());
+}
+
 #[test]
 fn a_daemon_outlives_the_job_that_started_it() {
     let dir = tempfile::tempdir().unwrap();

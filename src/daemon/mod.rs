@@ -730,15 +730,23 @@ fn spawn_daemon(exe: &Path, dir: &Path) -> Result<Child> {
         .create(true)
         .append(true)
         .open(dir.join("daemon.log"))?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(std::path::absolute(exe)?);
     if os::WINDOWS {
         cmd.env(DIRECT_ENV, "1");
     }
     // The default folder needs no naming, and a daemon told its folder is not the installed one
     // (`cli::refresh_setup`, `cli::auto_update`).
     let default = std::env::var_os(paths::HOME_ENV).is_none() && dir == paths::state_path();
-    if !(os::WINDOWS && default) {
+    if !os::WINDOWS {
         cmd.env(paths::HOME_ENV, dir);
+    } else {
+        // Windows keeps a process's current folder from being renamed or deleted: the daemon's is
+        // its own, not the caller's project. So a relative name is spelled out first.
+        let dir = std::path::absolute(dir)?;
+        cmd.current_dir(&dir);
+        if !default {
+            cmd.env(paths::HOME_ENV, dir);
+        }
     }
     cmd.arg("daemon")
         .stdin(Stdio::null())
