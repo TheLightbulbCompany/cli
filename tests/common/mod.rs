@@ -232,10 +232,7 @@ impl Env {
         #[cfg(windows)]
         let mut c = {
             std::fs::write(d.path().join("argv"), json!(argv).to_string()).unwrap();
-            let mut c = self.base_cmd(orphan::helper(match self.pin {
-                Some(_) => "start",
-                None => "run",
-            }));
+            let mut c = self.base_cmd(orphan::helper("start"));
             c.stdout(Stdio::null());
             c
         };
@@ -356,11 +353,9 @@ pub fn in_folder(cwd: &str, command: &str) -> String {
     }
 }
 
-/// Windows' `detached`: these helpers are the test binary itself, run as another process. `run`
-/// starts the program. Where the daemon takes this test for an agent (`pin`), `start` starts
-/// `run` and is gone first.
-// ponytail: without a pin the tests' own ancestors stay above it, so a Windows run under an agent
-// fails; they run on CI.
+/// Windows' `detached`: these helpers are the test binary itself, run as another process. `start`
+/// starts `run` and is gone before that starts the program, so this test is not above it: a daemon
+/// may take the test for an agent, whether told by `Env::pin` or by a test's own `env`.
 #[cfg(windows)]
 mod orphan {
     use super::*;
@@ -392,12 +387,10 @@ mod orphan {
         let Some(d) = std::env::var_os("D").map(PathBuf::from) else {
             return;
         };
-        if std::env::var_os("LIGHTBULB_CONNECT_HOOK_CALLER").is_some() {
-            let me = std::process::id();
-            until(20, "the parent is gone", || {
-                lightbulb::os::parent(me).map_or(true, |p| p.pid == 0)
-            });
-        }
+        let me = std::process::id();
+        until(20, "the parent is gone", || {
+            lightbulb::os::parent(me).map_or(true, |p| p.pid == 0)
+        });
         let argv: Vec<String> = serde_json::from_slice(&read(d.join("argv")).unwrap()).unwrap();
         let code = Command::new(&argv[0])
             .args(&argv[1..])
