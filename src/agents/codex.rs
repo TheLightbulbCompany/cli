@@ -48,7 +48,9 @@ pub async fn push(session: &Session, framed: &str) -> Result<(), PushError> {
         return Err(PushError("message too long for codex queue"));
     }
     let run = async {
-        let mut child = tokio::process::Command::new(program)
+        let mut command = tokio::process::Command::new(program);
+        crate::os::proc::quiet(command.as_std_mut());
+        let mut child = command
             .args([
                 "queue",
                 "--thread",

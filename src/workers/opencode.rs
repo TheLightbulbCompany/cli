@@ -7,7 +7,8 @@ use super::driver::{
     failed, find, uncommented, Decision, Driver, Outcome, PermissionRequest, Relay, Run, INIT_WAIT,
 };
 use crate::frame;
-use crate::os::proc;
+use crate::os::proc::Group;
+use crate::os::{self, proc};
 use crate::store::Store;
 use http::Server;
 use serde_json::{json, Value};
@@ -34,8 +35,6 @@ pub const BYPASS_MODE: &str = "this computer's OpenCode can run without approval
 /// `permission.*` event other than `asked` and `replied`), so it can never be allowed.
 pub const ASKS_V2: &str = "this OpenCode asks in a way the worker host does not read yet";
 
-/// Where installers put OpenCode outside a home.
-const SYSTEM: [&str; 2] = ["/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"];
 /// The person's own config folders, under a home (`$XDG_CONFIG_HOME/opencode` too when set).
 const USER: [&str; 2] = [".config/opencode", ".opencode"];
 /// The configs read in each of them.
@@ -102,7 +101,13 @@ pub fn here(knob: Option<&Path>, home: &Path, store: &Store) -> Result<OpenCode,
 /// part of the start that reads the store.
 pub fn installed(knob: Option<&Path>, home: &Path, store: &Store) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
-    program(knob, home, &SYSTEM.map(Path::new), store, path.as_deref())
+    program(
+        knob,
+        home,
+        &os::tool_paths(home, "opencode"),
+        store,
+        path.as_deref(),
+    )
 }
 
 /// `here` once the program is found (`installed`, `None`: not found): the person's config is
@@ -124,17 +129,15 @@ pub fn hosting(program: Option<PathBuf>, home: &Path) -> Result<OpenCode, &'stat
 pub fn program(
     knob: Option<&Path>,
     home: &Path,
-    system: &[&Path],
+    system: &[impl AsRef<Path>],
     store: &Store,
     path: Option<&OsStr>,
 ) -> Option<PathBuf> {
     let known = system
         .iter()
-        .map(|p| p.to_path_buf())
-        .chain([
-            home.join(".local/bin/opencode"),
-            home.join(".opencode/bin/opencode"),
-        ])
+        .map(|p| p.as_ref().to_path_buf())
+        .chain(os::program_files(&home.join(".local/bin/opencode")))
+        .chain(os::program_files(&home.join(".opencode/bin/opencode")))
         .collect();
     find(knob, known, store, "opencode", &["opencode"], path)
 }
@@ -302,10 +305,10 @@ impl Driver for OpenCode {
         .collect()
     }
 
-    fn run(self: Box<Self>, child: Child, first_prompt: String, relay: Relay) -> Run {
+    fn run(self: Box<Self>, child: Child, group: Group, first_prompt: String, relay: Relay) -> Run {
         let port = self.port.get().copied().unwrap_or_default();
         let server = Server::new(port, USER_NAME, &self.password);
-        Box::pin(serve(child, port, server, first_prompt, relay))
+        Box::pin(serve(child, group, port, server, first_prompt, relay))
     }
 }
 
@@ -314,6 +317,7 @@ impl Driver for OpenCode {
 /// its listening line on `port`) to the end, its stdin held open.
 async fn serve(
     mut child: Child,
+    group: Group,
     port: u16,
     server: Server,
     prompt: String,
@@ -334,18 +338,31 @@ async fn serve(
             }
         });
     }
+    // Windows: the server heeds neither a closed stdin nor anything else, so an ask kills it,
+    // and `talk` ends as it does when the server dies.
+    let asked = group.clone();
+    let asked = tokio::spawn(async move {
+        asked.asked().await;
+        asked.kill();
+    });
     let outcome = talk(&mut child, listening, &server, prompt, relay).await;
     drop(stdin);
-    let group = child.id();
-    let below = group.map(super::driver::descendants).unwrap_or_default();
+    // Already reaped: its id may name another group by now.
+    let group = child.id().map(|_| group);
+    let below = (child.id())
+        .map(super::driver::descendants)
+        .unwrap_or_default();
     super::driver::signal_each(&below, proc::TERM);
     // The server's own process group (`spawn` made it leader).
-    if let Some(g) = group.and_then(proc::Group::adopt) {
+    if let Some(g) = &group {
         g.ask();
     }
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-    super::driver::end_group(group);
+    if let Some(g) = &group {
+        super::driver::end_group(g);
+    }
     super::driver::signal_each(&below, proc::KILL);
+    asked.abort();
     outcome
 }
 
@@ -882,8 +899,6 @@ mod http {
 mod tests {
     use super::*;
     use crate::workers::driver::tests::{exe, session};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -944,7 +959,7 @@ mod tests {
         );
         let s = Store::open(&d.path().join("state.db")).unwrap();
         let system_exe = sys.join("opencode");
-        let system = [system_exe.as_path()];
+        let system = os::program_files(&system_exe);
         let path = std::env::join_paths([&bin]).unwrap();
         let find = || program(None, &home, &system, &s, Some(&path));
         assert_eq!(find(), None);
@@ -1048,7 +1063,6 @@ mod tests {
         assert_eq!(here(Some(&none), d.path(), &s).err(), Some(NOT_INSTALLED));
     }
 
-    #[cfg(unix)] // windows: task 20
     #[test]
     fn a_plugin_that_mentions_permission_refuses_a_worker() {
         let (d, xdg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1083,12 +1097,17 @@ mod tests {
                 );
                 std::fs::remove_file(&file).unwrap();
                 // One it cannot read refuses.
-                std::fs::create_dir_all(&file).unwrap();
-                std::fs::write(file.join("x.js"), "").unwrap();
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-                assert!(bypass_mode(h, Some(x)), "{}: unreadable", file.display());
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-                std::fs::remove_dir_all(&file).unwrap();
+                #[cfg(unix)] // unix only: there are no modes on Windows
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::Permissions::from_mode;
+                    std::fs::create_dir_all(&file).unwrap();
+                    std::fs::write(file.join("x.js"), "").unwrap();
+                    std::fs::set_permissions(&file, mode(0o000)).unwrap();
+                    assert!(bypass_mode(h, Some(x)), "{}: unreadable", file.display());
+                    std::fs::set_permissions(&file, mode(0o755)).unwrap();
+                    std::fs::remove_dir_all(&file).unwrap();
+                }
             }
         }
         assert!(!bypass_mode(h, Some(x)));
@@ -1231,11 +1250,12 @@ mod tests {
         assert_eq!(o.body, "MessageAbortedError");
     }
 
-    #[cfg(unix)] // windows: task 20
     #[tokio::test]
     async fn no_health_poll_before_it_says_it_listens() {
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("5")
+        let sleeper = crate::workers::driver::tests::sleeper(5);
+        let mut child = tokio::process::Command::new(&sleeper[0])
+            .args(&sleeper[1..])
+            .stdout(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
