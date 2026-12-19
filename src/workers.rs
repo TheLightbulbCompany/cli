@@ -1299,7 +1299,7 @@ mod tests {
         assert!(list.lines().any(|l| l.ends_with("[lb/a1]")), "{list}");
         #[cfg(unix)] // unix only: see above
         let shown = f.canonicalize().unwrap();
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: on Windows Git writes the path its own way, see above
         assert!(
             list.lines()
                 .any(|l| l.starts_with(&*shown.to_string_lossy()) && l.ends_with("[lb/a1]")),
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancel_during_the_start_window_kills_the_worker() {
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: there are no signals on Windows
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(&dir.path().join("state.db")).unwrap();
@@ -1425,7 +1425,7 @@ mod tests {
             .unwrap();
         #[cfg(unix)] // unix only: there are no signals on Windows
         use std::os::unix::process::ExitStatusExt;
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: there are no signals on Windows
         assert_eq!(status.signal(), Some(libc::SIGTERM));
         assert!(!status.success());
         assert_eq!(

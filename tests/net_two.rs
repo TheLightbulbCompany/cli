@@ -526,7 +526,7 @@ async fn loopback_file_is_withdrawn_on_sigterm() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert_eq!(text, format!("127.0.0.1:{} {pid}", a.status()["port"]));
     assert_private(&file);
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: there are no signals on Windows
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
     #[cfg(windows)]
     a.ask(json!({"id": 1, "op": "shutdown"}));

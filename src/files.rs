@@ -782,7 +782,7 @@ mod tests {
         assert_eq!((f.size, f.name.as_str()), (5, "notes.txt"));
         let stored = dir(state).join(&f.sha256);
         assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: there are no modes on Windows
         {
             let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&stored), 0o600);
@@ -924,6 +924,7 @@ mod tests {
         assert_eq!(v[0]["path"], out.join("report (3).pdf").to_str().unwrap());
         assert!(!dir(state).join(&f.sha256).exists());
         #[cfg(target_os = "macos")]
+        // unix only: a Mac's mark; for Windows' see `a_file_is_marked_before_its_first_byte_and_a_failed_copy_leaves_none`
         {
             let o = std::process::Command::new("xattr")
                 .args(["-p", "com.apple.quarantine"])
@@ -1324,7 +1325,7 @@ mod tests {
         receive_into(&b"lo"[..], &part, 5, HELLO_SHA).await.unwrap();
         let stored = dir(state).join(HELLO_SHA);
         assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: there are no modes on Windows
         {
             let mode = std::fs::metadata(&stored).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);

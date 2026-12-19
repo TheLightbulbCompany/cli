@@ -172,7 +172,7 @@ fn a_signed_release_installs() {
         .output()
         .unwrap();
     assert_eq!(text(&v.stdout).trim(), "lightbulb 9.9.9");
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: there are no modes on Windows
     {
         let mode = fs::metadata(canonical(&env)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
@@ -182,7 +182,7 @@ fn a_signed_release_installs() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: Windows' is below
     assert_eq!(names, ["lightbulb"]);
     #[cfg(windows)] // in the order NTFS lists them
     assert_eq!(names, PROGRAMS);

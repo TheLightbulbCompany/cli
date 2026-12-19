@@ -801,7 +801,7 @@ mod tests {
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         assert_eq!(super::super::ipc::Caller(None).actor(&store), None);
         // Pid 1 is launchd or init.
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: Windows has no launchd or init
         assert_eq!(
             super::super::ipc::Caller(Some(1)).actor(&store).as_deref(),
             Some("local")
@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn person_only_accepts_people_and_refuses_agents() {
         let person_walk = |pid, pin| no_agent(caller::ancestors_pinned(pid, pin));
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: Windows has no launchd or init
         assert!(person_only(1));
         // What ends a chain on Windows, and no process there.
         #[cfg(windows)]

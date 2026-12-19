@@ -734,7 +734,7 @@ fn doctor_checks_tools_too_and_names_the_command_to_type() {
     // The tools entry goes missing; the hooks stay.
     std::fs::write(e.home.path().join(".codex/config.toml"), "").unwrap();
     // On Windows the name is the folder on this account's PATH, which a temporary home never is.
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: the link in ~/.local/bin is replaced
     {
         let bin = e.home.path().join(".local/bin");
         std::fs::remove_file(bin.join("lightbulb")).unwrap();
@@ -884,7 +884,7 @@ fn setup_installs_the_canonical_binary_and_wires_everything_to_it() {
     // `current`: it is there, and runs `canon`.
     #[cfg(windows)]
     assert!(os::service::current(h, &canon));
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")] // unix only: launchd's plist; Windows' task is above
     {
         let plist = std::fs::read_to_string(e.service_file()).unwrap();
         assert!(plist.contains(&format!(
@@ -1294,7 +1294,7 @@ fn the_daemon_starts_from_the_canonical_binary() {
     std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
     #[cfg(unix)]
     let marker = home.path().join("started");
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: a script stands in for the program; Windows' is below
     {
         std::fs::write(
             &canonical,
@@ -1331,7 +1331,7 @@ fn the_daemon_starts_from_the_canonical_binary() {
         let _ = s.read(&mut [0; 64]);
     }
     assert!(o.status.success(), "{}", err(&o));
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: Windows' is below
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "canonical\n");
     #[cfg(windows)]
     assert_eq!(
@@ -1412,11 +1412,9 @@ fn install_ignores_a_stale_pid_of_a_live_process() {
     let _ = other.kill();
     let _ = other.wait();
     assert!(o.status.success(), "{}", err(&o));
-    assert!(
-        t.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        t.elapsed()
-    );
+    // Under the 10 s that waiting for that pid to let go would take.
+    let limit = std::time::Duration::from_secs(if cfg!(windows) { 9 } else { 5 });
+    assert!(t.elapsed() < limit, "{:?}", t.elapsed());
     assert!(alive, "the unrelated process was left alone");
 }
 
@@ -1508,7 +1506,7 @@ fn install_from_an_agent_changes_nothing() {
         .env("LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE", "1")
         .env("PATH", format!("{}:/usr/bin:/bin", shim.path().display()));
     refused_for_agent(&c.output().unwrap());
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")] // unix only: a launchctl on PATH; Windows starts `schtasks` by its full path
     assert!(
         !log.exists(),
         "launchctl was called: {:?}",
@@ -1572,7 +1570,7 @@ fn the_command_is_lightbulb() {
     // Any link there is replaced. (Windows has none: the install folder goes on PATH.)
     #[cfg(unix)]
     let link = e.home.path().join(".local/bin/lightbulb");
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: there is no link on Windows
     {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink("/usr/bin/true", &link).unwrap();
@@ -1586,7 +1584,7 @@ fn the_command_is_lightbulb() {
         "{text}"
     );
     assert!(e.canon().is_file());
-    #[cfg(unix)]
+    #[cfg(unix)] // unix only: there is no link on Windows
     assert_eq!(std::fs::read_link(link).unwrap(), e.canon());
 }
 
@@ -2410,6 +2408,20 @@ fn a_task_that_cannot_be_written_leaves_the_daemon_running() {
     assert!(err(&o).contains("Background service: "), "{}", err(&o));
     assert_eq!(e.daemon_pid(), before);
     assert!(e.run(&["who"]).status.success());
+}
+
+/// The same with no daemon yet: one is started.
+#[cfg(windows)]
+#[test]
+fn a_task_that_cannot_be_written_still_leaves_a_daemon() {
+    let e = Env::new();
+    std::fs::create_dir_all(e.service_file()).unwrap();
+    assert_eq!(lock_holder(e.state.path()), None);
+    let o = e.person(&["service", "start"]);
+    assert!(err(&o).contains("Background service: "), "{}", err(&o));
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    // Before any other command, which would start one itself.
+    assert!(os::proc::exists(e.daemon_pid()));
 }
 
 /// Only output that reads exactly `lightbulb x.y.z` is a version.

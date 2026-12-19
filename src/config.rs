@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(c.relay.as_deref(), Some("https://relay.example"));
         assert_eq!(c.folders_off, vec![PathBuf::from("/tmp/secret")]);
         // On Windows it is private through the state folder it is in.
-        #[cfg(unix)]
+        #[cfg(unix)] // unix only: there are no modes on Windows
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(d.join("config.toml"))

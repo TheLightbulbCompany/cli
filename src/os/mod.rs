@@ -126,12 +126,12 @@ mod tests {
         assert!(process(999_999).is_err());
         // Root-owned pid 1 (launchd, systemd): lookups work across uids.
         assert_eq!(imp::info(1).unwrap().ppid, 0);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "macos")] // unix only: pid 1 is launchd, a Mac's
         assert_eq!(
             process(1).unwrap().executable,
             PathBuf::from("/sbin/launchd")
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "linux")] // unix only: pid 1 is init, which Windows has not
         {
             // Not root, `/proc/1/exe` is refused and the name comes from `comm`: whatever pid 1
             // is (systemd, init, or a container's tini or sh), it resolves to a name.

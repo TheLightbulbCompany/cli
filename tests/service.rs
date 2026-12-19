@@ -161,7 +161,7 @@ fn the_real_task() {
     assert!(began.elapsed() < Duration::from_secs(60));
     assert_eq!(tasks().len(), 1);
     assert!(installed.is_file() && installed.with_file_name("lightbulbw.exe").is_file());
-    let first = serves(&state).expect("a daemon answers after setup");
+    let mut first = serves(&state).expect("a daemon answers after setup");
     let runs = os::process(first).unwrap().executable;
     let same = |a: &Path, b: &Path| os::resolve(a).unwrap() == os::resolve(b).unwrap();
     assert!(same(&runs, &installed), "{}", runs.display());
@@ -174,6 +174,18 @@ fn the_real_task() {
     assert_eq!(serves(&state), Some(first));
     assert_eq!(std::fs::read(state.join("task.xml")).unwrap(), xml);
     assert_eq!(tasks().len(), 1);
+
+    // Made by another version, the task is made again over its running daemon.
+    std::fs::write(state.join("task.xml"), "another version's").unwrap();
+    let o = run(Path::new(EXE), None, &["setup", "--no-model"]);
+    assert!(o.status.success(), "{}", words(&o));
+    assert_eq!(std::fs::read(state.join("task.xml")).unwrap(), xml);
+    assert_eq!(tasks().len(), 1);
+    let old = std::mem::replace(&mut first, serves(&state).expect("a daemon answers"));
+    assert_ne!(first, old);
+    assert!(!os::proc::exists(old));
+    let runs = os::process(first).unwrap().executable;
+    assert!(same(&runs, &installed), "{}", runs.display());
 
     // As Task Scheduler took it: no time limit on the task or on either trigger.
     let name = tasks().remove(0);

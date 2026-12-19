@@ -315,7 +315,7 @@ mod tests {
             post(w, WM_KEYDOWN, TAB);
             post(w, WM_KEYDOWN, ENTER);
         });
-        assert_ne!(got.as_deref(), Some("Join"));
+        assert_eq!(got.as_deref(), Some("Don't join"));
     }
 
     #[test]
