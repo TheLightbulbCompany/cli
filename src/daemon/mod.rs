@@ -814,6 +814,39 @@ mod tests {
         let r = ask("capture.stop", stop.clone()).await;
         assert_eq!(r["ok"], false, "{r}");
         sql("DROP TRIGGER t");
+        // Only the nudge fails: none is given, and the rest is kept.
+        sql(
+            "CREATE TEMP TRIGGER t BEFORE UPDATE OF nudged ON main.capture_sessions \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        );
+        let first = json!({"key": "k/claude:c1", "prompt_tokens": 5, "text": "first"});
+        let r = ask("capture.stop", first).await;
+        assert_eq!(
+            (&r["ok"], &r["nudge"]),
+            (&json!(true), &json!(false)),
+            "{r}"
+        );
+        {
+            let s = d.store.lock().unwrap();
+            let all = crate::capture::sessions_since(&s, -1).unwrap();
+            assert_eq!(all[0].prompt_tokens, Some(5));
+            assert_eq!(crate::capture::turns(&s, &all[0].id).unwrap().len(), 1);
+        }
+        sql("DROP TRIGGER t");
+        // And when that failure ends the transaction, the Stop fails whole.
+        sql(
+            "CREATE TEMP TRIGGER t BEFORE UPDATE OF nudged ON main.capture_sessions \
+             BEGIN SELECT RAISE(ROLLBACK, 'disk I/O error'); END",
+        );
+        let lost = json!({"key": "k/claude:c1", "prompt_tokens": 9});
+        let r = ask("capture.stop", lost).await;
+        assert_eq!(r["ok"], false, "{r}");
+        {
+            let s = d.store.lock().unwrap();
+            let all = crate::capture::sessions_since(&s, -1).unwrap();
+            assert_eq!(all[0].prompt_tokens, Some(5));
+        }
+        sql("DROP TRIGGER t");
         let r = ask("capture.stop", stop).await;
         assert_eq!(r["nudge"], true, "{r}");
         let s = d.store.lock().unwrap();

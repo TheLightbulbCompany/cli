@@ -649,9 +649,10 @@ fn capture_op(id: u64, op: &str, body: &Value, daemon: &Arc<Daemon>, person: boo
             if store.conn().is_autocommit() {
                 return Err("the Stop could not be written".into());
             }
-            // `key`: the hook can hand the agent a nudge on this Stop.
+            // `key`: the hook can hand the agent a nudge on this Stop. One that fails is none: the
+            // reply and the tokens are kept, unless it ended the transaction (the commit fails).
             let nudge = match body["key"].as_str() {
-                Some(key) => store.nudge(&sid, key, now() as i64)?,
+                Some(key) => store.nudge(&sid, key, now() as i64).unwrap_or(false),
                 None => false,
             };
             tx.commit()?;
