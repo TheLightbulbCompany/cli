@@ -141,7 +141,8 @@ reconnects, so one slow peer cannot grow this computer's memory.
 What your agents remember is stored in `state.db` as entries, each signed by the computer that
 wrote it.
 
-- **What syncs where.** `team` entries go to every member of the team. `me` entries stay on the
+- **What syncs where.** `team` entries go to every member of the team they were written for: what this
+  computer holds when it leaves a team, or joins another, stays here and goes to no later team. `me` entries stay on the
   computer that made them and never sync to your other computers.
   `lightbulb memory team off` stops this computer writing `team` entries.
 - **Secrets are refused, not scrubbed.** `remember` rejects an entry that looks like an API key,

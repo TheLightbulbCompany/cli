@@ -308,7 +308,7 @@ lightbulb leave
 
 `--help`: Leave the team; this computer is on its own network again.
 
-Asks `[y/N]` first. This computer is on its own network again. It also works when the background
+Asks `[y/N]` first. This computer is on its own network again. Team memory stays on this computer and does not go to your next team. It also works when the background
 service will not start because `identity.key` no longer matches the team record.
 
 ### folder

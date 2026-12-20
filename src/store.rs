@@ -328,9 +328,9 @@ pub(crate) fn row_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
 /// Stop hook last held it for unanswered work. `messages`: the message an answer answers
 /// (`reply_to`), an assignment's terms (`meta`, JSON), the sender's signature and the stamp it
 /// covers (`sig`, `signed_at`), its files (`files`, JSON refs, NULL for none). `holds`: its
-/// kind. No longer written (kept so the count and older builds stay): `messages.a2a`, `messages.authority_id`, `approvals`' `resource`,
+/// kind. `memory_entries`: held when a team was left (`clear_roster`). No longer written (kept so the count and older builds stay): `messages.a2a`, `messages.authority_id`, `approvals`' `resource`,
 /// `skill`, `requester` and `operands_hash`, `holds`' `requester`, `skill` and `relayed_by`, `rules`.
-const ADDED_COLUMNS: [(&str, &str, &str); 19] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 20] = [
     ("sessions", "reason", "TEXT"),
     ("sessions", "waiting_for", "TEXT"),
     ("sessions", "headless", "INTEGER"),
@@ -350,6 +350,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 19] = [
     ("holds", "requester", "TEXT"),
     ("holds", "skill", "TEXT"),
     ("holds", "relayed_by", "TEXT"),
+    ("memory_entries", "left_team", "INTEGER"),
 ];
 /// Network workers: one row per headless worker a computer started for an assignment
 /// (`assignment` is the assign message id; `state` is starting, running, done, failed, stopped
@@ -991,10 +992,15 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets the team: every roster entry and every link minted here.
+    /// Forgets the team: every roster entry and every link minted here. The memory held stays
+    /// readable here, and goes to no later team (`memory::since`).
+    // ponytail: a team left by an older build left no mark, so what was held then still goes to
+    // people invited from here; joining a team, or leaving one once more, marks it.
     pub fn clear_roster(&self) -> rusqlite::Result<()> {
-        self.conn
-            .execute_batch("DELETE FROM roster; DELETE FROM team_link;")
+        self.conn.execute_batch(
+            "DELETE FROM roster; DELETE FROM team_link;
+             UPDATE memory_entries SET left_team = 1 WHERE left_team IS NULL;",
+        )
     }
 
     /// Notes that once link `ticket_id`, if minted here, admitted `by`.

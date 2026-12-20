@@ -448,11 +448,13 @@ pub fn heads(store: &Store) -> Result<BTreeMap<String, u64>> {
 }
 
 /// Up to `limit` of `author`'s entries after `after`, in order. A tombstoned entry's body is
-/// gone, so it is skipped (its `Forget` is in the stream).
+/// gone, so it is skipped (its `Forget` is in the stream), and so is one held when a team was
+/// left: it was written for that team (`Store::clear_roster`).
 pub fn since(store: &Store, author: &str, after: u64, limit: usize) -> Result<Vec<Entry>> {
     let mut stmt = store.conn().prepare(
         "SELECT entry FROM memory_entries
-         WHERE author = ?1 AND seq > ?2 AND entry IS NOT NULL ORDER BY seq LIMIT ?3",
+         WHERE author = ?1 AND seq > ?2 AND entry IS NOT NULL AND left_team IS NULL
+         ORDER BY seq LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![author, after, limit], |r| r.get::<_, String>(0))?;
     let mut out = Vec::new();

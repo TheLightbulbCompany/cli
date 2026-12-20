@@ -87,7 +87,7 @@ includes them, and a turn refused for a secret is never shown. With up to 50 fac
 recall's answer is one page of about 8,000 tokens, up to about 9,000 on a full page, so agents
 call it when a task needs memory, not on every turn.
 
-- `team` entries go to every member of the team.
+- `team` entries go to every member of the team. After you leave a team you still have them; your next team never gets them.
 - `me` entries stay on the computer that made them; they do not sync to your other computers.
 
 An agent writes `me` unless you tell it to share. `lightbulb memory list` shows everything, who
