@@ -557,10 +557,14 @@ impl TeamOps<'_> {
                         "heads": r.heads, "removed": removed_notice(self.daemon)}),
                 )
             }
-            // `team.invite {mode, name?}` -> `{ticket, line, app_link, expires_at, replaced}`. `reusable`
-            // (and `open`) reprint this member's live link of that mode, minting one if none.
+            // `team.invite {mode, name?, ttl_s?}` -> `{ticket, line, app_link, expires_at, replaced}`.
+            // `reusable` (and `open`) reprint this member's live link of that mode, minting one if
+            // none. `ttl_s` (seconds, above 0) is the longest the link may still last: a new link
+            // lasts that long at most, and a live one that lasts longer is not reprinted (the new
+            // link ends it).
             "team.invite" => {
                 let mode = LINK_MODE;
+                let ttl = body["ttl_s"].as_i64().filter(|s| *s > 0);
                 let live = r
                     .links
                     .values()
@@ -570,6 +574,7 @@ impl TeamOps<'_> {
                             && !l.once
                             && l.mode == mode
                             && l.expires_at > self.now
+                            && ttl.is_none_or(|s| l.expires_at <= self.now.saturating_add(s))
                     })
                     .cloned();
                 let replaced = invite == Invite::New
@@ -583,7 +588,7 @@ impl TeamOps<'_> {
                         ticket::sign(identity, r, l.ticket_id, l.secret, mode, expires_at, hint)
                     }
                     // `--new` ends every earlier link of this computer, `open` and once ones too.
-                    _ => self.new_link(mode, invite.once(), invite == Invite::New)?,
+                    _ => self.new_link(mode, invite.once(), invite == Invite::New, ttl)?,
                 };
                 if let Some(a) = &self.agent {
                     let mut m = self.daemon.agent_invites.lock().unwrap();
@@ -599,20 +604,22 @@ impl TeamOps<'_> {
                         "mode": invite}),
                 )
             }
-            // `team.invite_cancel {invite_id}` -> `{}`: ends the one-time invite `invite_id`
-            // (the `invite_id` of its `team.invite`); a used, ended or unknown id is `not_found`.
+            // `team.invite_cancel {invite_id}` -> `{}`: ends this computer's invite `invite_id`
+            // (the `invite_id` of its `team.invite`), one-time or reusable; a used, ended or
+            // unknown id is `not_found`.
             "team.invite_cancel" => {
                 let open = body["invite_id"].as_str().is_some_and(|i| {
                     r.links
                         .get(i)
-                        .is_some_and(|l| l.once && l.signer == me_key && l.expires_at > self.now)
+                        .is_some_and(|l| l.signer == me_key && l.expires_at > self.now)
                 });
                 if !open {
                     return Ok(Response::err(id, NOT_FOUND));
                 }
                 // ponytail: this is the `invite --new` route, which ends every live link of this
-                // computer, not just this one. A per-link end entry if that cost shows.
-                self.new_link(LINK_MODE, false, true)?;
+                // computer, not just this one. A per-link end entry if that cost shows. The link
+                // that ends them is over as it is made: a cancel leaves no live link behind.
+                self.new_link(LINK_MODE, false, true, Some(0))?;
                 Response::ok(id, json!({}))
             }
             // `team.remove {member}` -> `{name, line}`: the removal ends every live link, so a
@@ -629,7 +636,7 @@ impl TeamOps<'_> {
                     return Ok(Response::err(id, FOUNDER));
                 }
                 self.write(Kind::Remove, json!({"member": t.key}))?;
-                let link = self.new_link(LINK_MODE, false, false)?;
+                let link = self.new_link(LINK_MODE, false, false, None)?;
                 Response::ok(id, json!({"name": t.name, "line": ticket::line(&link)}))
             }
             _ => Response::err(id, UNKNOWN_OP),
@@ -641,12 +648,14 @@ impl TeamOps<'_> {
     }
 
     /// Mints a link of `mode` off the cached roster (signed into the roster, recorded in
-    /// `team_link`; with `ends_all`, ending every earlier link of ours): its ticket.
+    /// `team_link`; with `ends_all`, ending every earlier link of ours; `ttl` as `ticket::mint`
+    /// takes it): its ticket.
     fn new_link(
         &mut self,
         mode: &str,
         once: bool,
         ends_all: bool,
+        ttl: Option<i64>,
     ) -> crate::Result<ticket::Ticket> {
         let (t, hashed) = ticket::mint(
             &self.daemon.identity,
@@ -654,6 +663,7 @@ impl TeamOps<'_> {
             mode,
             once,
             self.now,
+            ttl,
             self.daemon.peers.hints(),
         );
         let mut body = ticket::link_body(&t, hashed.as_deref());
@@ -685,7 +695,7 @@ pub(crate) fn code_link(daemon: &Daemon) -> crate::Result<ticket::Ticket> {
         now: super::ipc::now() as i64,
         agent: None,
     };
-    ops.new_link(LINK_MODE, true, false)
+    ops.new_link(LINK_MODE, true, false, None)
 }
 
 /// The session of the agent above `peer_pid`, as `<member>/<handle>`.

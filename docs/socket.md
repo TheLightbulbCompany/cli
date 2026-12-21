@@ -184,7 +184,7 @@ All fields are in the request body next to `op` and `id`.
 | `end` | `{key: "<me>/spark"}` | `{ended: bool}` | yes (for this key) |
 | `subscribe` | `{}` | `{}`, then event lines | no |
 | `team.get` | `{}` | `{team_id, name, members: [{key, short, name, computer, person_id, role, admitted_at, by?, online}], live_invites: [invite_id], heads, removed}` | no |
-| `team.invite` | `{mode?: "reusable"\|"new"\|"once"}` | `{ticket, line, app_link, link, invite_id, expires_at, replaced, mode, code?, code_secs?}` | an agent needs its person's click |
+| `team.invite` | `{mode?: "reusable"\|"new"\|"once", ttl_s?}` | `{ticket, line, app_link, link, invite_id, expires_at, replaced, mode, code?, code_secs?}` | an agent needs its person's click |
 | `team.invite_cancel` | `{invite_id}` | `{}` | yes |
 | `team.join` | `{ticket \| code, name?}` | `{state: "admitted"\|"waiting"\|"refused", reason?, team, online}` | no |
 | `team.remove` | `{member: <name or key>}` | `{name, line}` | yes |
@@ -240,10 +240,16 @@ should be told `no_worker` instead.
   team your name stays as it is, and `name` changes nothing. Without `name` you go by your account
   name on this computer. An agent's `name` is ignored.
 - `mode: "once"` answers `invite_id` and `expires_at`: a once link lasts 24 hours.
+- `ttl_s` (seconds, above 0) is the longest the link you get may still last. A new link lasts that
+  long, or as long as its kind does if that is shorter (7 days, 24 hours for `once`). A live
+  `reusable` link that lasts longer is not reprinted: a new one is made and ends it. Asked again
+  with the same `ttl_s`, it is the same link until it is over. Spark asks for `reusable` with
+  `ttl_s: 86400`: one link for everyone it is sent to, for a day.
 - `code` and `code_secs` (a four-word code and its seconds left) are added when a code invite
   could be served.
-- `team.invite_cancel {invite_id}` is for a person. It ends all of this computer's live links, not
-  only that one. It answers `not_found` for an id that is used, ended, expired or unknown. A
+- `team.invite_cancel {invite_id}` is for a person. It takes the id of a `once` invite or of a
+  `reusable` one. It ends all of this computer's live links, not only that one, and leaves no live
+  link behind. It answers `not_found` for an id that is used, ended, expired or unknown. A
   cancelled link can still work through the team founder's computer until the cancel reaches it.
 - `team.remove` ends a member's access, and with it the right to ask this team's Sparks. It mints a
   new link (`line`) because every live link ended.

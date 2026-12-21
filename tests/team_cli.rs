@@ -93,11 +93,11 @@ fn invite_parts(o: &std::process::Output) -> (String, String) {
         .unwrap_or_else(|| panic!("{text}"));
     let mut before: Vec<&str> = before.lines().collect();
     let link = before.pop().unwrap_or_default();
-    assert_eq!(
-        link,
-        format!("Or send this link:  https://thelightbulb.company/j#{ticket}"),
-        "{text}"
-    );
+    // The page link carries the ticket in runs with a `.` between (`ticket::web_link`).
+    let sent = link
+        .strip_prefix("Or send this link:  https://thelightbulb.company/j#")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(sent.replace('.', ""), ticket, "{text}");
     let code = before.pop().unwrap_or_default();
     assert!(
         code.starts_with("Already have it:  ") && code.contains(" join "),

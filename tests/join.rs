@@ -691,6 +691,12 @@ fn join_takes_the_app_link() {
     joins_with(|t| format!("lightbulb://join/{t}"));
 }
 
+/// The page link carries the ticket in runs with a `.` between, so Messages keeps it whole.
+#[test]
+fn join_takes_the_join_page_link() {
+    joins_with(ticket::web_link);
+}
+
 #[test]
 fn invite_new_ends_every_earlier_invite_open_ones_too() {
     let (a, c) = (Env::new(), Env::new());
@@ -841,6 +847,71 @@ fn a_cancelled_invite_cannot_join() {
         );
         assert_eq!(r["error"], "not_found", "{r}");
     }
+}
+
+/// What Spark asks for: one link for everyone it is sent to, for a day.
+#[test]
+fn a_reusable_invite_with_ttl_s_lasts_that_long_admits_many_and_can_be_cancelled() {
+    let (a, c1, c2, c3) = (Env::new(), Env::new(), Env::new(), Env::new());
+    a.daemon(false, &computer("mac"), &[dialog("Allow")]);
+    let day = || person(&a, json!({"id": 1, "op": "team.invite", "ttl_s": 86_400}));
+    let lasts_a_day = |r: &Value| {
+        let left = r["expires_at"].as_i64().unwrap() - common::now_s();
+        assert!((86_395..=86_405).contains(&left), "{r}");
+    };
+    let live = |r: &Value| {
+        let t = a.ask(json!({"id": 1, "op": "team.get"}));
+        t["live_invites"]
+            .as_array()
+            .unwrap()
+            .contains(&r["invite_id"])
+    };
+    let r = day();
+    assert_eq!(r["ok"], true, "{r}");
+    lasts_a_day(&r);
+    // Asked again, it is the same link.
+    let again = day();
+    assert_eq!(again["invite_id"], r["invite_id"], "{again}");
+    assert_eq!(again["expires_at"], r["expires_at"], "{again}");
+    // Two people join with it, and it still works.
+    let t = r["ticket"].as_str().unwrap();
+    c1.daemon(false, "", &[peers(&[&a])]);
+    assert_eq!(join(&c1, t, "carol")["state"], "admitted");
+    c2.daemon(false, "", &[peers(&[&a])]);
+    assert_eq!(join(&c2, t, "dave")["state"], "admitted");
+    assert!(live(&r), "used twice, still live");
+    // Cancelled, it lets nobody else in.
+    let id = &r["invite_id"];
+    let cancel = person(
+        &a,
+        json!({"id": 1, "op": "team.invite_cancel", "invite_id": id}),
+    );
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    assert!(!live(&r), "cancelled");
+    c3.daemon(false, "", &[peers(&[&a])]);
+    refused(&join(&c3, t, "erin"), "bad_ticket");
+    // The next one is a new link with a day of its own: the cancel left none to reprint.
+    let next = day();
+    assert_ne!(next["invite_id"], r["invite_id"], "{next}");
+    lasts_a_day(&next);
+    let t = next["ticket"].as_str().unwrap();
+    assert_eq!(join(&c3, t, "erin")["state"], "admitted");
+}
+
+#[test]
+fn ttl_s_never_reprints_a_link_that_lasts_longer() {
+    let a = Env::new();
+    a.daemon(false, &computer("mac"), &[]);
+    let week = person(&a, json!({"id": 1, "op": "team.invite"}));
+    let left = week["expires_at"].as_i64().unwrap() - common::now_s();
+    assert!(left > 6 * 86_400, "{week}");
+    let day = person(&a, json!({"id": 1, "op": "team.invite", "ttl_s": 86_400}));
+    assert_ne!(day["invite_id"], week["invite_id"], "{day}");
+    let left = day["expires_at"].as_i64().unwrap() - common::now_s();
+    assert!((86_395..=86_405).contains(&left), "{day}");
+    // Without `ttl_s` the live link is reprinted, whatever is left of it.
+    let plain = person(&a, json!({"id": 1, "op": "team.invite"}));
+    assert_eq!(plain["invite_id"], day["invite_id"], "{plain}");
 }
 
 #[test]
