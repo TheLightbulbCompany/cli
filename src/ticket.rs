@@ -275,7 +275,10 @@ mod tests {
         let web = web_link(&bare);
         let runs: Vec<&str> = web[WEB.len()..].split('.').collect();
         assert!(bare.len() > 301 && runs.len() > 1, "{web}");
-        assert!(runs.iter().all(|r| !r.is_empty() && r.len() <= WEB_RUN), "{web}");
+        assert!(
+            runs.iter().all(|r| !r.is_empty() && r.len() <= WEB_RUN),
+            "{web}"
+        );
         assert_eq!(runs.concat(), bare);
         assert!(
             decode(&line(&t)).is_err(),
