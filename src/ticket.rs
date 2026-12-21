@@ -11,6 +11,11 @@ use sha2::{Digest, Sha256};
 const APP: &str = "lightbulb://join/";
 /// The join page's link: the ticket rides in the fragment, which no server ever sees.
 const WEB: &str = "https://thelightbulb.company/j#";
+/// The longest run of ticket characters in a join page link; a `.` stands between runs. Apple's
+/// link detector (Messages, Mail, Notes) ends a link at a run of more than 301 letters and
+/// digits, and a ticket is one run of 500 or more: Messages linked only the page and left the
+/// ticket under it as loose text.
+const WEB_RUN: usize = 100;
 /// The join line is the command itself; `join` defaults the name to the user's.
 const COMMAND: &str = "lightbulb join '";
 /// A reusable (or open) link lasts 7 days; a once link 24 hours.
@@ -51,17 +56,20 @@ pub fn hash(secret: &str) -> String {
 /// A new ticket from `id` for a new link, and, for a `once` one, its secret's hash (what the
 /// link entry carries in place of the secret). `relay_hint` is the first relay in effect
 /// (`""` for none): a joiner dials through it before it knows its own list; `addrs` this
-/// computer's direct addresses (`Peers::hints`).
+/// computer's direct addresses (`Peers::hints`). `ttl` (seconds) is a shorter life than the
+/// link's kind has, never a longer one; 0 is a link that is over as it is made.
 pub fn mint(
     id: &Identity,
     roster: &Roster,
     mode: &str,
     once: bool,
     now: i64,
+    ttl: Option<i64>,
     hints: (String, Vec<String>),
 ) -> (Ticket, Option<String>) {
     let secret = BASE64URL_NOPAD.encode(&rand::random::<[u8; 32]>());
-    let ttl = if once { ONCE_S } else { REUSABLE_S };
+    let longest = if once { ONCE_S } else { REUSABLE_S };
+    let ttl = ttl.map_or(longest, |s| s.clamp(0, longest));
     let hashed = once.then(|| hash(&secret));
     let t = sign(
         id,
@@ -140,10 +148,11 @@ pub fn encode(t: &Ticket) -> String {
 /// A ticket from the bare ticket, its `lightbulb://join/` link or its join page link.
 pub fn decode(s: &str) -> Result<Ticket> {
     let s = s.trim();
-    let bare = s
-        .strip_prefix(APP)
-        .or_else(|| s.strip_prefix(WEB))
-        .unwrap_or(s);
+    // A join page link's dots are `web_link`'s, never the ticket's.
+    let bare = match s.strip_prefix(WEB) {
+        Some(web) => web.replace('.', ""),
+        None => s.strip_prefix(APP).unwrap_or(s).to_string(),
+    };
     let t: Ticket = BASE64URL_NOPAD
         .decode(bare.trim().as_bytes())
         .ok()
@@ -196,9 +205,14 @@ pub fn join_line(encoded: &str) -> String {
     format!("{COMMAND}{encoded}'")
 }
 
-/// The join page link for an `encode`d ticket.
+/// The join page link for an `encode`d ticket, in runs of `WEB_RUN` with a `.` between.
 pub fn web_link(encoded: &str) -> String {
-    format!("{WEB}{encoded}")
+    let runs: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(WEB_RUN)
+        .map(|run| std::str::from_utf8(run).expect("an encoded ticket is ASCII"))
+        .collect();
+    format!("{WEB}{}", runs.join("."))
 }
 
 /// The link the Lightbulb app opens, for an `encode`d ticket.
@@ -235,7 +249,7 @@ mod tests {
             2,
         );
         let before = replay(&[g.clone(), ax.clone()]);
-        let (t, hashed) = mint(&x, &before, mode, once, 100, (String::new(), vec![]));
+        let (t, hashed) = mint(&x, &before, mode, once, 100, None, (String::new(), vec![]));
         let l = Entry::signed(
             &x,
             vec![ax.hash()],
@@ -252,9 +266,20 @@ mod tests {
         let (_, x, r, t) = team("ask", false);
         let bare = encode(&t);
         assert_eq!(line(&t), format!("lightbulb join '{bare}'"));
-        for s in [bare.clone(), app_link(&bare), web_link(&bare)] {
+        // The join page link as it was before its runs: one unbroken ticket.
+        let unbroken = format!("{WEB}{bare}");
+        for s in [bare.clone(), app_link(&bare), web_link(&bare), unbroken] {
             assert_eq!(decode(&s).unwrap(), t);
         }
+        // No run Messages would end the link at, and nothing lost between the dots.
+        let web = web_link(&bare);
+        let runs: Vec<&str> = web[WEB.len()..].split('.').collect();
+        assert!(bare.len() > 301 && runs.len() > 1, "{web}");
+        assert!(
+            runs.iter().all(|r| !r.is_empty() && r.len() <= WEB_RUN),
+            "{web}"
+        );
+        assert_eq!(runs.concat(), bare);
         assert!(
             decode(&line(&t)).is_err(),
             "the join command itself is not a ticket"
