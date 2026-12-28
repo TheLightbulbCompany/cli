@@ -76,7 +76,7 @@ async fn a_failed_dialog_answers_none() {
 async fn text_is_never_a_command() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
     let title = "\"& calc";
-    let (q, mut rx) = Queue::new(common::EXE.into());
+    let (q, mut rx) = Queue::new(common::bin_exe().into());
     q.show(
         "1",
         args(title, "a\nb %PATH% \" & calc", &["Decline", "Allow"]),

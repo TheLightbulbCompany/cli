@@ -1,0 +1,111 @@
+/// Tells the team what runs on this computer, and keeps what they tell. Port of the sending and
+/// storing halves of `src/presence.rs`.
+namespace lightbulb
+
+
+/// This computer's presence without its `seq`: what runs, what still has mail, what ended lately.
+/// Nothing whose folder is hidden, nor an address whose folder is not known.
+priv fn build_presence(d: Daemon) -> std.json.Value needs { World } fails { Failed } {
+    let live = live_sessions(d)?
+    let at = now()
+    let me = d.identity.short
+    let gone = ended_sessions(d)?
+    let hosts = host_rows(d)?
+    let (off, share, jobs_after, rows, waiting) = d.state.with { mut s =>
+        s.store.prune_hidden(at - WEEK, [x.key.clone() for x in live])?
+        (s.off.clone(), s.config.share_paths, s.config.jobs_published_after, s.store.sessions()?, s.store.waiting_keys(at)?)
+    }
+    // A job that was over before this computer first looked is no news.
+    gone.retain { r => !r.1 && !(r.0.reason == .Some("job-done") && (r.0.ended_at ?? 0) < jobs_after) }
+    let ended: Vec<std.json.Value> = []
+    for r in gone {
+        if ended.len() == MAX_ENDED || live.any({ s => s.key == r.0.key }) { continue }
+        let e = ended_remote(r.0, share)
+        if is_ended(e, me) { ended.push(e) }
+    }
+    let others: Vec<(str, i64)> = []
+    for r in rows { others.push((if folder_hidden(off, r.cwd) { "" } else { r.key.clone() }, r.seen_at)) }
+    for r in gone { others.push((if folder_hidden(off, r.0.cwd) { "" } else { r.0.key.clone() }, r.0.ended_at ?? r.0.seen_at)) }
+    // A headless run is not listed; it stays in `kept`, so a teammate can answer it.
+    live.retain { s => !s.hidden && !s.headless }
+    live.sort_by { a, b => b.birth_micros.cmp(a.birth_micros) }
+    if live.len() > MAX_ROWS { live.truncate(MAX_ROWS) }
+    others.retain { o => o.0.starts_with("$me/") && !live.any({ s => s.key == o.0 }) }
+    others.sort_by { a, b => b.1.cmp(a.1) }
+    let known = [k.clone() for k in waiting if others.any({ o => o.0 == k })]
+    if known.len() > MAX_ROWS { known.truncate(MAX_ROWS) }
+    let kept: Vec<str> = []
+    for o in others { if o.1 + HOLD_S >= at && kept.len() < MAX_ROWS && !kept.contains(o.0) { kept.push(o.0.clone()) } }
+    let sessions = [remote_json(s, share) for s in live]
+    // `status` and hosts together stay within what a peer takes.
+    for h in hosts { if sessions.len() < MAX_ROWS { sessions.push(h.clone()) } }
+    let p: Vec<(str, std.json.Value)> = [("member", js(d.identity.key)), ("sessions", jlist(sessions)), ("known", jstrs(known)), ("kept", jstrs(kept))]
+    if ended.len() > 0 { p.push(("ended", jlist(ended))) }
+    frame("presence", move p)
+}
+
+/// `f` with a `seq` later than any sent before.
+priv fn stamped(d: Daemon, f: str) -> str needs { World } {
+    let at = now_ms().to_u64()
+    let last = d.net.seq.load(.Acquire)
+    loop {
+        let next = if at > last { at } else { last + 1 }
+        let (was, ok) = d.net.seq.compare_exchange(last, next, .AcqRel, .Acquire)
+        if ok { return with(parse_json(f) ?? jnull(), "seq", jn(next.to_i64())).encode() }
+        last = was
+    }
+}
+
+/// The presence for a `hello`: the last built, else one built now.
+pub fn presence_now(d: Daemon) -> str needs { World } fails { Failed } {
+    let last = d.net.built.with { mut b => b.clone() }
+    if last is .None {
+        let f = build_presence(d)?.encode()
+        d.net.built.with { mut b => b = .Some(f.clone()) }
+        last = .Some(f)
+    }
+    stamped(d, last ?? "")
+}
+
+/// Sends this computer's presence when it changed, at most once a second, and each minute.
+pub fn presence_loop(d: Daemon) needs { World } {
+    let sent: u64 = 0
+    loop {
+        let woke = d.net.presence.recv_timeout(5_000_000_000)
+        if woke is .Err(.Closed) || d.is_stopping() { return }
+        if woke is .Ok(_) { sleep_ms(250) }
+        let online = d.state.with { mut s => s.peers.online.clone() }
+        if online.is_empty() { continue }
+        try {
+            let f = build_presence(d)?.encode()
+            let same = d.net.built.with { mut b =>
+                let same = b == .Some(f.clone())
+                b = .Some(f.clone())
+                same
+            }
+            let at = std.sync.wait_clock_ns()
+            if same && sent > 0 && at - sent < 60_000_000_000 { continue }
+            let text = stamped(d, f)
+            for k in online { let _ = send_to(d, k, text) }
+            sent = at
+        } catch { Failed { why } => log("presence: $why") }
+        sleep_ms(750)
+    }
+}
+
+/// Keeps a teammate's presence unless a later one is held; the first on a connection always counts,
+/// so a clock that was set back does not freeze it.
+pub fn put_presence(d: Daemon, m: Member, f: std.json.Value, first: bool) needs { World } fails { Failed } {
+    let ended = [e.clone() for e in list_of(f, "ended") if is_ended(e, m.short)]
+    let seq = int_of(f, "seq") ?? 0
+    let at = now()
+    let text = if ended.is_empty() { without(f, "ended").encode() } else { with(f, "ended", jlist(ended.clone())).encode() }
+    d.state.with { mut s =>
+        if s.latest.find_index({ l => l.member == m.key }) is .Some(i) {
+            if !first && seq <= s.latest[i].seq { return }
+            let _ = s.latest.try_remove(i)
+        }
+        s.latest.push(Latest { member: m.key.clone(), seq, seen_at: at, sessions: list_of(f, "sessions"), kept: list_of(f, "kept"), ended })
+        let _ = s.store.db.run("INSERT OR REPLACE INTO peers_sessions VALUES (?1, ?2, ?3, ?4)", [t(m.key), .Int(seq), t(text), .Int(at)])?
+    }
+}

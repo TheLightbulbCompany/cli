@@ -1,0 +1,105 @@
+/// A message that came from a teammate's computer: checked, stored and answered.
+/// Port of `receive` in `src/mail.rs` and of the envelope half of `src/net/mod.rs`.
+namespace lightbulb
+
+struct Answer { state: str, reason: Option<str> = .None, limit: Option<str> = .None, fresh: bool = false, release: bool = false }
+
+priv fn is_ulid(s: str) -> bool {
+    if s.len() != 26 || s.byte(0) > '7' { return false }
+    for i in 0..26 { if !"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(s[i..i + 1].upper()) { return false } }
+    true
+}
+priv fn is_address(a: str) -> bool { qualify("", a) == .Some(a.clone()) && a.contains("/") }
+priv fn no(reason: str) -> Answer { Answer { state: "refused", reason: .Some(reason.clone()) } }
+
+pub fn on_envelope(d: Daemon, peer: Member, f: std.json.Value) needs { World } fails { Failed } {
+    let id = text_of(f, "id")
+    let from = text_of(f, "from")
+    if !is_address(from) || member_of(from) != peer.short {
+        log("net: dropped envelope ${plain(id, 64)} from ${peer.short}: an envelope from outside its member's prefix")
+        return
+    }
+    let a = d.state.with { mut s => judge(d, mut s, peer, f)? }
+    let p: Vec<(str, std.json.Value)> = [("id", js(id)), ("state", js(a.state)), ("reason", jo(a.reason))]
+    if a.limit is .Some(l) { p.push(("limit", js(l))) }
+    log("net: envelope ${plain(id, 64)} from ${peer.short}: ${a.state}")
+    let _ = send_to(d, peer.key, frame("ack", move p).encode())
+    if !a.fresh { return }
+    if new_harness(text_of(f, "to")) is .Some(_) { worker_mail(d, id, a.state, peer.short) } else if a.release { release_mail(d, id) } else { stored(d, text_of(f, "to")) }
+}
+
+priv fn judge(d: Daemon, mut s: State, peer: Member, f: std.json.Value) -> Answer needs { World } fails { Failed } {
+    let (id, rid, kind, from, to, body) = (text_of(f, "id"), text_of(f, "request_id"), text_of(f, "kind"), text_of(f, "from"), text_of(f, "to"), text_of(f, "body"))
+    let (thread, reply_to, at, me) = (field(f, "thread"), field(f, "reply_to"), now(), d.identity.short.clone())
+    let store = s.store
+    // Over the message as it came, with fields a later version adds.
+    if field(f, "sig") is .Some(sig) && !verify(peer.key, f, sig) { return no("bad_request") }
+    let refs = checked_files([x.as_str() ?? "" for x in list_of(f, "files")], to, kind) ?? return no("unsupported")
+    let known = false
+    for k in KINDS { if k == kind { known = true } }
+    if !known || body.len() > MAX_TEXT || !is_word(rid, MAX_REQUEST_ID) || !is_ulid(id) || (thread is .Some(x) && !is_ulid(x)) || !get(f, "a2a").is_null() { return no("unsupported") }
+    let for_spark = is_spark(to) || (is_spark(from) && (kind == "result" || kind == "progress" || kind == "cancel"))
+    if kind != "message" && !s.config.network_workers && !for_spark { return no("unsupported") }
+    if !is_address(to) { return no("policy") }
+    if member_of(to) != me { return no("not_member") }
+    let fresh_worker = new_harness(to) is .Some(_)
+    if fresh_worker && kind != "assign" && kind != "cancel" { return no("no_worker") }
+    let seen = store.db.query("SELECT COALESCE(r.state, s.state) AS state, r.reason AS reason FROM seen_ids s LEFT JOIN messages m ON m.id = s.envelope_id LEFT JOIN receipts r ON r.from_key = m.from_key AND r.request_id = m.request_id WHERE s.sender = ?1 AND s.envelope_id = ?2", [t(peer.key), t(id)])?
+    if seen.len() > 0 { return Answer { state: seen.text(0, "state"), reason: seen.opt_text(0, "reason") } }
+    if store.sent_as(from, rid, body)? is .Some(old) {
+        if old.0 != to || !old.1 { return no("request_id_reused") }
+        // The same message under another id: where it is now.
+        let r = store.receipt(from, rid)? ?? fail Failed { why: "message without a receipt" }
+        return Answer { state: r.state.clone(), reason: r.reason.clone(), limit: r.limit.clone() }
+    }
+    let parent: Option<Message> = if reply_to is .Some(r) { store.message(r)? } else { .None }
+    let meta = meta_of(get(f, "meta"))
+    let why = check_kind(kind, meta, parent, from, to)
+    if why != "" { return no(why) }
+    if kind == "progress" && (char_count(body) > 500 || body == "") { return no("bad_request") }
+    // A session is told of a cancel only for what it was handed.
+    if kind == "cancel" && !fresh_worker {
+        let handed = false
+        if parent is .Some(p) && store.receipt(p.from_key, p.request_id)? is .Some(r) { handed = r.state == "stored" || r.state == "delivered" || r.state == "read" }
+        if !handed { return no("policy") }
+    }
+    // An answer to what this computer sent is at least one hop past it, whatever it says.
+    let floor = store.db.query("SELECT COALESCE(MAX(hops) + 1, 0) AS n FROM messages WHERE id IN (?1, ?2) AND origin = 'local'", [opt_text(reply_to), opt_text(thread)])?.int(0, "n")
+    let hops = int_of(f, "hops") ?? 0
+    let exempt = loop_exempt(store, kind, parent, from, to)?
+    if kind != "progress" && !(kind == "cancel" && exempt) && (hops >= MAX_HOPS || (hops < floor && !is_person(from))) { return Answer { limit: .Some("hops"), ..no("loop") } }
+    let recent = store.db.query("SELECT COUNT(*) AS n FROM messages WHERE to_key = ?1 AND origin = ?2 AND sent_at > ?3", [t(to), t("net:${peer.short}"), .Int(at - LOOP_WINDOW_S)])?.int(0, "n")
+    if recent >= LOOP_LIMIT && !exempt { return Answer { limit: .Some("rate"), ..no("loop") } }
+    if refs.len() > 0 && !may_take(d, s, peer.short, refs)? { return no("busy") }
+    // Taken out of the team: nothing here is ours to accept.
+    if s.roster.by_short(me) is .None { return no("not_member") }
+    let spark_ask = is_spark(to) && kind == "assign"
+    if spark_ask && store.session(to)? is .None { return no("no_worker") }
+    if spark_ask && int_of(meta, "deadline_at") is .Some(x) { meta = with(meta, "deadline_at", jn(std.num.min(x, at + s.config.workers_max_deadline_s))) }
+    let sig = field(f, "sig")
+    let m = Message {
+        id: id.clone(), request_id: rid.clone(), from_key: from.clone(), to_key: to.clone(), kind: kind.clone(), thread: .Some(thread.clone() ?? id.clone()), hops, origin: .Some("net:${peer.short}"), body: body.clone(),
+        sent_at: at, reply_to: reply_to.clone(), meta, signed_at: if sig is .Some(_) { int_of(f, "sent_at") } else { .None }, sig, files: [r.wire() for r in refs],
+    }
+    if fresh_worker {
+        let took = store.db.tx() {
+            let took = take_worker_mail(s, me, m, at)?
+            let state = match took { .Refused(_) => "", .Held => "held", .Taken => "stored" }
+            if state != "" { let _ = store.db.run("INSERT OR REPLACE INTO seen_ids (sender, envelope_id, state, seen_at) VALUES (?1, ?2, ?3, ?4)", [t(peer.key), t(id), t(state), .Int(at)])? }
+            took
+        }?
+        if took is .Refused(why) { return no(why) }
+        let state = if took is .Held { "held" } else { "stored" }
+        return Answer { state, fresh: true }
+    }
+    let held = spark_ask || refs.len() > 0
+    store.db.tx() {
+        if held {
+            // In no mailbox until its files are here.
+            store.put_message(m)?
+            let _ = store.advance(from, rid, "stored", .None, .None, at)?
+        } else { store.record(m, false)? }
+        let _ = store.db.run("INSERT OR REPLACE INTO seen_ids (sender, envelope_id, state, seen_at) VALUES (?1, ?2, 'stored', ?3)", [t(peer.key), t(id), .Int(at)])?
+    }?
+    Answer { state: "stored", fresh: true, release: held }
+}

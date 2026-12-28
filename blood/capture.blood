@@ -1,0 +1,261 @@
+/// What sessions did: tool calls, turns and tokens. Port of `src/capture.rs` and the `capture.*` and
+/// `sessions.*` ops; `search_turns` is in `memory_ops.blood`.
+namespace lightbulb
+
+const SUMMARY_MAX: u64 = 200
+pub const TURN_MAX: u64 = 4096
+pub const REFUSED: str = "[refused: "
+const TRANSCRIPT_MAX: u64 = 52_428_800
+
+const SECRETS: [(str, str); 7] = [
+    ("credential", "(?i)(api[_-]?key|secret|token|password)(?:[_-][a-z0-9]+)*\\s*[:=]\\s*\\S{8,}"),
+    ("private_key", "-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("aws_key", "AKIA[0-9A-Z]{16}"),
+    ("api_key", "sk-[A-Za-z0-9_-]{20,}"),
+    ("vendor_key", "\\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20})"),
+    ("url_credentials", "https?://[^\\s/]+:[^\\s@]+@"),
+    ("jwt", "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"),
+]
+
+/// The name of the secret pattern `text` matches; "" for none. Refuse, never scrub.
+pub fn secret_in(text: str) -> str fails { Failed } {
+    for p in SECRETS {
+        // ponytail: compiled per call; keep the matchers in `Daemon` if a profile ever shows it.
+        let m = regex.Matcher.compile(p.1, .{}) catch { regex.Refused { .. } => fail Failed { why: "a bad secret pattern" } }
+        if regex.is_match(m, text) { return p.0.clone() }
+    }
+    ""
+}
+
+pub fn hidden_folder(v: Vars, folder: str) -> bool needs { std.sys.Fs } {
+    for h in [v.home.clone(), resolved(v.home)] {
+        if h != "" && folder.starts_with("$h/") { return folder[h.len() + 1..].starts_with(".") }
+    }
+    false
+}
+
+/// A tool call in one line: what it ran or opened.
+pub fn summarize(tool: str, args: str) -> str fails { Failed } {
+    let v = parse_json(args) ?? jnull()
+    let text = tool.clone()
+    for k in ["command", "file_path", "filePath", "path", "pattern", "url", "query", "description"] {
+        let d = text_of(v, k)
+        if d != "" {
+            text = "$tool: ${std.text.join(d.split_whitespace(), " ")}"
+            break
+        }
+    }
+    let p = secret_in(text)?
+    if p == "" { take_chars(text, SUMMARY_MAX) } else { "$REFUSED$p]" }
+}
+
+pub fn Store.record_tool_call(s: Store, sid: str, b: std.json.Value, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    let tool = text_of(b, "tool")
+    s.db.run("INSERT INTO capture_tool_calls (session_id, seq, at, tool, summary, duration_ms, ok) SELECT ?1, COALESCE((SELECT MAX(seq) FROM capture_tool_calls WHERE session_id = ?1), 0) + 1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM capture_sessions WHERE id = ?1)", [
+        t(sid), .Int(at), t(tool), t(summarize(tool, text_of(b, "args"))?), opt_int(int_of(b, "duration_ms")), .Int(if bool_of(b, "ok") == .Some(false) { 0 } else { 1 }),
+    ])? == 1
+}
+
+pub fn Store.set_tokens(s: Store, sid: str, b: std.json.Value) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("UPDATE capture_sessions SET prompt_tokens = COALESCE(?2, prompt_tokens), completion_tokens = COALESCE(?3, completion_tokens) WHERE id = ?1", [
+        t(sid), opt_int(int_of(b, "prompt_tokens")), opt_int(int_of(b, "completion_tokens"))])?
+}
+
+/// The first 4 KB of `text`, at a character's end.
+pub fn cut_turn(text: str) -> str {
+    if text.len() <= TURN_MAX { return text.clone() }
+    let n = TURN_MAX
+    while !text.is_char_boundary(n) { n -= 1 }
+    text[..n].clone()
+}
+
+pub fn Store.record_turn(s: Store, sid: str, role: str, text: str, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    let cut = cut_turn(text)
+    let p = secret_in(cut)?
+    let stored = if p == "" { cut } else { "$REFUSED$p]" }
+    s.db.run("INSERT INTO capture_turns (session_id, seq, role, text, at) SELECT ?1, COALESCE((SELECT MAX(seq) FROM capture_turns WHERE session_id = ?1), 0) + 1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM capture_sessions WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM capture_turns WHERE session_id = ?1 AND role = ?2 AND text = ?3 AND seq = (SELECT MAX(seq) FROM capture_turns WHERE session_id = ?1))", [
+        t(sid), t(role), t(stored), .Int(at)])? == 1
+}
+
+const COLS: str = "id, harness, computer, repo, branch, started, ended, prompt_tokens, completion_tokens"
+
+priv fn captured(r: Rows, i: u64) -> std.json.Value {
+    obj([("id", js(r.text(i, "id"))), ("harness", js(r.text(i, "harness"))), ("computer", js(r.text(i, "computer"))), ("repo", jo(r.opt_text(i, "repo"))),
+        ("branch", jo(r.opt_text(i, "branch"))), ("started", jn(r.int(i, "started"))), ("ended", jon(r.opt_int(i, "ended"))),
+        ("prompt_tokens", jon(r.opt_int(i, "prompt_tokens"))), ("completion_tokens", jon(r.opt_int(i, "completion_tokens")))])
+}
+
+pub fn Store.captured_since(s: Store, after: i64) -> Vec<std.json.Value> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT $COLS FROM capture_sessions WHERE started > ?1 OR ended > ?1 ORDER BY started, id", [.Int(after)])?
+    [captured(r, i) for i in 0..r.len()]
+}
+
+/// The session `id` names, whole or by its start.
+priv fn Store.find_captured(s: Store, id: str) -> std.json.Value needs { Sqlite } fails { Nope, Failed } {
+    let like = "${id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+    let r = s.db.query("SELECT $COLS FROM capture_sessions WHERE id = ?1 OR id LIKE ?2 ESCAPE '\\' ORDER BY id = ?1 DESC LIMIT 2", [t(id), t(like)])?
+    if r.len() == 0 { fail nope("not_found") }
+    if r.len() > 1 && r.text(0, "id") != id { fail nope("ambiguous") }
+    captured(r, 0)
+}
+
+priv fn Store.tool_calls(s: Store, sid: str) -> std.json.Value needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT session_id, seq, at, tool, summary, duration_ms, ok FROM capture_tool_calls WHERE session_id = ?1 ORDER BY seq", [t(sid)])?
+    jlist([obj([("session_id", js(r.text(i, "session_id"))), ("seq", jn(r.int(i, "seq"))), ("at", jn(r.int(i, "at"))), ("tool", js(r.text(i, "tool"))),
+        ("summary", jo(r.opt_text(i, "summary"))), ("duration_ms", jon(r.opt_int(i, "duration_ms"))), ("ok", jb(r.int(i, "ok") != 0))]) for i in 0..r.len()])
+}
+
+priv fn Store.turns(s: Store, sid: str) -> std.json.Value needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT seq, role, text, at FROM capture_turns WHERE session_id = ?1 ORDER BY seq", [t(sid)])?
+    jlist([obj([("seq", jn(r.int(i, "seq"))), ("role", js(r.text(i, "role"))), ("text", js(r.text(i, "text"))), ("at", jn(r.int(i, "at")))]) for i in 0..r.len()])
+}
+
+pub fn Store.prune_turns(s: Store, at: i64, days: i64) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("DELETE FROM capture_turns WHERE at < ?1", [.Int(at - days * 86_400)])?
+}
+
+/// The last thing the assistant wrote in a transcript.
+pub fn last_assistant_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_file(path) { return .None }
+    let lines = tail_text(path).split("\n")
+    lines.reverse()
+    for line in lines {
+        let .Some(v) = parse_json(line) else { continue }
+        if text_of(v, "type") != "assistant" { continue }
+        let m = get(v, "message")
+        let text = text_of(m, "content")
+        if text == "" {
+            let parts: Vec<str> = []
+            for b in list_of(m, "content") { if field(b, "text") is .Some(x) { parts.push(x.clone()) } }
+            text = std.text.join(parts, "\n")
+        }
+        if text.trim() != "" { return .Some(text) }
+    }
+    .None
+}
+
+/// The tokens a transcript says it used, each reply counted once.
+pub fn transcript_tokens(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    if !is_file(path) { return .None }
+    let st = follow(path) catch { std.sys.IoError { .. } => return .None }
+    if st.len > TRANSCRIPT_MAX { return .None }
+    let by_reply: Map<str, (i64, i64)> = Map.new()
+    let n: u64 = 0
+    for line in (read_opt(path) ?? return .None).lines() {
+        n += 1
+        let .Some(v) = parse_json(line) else { continue }
+        let m = get(v, "message")
+        let u = get(m, "usage")
+        if text_of(v, "type") != "assistant" || !u.is_object() { continue }
+        by_reply.insert(field(m, "id") ?? "#$n", (int_of(u, "input_tokens") ?? 0, int_of(u, "output_tokens") ?? 0))
+    }
+    if by_reply.len() == 0 { return .None }
+    let a: i64 = 0
+    let b: i64 = 0
+    for x in by_reply.values() {
+        a += x.0
+        b += x.1
+    }
+    .Some((a, b))
+}
+
+/// The harness and conversation an op is about, as a captured session's id.
+priv fn sid_of(b: std.json.Value) -> str fails { Nope } {
+    let h = text_of(b, "harness")
+    let c = text_of(b, "conversation")
+    if h == "" || c == "" { fail nope("bad_request") }
+    "$h:$c"
+}
+
+priv fn start_capture(d: Daemon, s: State, sid: str, b: std.json.Value) -> bool needs { World } fails { Failed } {
+    let .Some(cwd) = field(b, "cwd") else { return false }
+    if folder_hidden(s.off, cwd) || hidden_folder(d.v, cwd) { return false }
+    let _ = s.store.db.run("INSERT INTO capture_sessions (id, harness, computer, repo, branch, started) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET ended = NULL, repo = ?4, branch = ?5", [
+        t(sid), t(text_of(b, "harness")), t(s.config.computer), opt_text(field(b, "repo")), opt_text(field(b, "branch")), .Int(now())])?
+    true
+}
+
+pub fn turns_on(d: Daemon) -> bool needs { World } {
+    let c: Option<Config> = try Config.load(d.v)
+    if c is .Some(x) { x.capture_turns } else { false }
+}
+
+pub fn capture_op(d: Daemon, who: Caller, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    if op.starts_with("capture.") {
+        if parse_n(d.v.get("LIGHTBULB_CONNECT_DEBUG_CAPTURE_DELAY_MS") ?? "") is .Some(ms) { sleep_ms(ms) }
+    } else if !who.is_person(d.v) { fail refusal("not_a_person") }
+    match op {
+        "capture.session_start" => {
+            let sid = sid_of(b)?
+            if field(b, "cwd") is .None { fail nope("bad_request") }
+            obj([("stored", jb(d.state.with { mut s => start_capture(d, s, sid, b)? }))])
+        }
+        "capture.tool_call" => {
+            let sid = sid_of(b)?
+            if field(b, "tool") is .None { fail nope("bad_request") }
+            obj([("stored", jb(d.state.with { mut s =>
+                s.store.record_tool_call(sid, b, now())? || (start_capture(d, s, sid, b)? && s.store.record_tool_call(sid, b, now())?)
+            }))])
+        }
+        "capture.turn" => {
+            let sid = sid_of(b)?
+            let role = field(b, "role") ?? fail nope("bad_request")
+            let text = field(b, "text") ?? fail nope("bad_request")
+            let on = turns_on(d)
+            let stored = on && d.state.with { mut s => s.store.record_turn(sid, role, text, now())? }
+            if stored { spawn(d, .Embed) }
+            obj([("stored", jb(stored))])
+        }
+        "capture.stop" => {
+            let sid = sid_of(b)?
+            let on = turns_on(d)
+            let nudge = d.state.with { mut s =>
+                let store = s.store
+                store.db.tx() {
+                    store.set_tokens(sid, b)?
+                    if on && field(b, "text") is .Some(text) { let _ = store.record_turn(sid, "assistant", text, now())? }
+                    if field(b, "key") is .Some(key) { store.nudge(sid, key, now())? } else { false }
+                }?
+            }
+            if on && field(b, "text") is .Some(_) { spawn(d, .Embed) }
+            obj([("nudge", jb(nudge))])
+        }
+        "capture.session_end" => {
+            let sid = sid_of(b)?
+            d.state.with { mut s =>
+                s.store.set_tokens(sid, b)?
+                let _ = s.store.db.run("UPDATE capture_sessions SET ended = ?2 WHERE id = ?1 AND ended IS NULL", [t(sid), .Int(now())])?
+            }
+            obj([])
+        }
+        "sessions.list" => obj([("sessions", jlist(d.state.with { mut s => s.store.captured_since(-1)? }))]),
+        "sessions.show" => d.state.with { mut s =>
+            let x = s.store.find_captured(text_of(b, "session"))?
+            let sid = text_of(x, "id")
+            obj([("session", x), ("tool_calls", s.store.tool_calls(sid)?), ("turns", s.store.turns(sid)?)])
+        },
+        "sessions.forget" => {
+            d.state.with { mut s =>
+                let x = s.store.find_captured(text_of(b, "session"))?
+                let sid = text_of(x, "id")
+                for q in ["DELETE FROM capture_turns WHERE session_id = ?1", "DELETE FROM capture_tool_calls WHERE session_id = ?1", "DELETE FROM capture_sessions WHERE id = ?1"] {
+                    let _ = s.store.db.run(q, [t(sid)])?
+                }
+            }
+            obj([])
+        }
+        "sessions.export" => d.state.with { mut s =>
+            let all: Vec<std.json.Value> = []
+            for x in s.store.captured_since(-1)? { all.push(with(x, "tool_calls", s.store.tool_calls(text_of(x, "id"))?)) }
+            obj([("sessions", jlist(move all))])
+        },
+        _ => fail nope("unknown_op"),
+    }
+}
+
+test "secrets are named, and ordinary text is not" {
+    assert secret_in("api_key = abcdefgh12")? == "credential" && secret_in("AKIAABCDEFGHIJKLMNOP")? == "aws_key"
+    assert secret_in("https://u:p@h")? == "url_credentials" && secret_in("the token is short")? == ""
+    assert summarize("Bash", "{\"command\":\"ls   -l\"}")? == "Bash: ls -l" && summarize("X", "")? == "X"
+    assert cut_turn("${std.text.repeat("a", 4095)}é").len() == 4095
+}

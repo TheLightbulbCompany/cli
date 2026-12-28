@@ -1,0 +1,548 @@
+/// The service: one process for a state folder, a socket server and its background jobs.
+/// Port of `src/daemon/mod.rs` and the serving half of `src/daemon/ipc.rs`.
+///
+/// Every connection and job runs on a runner task. All shared data is in `Daemon.state`, behind one
+/// lock that is held for short, never across a wait. `ring` wakes every waiting connection.
+namespace lightbulb
+
+/// Work for a runner task.
+pub linear enum Job { Conn(End), Pipes(u64), Deliver(str), Listing, Look, Housekeep, Embed, Net(i64), Dial(str), Part(i64), NetLoop, Presence, Dialogs, Fetch(str), Worker(Launch), Adopted(Worker), EndTree(u32, Vec<i32>) }
+
+/// A connection's bell, and the events it still has to be sent.
+pub linear struct Bell { id: u64, sig: std.sync.InboxSignal, subscribed: bool, events: Vec<str> }
+pub linear struct Bells { next: u64, all: Vec<Bell> }
+
+/// What a teammate's computer last said it runs; rows are JSON as they came.
+pub struct Latest { member: str, seq: i64, seen_at: i64, sessions: Vec<std.json.Value>, kept: Vec<std.json.Value>, ended: Vec<std.json.Value> }
+
+pub struct ListingCache {
+    rows: Option<Vec<Listed>> = .None
+    /// On the steady clock; `None` before the first read.
+    at: Option<u64> = .None
+    read_at: i64 = 0
+    dirty: bool = false
+    refreshing: bool = false
+    failing: bool = false
+    recorded: Option<u64> = .None
+}
+
+/// What `net.blood` keeps up to date; this is what a computer on its own says.
+pub struct Peers {
+    online: Vec<str> = []
+    /// Members with another protocol, and theirs.
+    outdated: Vec<(str, i64)> = []
+    port: Option<i64> = .None
+    lan: str = "off"
+    dropped: std.json.Value
+}
+
+pub struct State {
+    store: Store
+    roster: Roster
+    config: Config
+    off: Vec<str>
+    latest: Vec<Latest>
+    listing: ListingCache = .{}
+    /// Mailboxes whose first message is being pushed right now: nobody else may take from them.
+    pushing: Vec<str> = []
+    push_failed: Vec<str> = []
+    peers: Peers
+}
+
+pub struct Daemon {
+    v: Vars
+    identity: Identity
+    claude_home: str
+    state: std.sync.Mutex<State>
+    bells: std.sync.Mutex<Bells>
+    jobs: std.sync.Channel<Job>
+    /// Jobs given out and not finished: the server keeps a runner for each.
+    busy: std.sync.Atomic<u64>
+    main_bell: std.sync.Mutex<Vec<std.sync.InboxSignal>>
+    stopping: std.sync.Atomic<bool>
+    model: std.sync.Mutex<ModelSlot>
+    /// A pass that fills in vectors runs: one at a time.
+    embedding: std.sync.Atomic<bool>
+    net: Net
+    /// The pipes of a service on Windows.
+    pipes: Pipes
+    crew: std.sync.Mutex<Crew>
+    /// When to look for a newer release, on the steady clock; 0 at the start.
+    update_at: std.sync.Atomic<u64>
+}
+
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Wakes every connection that waits: mail came, a push ended or the service stops.
+pub fn ring(d: Daemon) { d.bells.with { mut b => for x in b.all { let _ = x.sig.signal() } } }
+priv fn ring_main(d: Daemon) { d.main_bell.with { mut v => for x in v { let _ = x.signal() } } }
+
+/// Sends an event to every connection that subscribed.
+pub fn emit(d: Daemon, event: std.json.Value) {
+    let line = event.encode()
+    d.bells.with { mut b =>
+        for i in 0..b.all.len() {
+            if b.all[i].subscribed {
+                b.all[i].events.push(line.clone())
+                let _ = b.all[i].sig.signal()
+            }
+        }
+    }
+}
+
+pub fn stop(d: Daemon) {
+    d.stopping.store(true, .Release)
+    ring(d)
+    ring_main(d)
+}
+pub fn Daemon.is_stopping(d: Daemon) -> bool { d.stopping.load(.Acquire) }
+
+/// Runs a job on another task.
+pub fn spawn(d: Daemon, move j: Job) needs { World } {
+    let _ = d.busy.fetch_add(1, .AcqRel)
+    match d.jobs.send(move j) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = d.busy.fetch_sub(1, .AcqRel)
+            match move e { .Full(j) | .Closed(j) => drop_job(move j) }
+        }
+    }
+    ring_main(d)
+}
+priv fn drop_job(move j: Job) needs { World } {
+    match move j { .Conn(fd) => fd.close(), .Net(conn) | .Part(conn) => hang_up(conn), .Pipes(_) | .Deliver(_) | .Listing | .Look | .Housekeep | .Embed | .Dial(_) | .NetLoop | .Presence | .Dialogs | .Fetch(_) | .Worker(_) | .Adopted(_) | .EndTree(_, _) => {} }
+}
+
+priv fn runner(d: Daemon) needs { World } {
+    loop {
+        let j = d.jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match move j {
+            .Conn(fd) => connection(d, move fd),
+            .Pipes(first) => pipe_pump(d, first),
+            .Deliver(to) => deliver(d, to),
+            .Listing => refresh_listing(d),
+            .Look => look(d),
+            .Housekeep => housekeeping(d),
+            .Embed => embed_missing(d),
+            .Net(conn) => incoming(d, conn),
+            .Part(conn) => part(conn),
+            .Dial(key) => dial_member(d, key),
+            .NetLoop => net_loop(d),
+            .Presence => presence_loop(d),
+            .Dialogs => show_dialogs(d),
+            .Fetch(id) => fetch_mail(d, id),
+            .Worker(l) => run_worker(d, l),
+            .Adopted(w) => watch_adopted(d, w),
+            .EndTree(pid, below) => end_tree(d, pid, below),
+        }
+        let _ = d.busy.fetch_sub(1, .AcqRel)
+    }
+}
+
+/// One client: its socket, what it sent so far and its bell.
+pub linear struct Peer {
+    fd: End
+    slot: std.sync.IoSlot
+    io: std.sync.WaitSource
+    bell: std.sync.WaitSource
+    id: u64
+    rx: std.bytes.Bytes
+    /// Its process.
+    who: Caller
+    /// It said nothing more will come.
+    eof: bool
+}
+
+/// Waits for the bell, or for the peer to send or hang up when `io`; false once `until` passes.
+pub fn Peer.wait(mut p: Peer, d: Daemon, io: bool, until: Option<u64>) -> bool needs { World } fails { Failed } {
+    let io = io
+    if p.fd is .Pipe(at) {
+        if io && pipe_ready(d, at) {
+            p.read(d)?
+            return true
+        }
+        io = false
+    }
+    let got = try { if io { std.sync.wait_any(mut p.slot, [p.bell, p.io], until)? } else { std.sync.wait_any(mut p.slot, [p.bell], until)? } } catch {
+        std.sys.IoError { .. } => fail Failed { why: "wait" },
+        std.tasks.Cancelled { .. } => fail Failed { why: "cancelled" },
+    }
+    if got is .Some(i) && i == 1 { p.read(d)? }
+    got is .Some(_)
+}
+priv fn Peer.read(mut p: Peer, d: Daemon) needs { World } fails { Failed } {
+    let n = match p.fd {
+        .Sock(fd) => std.sys.Net.recv_upto(fd, mut p.rx, 65_536) catch { std.sys.IoError { .. } => 0 },
+        .Pipe(at) => if std.os.target() is .Windows { pipe_take(d, at, mut p.rx) } else { 0 },
+    }
+    if n == 0 { p.eof = true }
+}
+/// Whether the client went away; one that already sent its next request is still there.
+pub fn Peer.hung_up(mut p: Peer, d: Daemon) -> bool needs { World } fails { Failed } {
+    if p.rx.len() > 0 { return false }
+    let there = match p.fd {
+        // A time already past would not look at the socket at all.
+        .Sock(_) => (std.sync.wait_any(mut p.slot, [p.io], .Some(std.sync.wait_clock_ns() + 1_000_000)) catch { _ => fail Failed { why: "wait" } }) is .Some(_),
+        .Pipe(at) => pipe_ready(d, at),
+    }
+    if there { p.read(d)? }
+    p.eof
+}
+
+/// Ends the service's side of a connection.
+priv fn hang(d: Daemon, move fd: End) needs { World } {
+    match move fd {
+        .Sock(fd) => std.sys.Net.close_quiet(move fd),
+        .Pipe(at) => if std.os.target() is .Windows { pipe_over(d, at) },
+    }
+}
+fn connection(d: Daemon, move fd: End) needs { World } {
+    let slot = std.sync.IoSlot.new()
+    let bell = slot.inbox()
+    // A pipe has no source of its own: its news come with the bell.
+    let io = bell
+    if fd is .Sock(s) {
+        io = slot.io(s.borrow(), std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => {
+                close_slot(move slot)
+                hang(d, move fd)
+                return
+            }
+        }
+    }
+    let id: u64 = 0
+    if slot.inbox_signal(bell) is .Some(sig) {
+        id = d.bells.with { mut b =>
+            b.next += 1
+            b.all.push(Bell { id: b.next, sig: sig.share(), subscribed: false, events: [] })
+            b.next
+        }
+        sig.release()
+    }
+    let who = Caller { pid: pid_behind(d, fd, id) }
+    let p = Peer { fd: move fd, slot: move slot, io, bell, id, rx: std.bytes.Bytes.new(), who, eof: false }
+    try { talk(d, mut p)? } catch { Failed { .. } => {}, std.sys.IoError { .. } => {} }
+    let gone: Option<Bell> = d.bells.with { mut b =>
+        if b.all.find_index({ x => x.id == id }) is .Some(i) { b.all.try_remove(i) } else { .None }
+    }
+    if move gone is .Some(b) {
+        let Bell { sig, .. } = move b
+        sig.release()
+    }
+    let Peer { fd, slot, .. } = move p
+    close_slot(move slot)
+    hang(d, move fd)
+}
+
+/// The process at the other end; on Windows its pipe also starts to be read.
+priv fn pid_behind(d: Daemon, fd: End, bell: u64) -> Option<u32> needs { World } {
+    match fd {
+        .Sock(s) => peer_pid(s),
+        .Pipe(at) => if std.os.target() is .Windows { pipe_begin(d, at, bell) catch { _ => .None } } else { .None },
+    }
+}
+
+pub fn close_slot(move s: std.sync.IoSlot) needs { std.sys.Poll } { s.close() catch { std.sys.IoError { .. } => {} } }
+
+/// Answers each line with a line, and passes events on, until either side is done.
+priv fn talk(d: Daemon, mut p: Peer) needs { World } fails { Failed, std.sys.IoError } {
+    loop {
+        let line = p.next_line()
+        if line is .Some(l) {
+            let r = answer(d, mut p, l)
+            p.fd.send("${r.encode()}\n")?
+            continue
+        }
+        let events: Vec<str> = d.bells.with { mut b =>
+            let out: Vec<str> = []
+            if b.all.find_index({ x => x.id == p.id }) is .Some(i) {
+                out = b.all[i].events.clone()
+                b.all[i].events.clear()
+                if d.is_stopping() && b.all[i].subscribed { out.push("{\"event\":\"shutdown\"}") }
+            }
+            out
+        }
+        for e in events { p.fd.send("$e\n")? }
+        if d.is_stopping() || p.eof { return }
+        let _ = p.wait(d, true, .None)?
+    }
+}
+
+/// The next whole line that came; the last one may end with the connection.
+priv fn Peer.next_line(mut p: Peer) -> Option<str> {
+    let n = p.rx.len()
+    let at: u64 = n
+    for i in 0..n {
+        if p.rx.byte(i) == '\n' {
+            at = i
+            break
+        }
+    }
+    if at == n && !(p.eof && n > 0) { return .None }
+    // What is no text is no request either.
+    let line = p.rx.to_str_range(0, at) catch { _ => "" }
+    p.rx.consume(if at < n { at + 1 } else { n })
+    .Some(line)
+}
+
+/// The system's answer to one request line.
+priv fn answer(d: Daemon, mut p: Peer, line: str) -> std.json.Value needs { World } {
+    let v = parse_json(line) ?? jnull()
+    let id = int_of(v, "id") ?? 0
+    try {
+        if int_of(v, "id") is .None { fail nope("bad_request") }
+        let op = field(v, "op") ?? fail nope("bad_request")
+        let body = match op {
+            "subscribe" => {
+                d.bells.with { mut b => for i in 0..b.all.len() { if b.all[i].id == p.id { b.all[i].subscribed = true } } }
+                obj([])
+            }
+            "inbox" => inbox(d, mut p, v)?,
+            _ => run_op(d, p.who, op, v)?,
+        }
+        with(with(body, "id", jn(id)), "ok", jb(true))
+    } catch {
+        Nope { code, more } => with(with(with(more, "error", js(code)), "id", jn(id)), "ok", jb(false)),
+        Failed { why } => {
+            log("${text_of(v, "op")}: $why")
+            obj([("error", js("internal")), ("id", jn(id)), ("ok", jb(false))])
+        }
+    }
+}
+
+/// A request that is not done: its error code and what else to say.
+pub struct Nope { code: str, more: std.json.Value }
+pub fn nope(code: str) -> Nope { Nope { code: code.clone(), more: obj([]) } }
+pub fn refusal(reason: str) -> Nope { Nope { code: "bad_request", more: obj([("reason", js(reason))]) } }
+
+/// How often it looks at what runs, and every how many looks it cleans up.
+const LOOK_NS: u64 = 5_000_000_000
+const LOOKS: u64 = 12
+
+/// Serves until `stop`, a stop signal or a broken listener.
+priv fn serve(d: Daemon, listener: End, team: std.os.Fd, sock: str) needs { Cli, std.sys.Signals } {
+    let slot = std.sync.IoSlot.new()
+    defer close_slot(move slot)
+    let bell = slot.inbox()
+    // Pipes come to a task of their own.
+    let coming = bell
+    match listener {
+        .Sock(l) => coming = slot.io(l.borrow(), std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return },
+        .Pipe(first) => spawn(d, .Pipes(first)),
+    }
+    let .Some(sig) = slot.inbox_signal(bell) else { return }
+    defer sig.release()
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
+    let calling = slot.io(team.borrow(), std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return }
+    let sources: Vec<std.sync.WaitSource> = [bell, coming, calling]
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        let s = slot.io(fd, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return }
+        sources.push(s)
+    }
+    d.main_bell.with { mut b => b.push(sig.share()) }
+    spawn(d, .Housekeep)
+    spawn(d, .NetLoop)
+    spawn(d, .Presence)
+    resume_mail(d)
+    (try reap_workers(d)).unwrap_or(())
+    (try reraise(d)).unwrap_or(())
+    let next = std.sync.wait_clock_ns() + LOOK_NS
+    let looks: u64 = 0
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            while tasks.len() < d.busy.load(.Acquire) { tasks.push_linear(fork { runner(d) }) }
+            // Windows' signals (Ctrl-C) wake nothing: they are looked for twice a second.
+            let win = std.os.target() is .Windows
+            let w = std.sync.wait_any(mut slot, sources, .Some(if win { std.num.min(next, std.sync.wait_clock_ns() + 500_000_000) } else { next })) catch { _ => break }
+            if win && (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) { break }
+            if d.is_stopping() || w == .Some(3) { break }
+            if w == .Some(1) && listener is .Sock(l) {
+                let fd = std.sys.Unix.accept(l) catch {
+                    std.sys.IoError { kind, .. } => {
+                        log("accept: ${io_text(kind)}")
+                        continue
+                    }
+                }
+                spawn(d, .Conn(.Sock(move fd)))
+            }
+            if w == .Some(2) {
+                if next_call(team) is .Some(conn) { spawn(d, .Net(conn)) } else { break }
+            }
+            if std.sync.wait_clock_ns() >= next {
+                next = std.sync.wait_clock_ns() + LOOK_NS
+                looks += 1
+                spawn(d, if looks % LOOKS == 0 { .Housekeep } else { .Look })
+            }
+        }
+        let _ = remove_file(sock)
+        stop(d)
+        cut_links(d)
+        // A client gets 2 seconds to be answered.
+        let end = std.sync.wait_clock_ns() + 2_000_000_000
+        while d.busy.load(.Acquire) > 0 && std.sync.wait_clock_ns() < end { sleep_ms(2) }
+        if d.busy.load(.Acquire) > 0 { std.sys.Process.exit(0) }
+        d.jobs.close()
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn closed(move d: Daemon) needs { World } {
+    let Daemon { state, bells, jobs, main_bell, model, net, crew, pipes, .. } = move d
+    let _ = crew.into_inner()
+    pipes.close()
+    close_net(move net)
+    let _ = model.into_inner()
+    let all = main_bell.into_inner()
+    for x in move all { x.release() }
+    let s = state.into_inner()
+    s.store.db.close()
+    let Bells { all, .. } = bells.into_inner()
+    for x in move all {
+        let Bell { sig, .. } = move x
+        sig.release()
+    }
+    jobs.close_drain() { move j => drop_job(move j) }
+}
+
+pub const KEY_MISMATCH: str = "identity.key does not match this computer's team record. Run lightbulb leave, then join again with a new invite."
+
+priv fn mismatched(me: str, r: Roster) -> bool {
+    if r.has(me) { return false }
+    for e in r.log { if e.1.signer == me || text_of(e.1.body, "member") == me { return false } }
+    true
+}
+
+/// Whether the state folder's key is not the one its team record knows.
+pub fn key_mismatch(dir: str) -> bool needs { World } fails { Failed } {
+    if !is_there("$dir/state.db") { return false }
+    let s = Store.open("$dir/state.db")?
+    let e = s.entries()?
+    s.db.close()
+    if e.is_empty() { return false }
+    if !has_identity(dir)? { return true }
+    let me = load_identity(dir)?
+    mismatched(me.key, replay(e))
+}
+
+pub fn user_name(v: Vars) -> str { v.some("USER") ?? (if std.os.target() is .Windows { v.some("USERNAME") } else { Option<str>.None }) ?? "me" }
+
+/// The first entry of a computer on its own.
+pub fn solo_genesis(v: Vars, me: Identity, computer: str, at: i64) -> Entry {
+    let name = user_name(v)
+    signed_entry(me, [], "admit", obj([("member", js(me.key)), ("name", js(name)), ("computer", js(computer)), ("role", js("founder")),
+        ("ticket_id", js("")), ("team_name", js(name))]), at)
+}
+
+/// The state folder's data, with this computer on its own when it has no team.
+priv fn boot(v: Vars, move config: Config) -> (Identity, State) needs { World } fails { Failed } {
+    let me = load_identity(v.dir)?
+    let store = Store.open("${v.dir}/state.db")?
+    let at = now()
+    if store.entries()?.is_empty() { let _ = store.accept(solo_genesis(v, me, config.computer, at), at)? }
+    let roster = replay(store.entries()?)
+    if mismatched(me.key, roster) { fail Failed { why: KEY_MISMATCH } }
+    if !roster.has(me.key) {
+        // Taken out while the service was down.
+        store.refuse_outbox("not_member", at)?
+        store.clear_roster()?
+        let _ = store.accept(solo_genesis(v, me, config.computer, if at > roster.created_at { at } else { roster.created_at + 1 }), at)?
+        roster = replay(store.entries()?)
+    }
+    store.sync_team_row(.{}, roster)?
+    let latest: Vec<Latest> = []
+    for p in store.peers_presence()? {
+        let .Some(f) = parse_json(p.1) else { continue }
+        latest.push(Latest { member: p.0.clone(), seq: int_of(f, "seq") ?? 0, seen_at: p.2, sessions: list_of(f, "sessions"), kept: list_of(f, "kept"), ended: list_of(f, "ended") })
+    }
+    let off = config.folders_off.clone()
+    (me, State { store, roster, config, off, latest, peers: Peers { dropped: obj([]) } })
+}
+
+/// Waits for the lock file and writes our process in it, or where `lock_holder` reads it. One started
+/// directly on Windows (`within`) gives up after 3 s.
+priv fn take_lock(dir: str, within: bool) -> std.os.Fd needs { World } fails { std.sys.IoError } {
+    let fd = open_mode("$dir/daemon.lock", 0, 420)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if within {
+        let tries: u64 = 0
+        while (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+            if tries >= 30 { fail std.sys.io_of(std.os.EAGAIN, dir) }
+            tries += 1
+            sleep_ms(100)
+        }
+    } else { std.sys.Fs.lock(fd, .Exclusive)? }
+    if std.os.target() is .Windows {
+        write_mode("$dir/$HOLDER", "${my_pid()}\n", 384)?
+        return fd
+    }
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.write_all(fd, "${my_pid()}\n")?
+    fd
+}
+
+/// Holds `daemon.lock` while the service runs, so there is one per state folder.
+pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
+    let win = std.os.target() is .Windows
+    let was = if win { win_file_id(self_exe()?) } else { "" }
+    let lock = take_lock(v.dir, win && v.has(DIRECT)) catch { std.sys.IoError { kind, .. } => {
+        fail Failed { why: if kind is .WouldBlock { "another background service runs" } else { io_text(kind) } }
+    } }
+    let exe = (try self_exe()).unwrap_or("")
+    if win && win_file_id(exe) != was {
+        // An update put a new program there while we waited: it runs in our place, as our child, which
+        // what watches us (`lightbulbw`) watches too.
+        std.sys.Fs.close_quiet(move lock)
+        let code = run_here(exe, ["daemon"])?
+        std.sys.Process.exit(code)
+        return
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    // At once on Windows: it names a pipe that is gone, and anyone may make one of that name by now.
+    if win { let _ = remove_file(v.sock()) }
+    let config = Config.load(v)?
+    let b = boot(v, move config)?
+    let sock = v.sock()
+    let _ = remove_file(sock)
+    let calls = Iroh.events()
+    if calls < 0 { fail Failed { why: "no socket for teammates' calls" } }
+    let team = handed(calls)?
+    defer std.sys.Net.close_quiet(move team)
+    let pipes = no_pipes()
+    let l = local_listen(pipes, sock) catch { Failed { why } => {
+        pipes.close()
+        fail Failed { why }
+    } }
+    defer l.close()
+    let (identity, state) = move b
+    let d = Daemon {
+        claude_home: v.some("LIGHTBULB_CONNECT_CLAUDE_HOME") ?? v.home.clone(), v: v.clone(), identity,
+        state: std.sync.Mutex.new(state), bells: std.sync.Mutex.new(Bells { next: 0, all: [] }), jobs: std.sync.Channel.unbounded(),
+        busy: std.sync.Atomic.new(0), main_bell: std.sync.Mutex.new([]), stopping: std.sync.Atomic.new(false),
+        model: std.sync.Mutex.new(.Untried), embedding: std.sync.Atomic.new(false), net: new_net(), pipes: move pipes, crew: std.sync.Mutex.new(.{}), update_at: std.sync.Atomic.new(0),
+    }
+    defer closed(move d)
+    open_net(d)?
+    // Before anyone is answered: who hears us may look for it at once.
+    publish_here(d)
+    serve(d, l, team, sock)
+}
+
+/// Ends the rows of what no longer runs, though nobody asks. `beacon.blood` also tells the others.
+priv fn look(d: Daemon) needs { World } {
+    try { let _ = live_sessions(d)? } catch { Failed { why } => log("sessions: $why") }
+}
+
+/// Once a minute, from the start: a newer release is looked for when due, old turns go, once the mail is read its text goes, what waited too long expires.
+priv fn housekeeping(d: Daemon) needs { World } {
+    try {
+        let days = Config.load(d.v)?.capture_turns_days
+        d.state.with { mut s =>
+            s.store.prune_turns(now(), days)?
+        }
+    } catch { Failed { why } => log("housekeeping: $why") }
+    sweep_files(d)
+    embed_missing(d)
+    auto_update(d)
+}

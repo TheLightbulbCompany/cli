@@ -1,0 +1,124 @@
+/// The Mac's own calls: processes, the user, the computer's name. Port of `src/os/unix.rs` and
+/// `src/os/macos.rs`. Linux needs `process` from /proc before it can run; Windows' half is in the
+/// `win*.blood` files, which this calls.
+namespace lightbulb
+
+shareable extern service Os {
+    fn getpid() -> i32 = "getpid";
+    fn getuid() -> u32 = "getuid";
+    fn raw_kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn killpg(pid: i32, sig: i32) -> i32 = "killpg";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+    fn getpwuid(uid: u32) -> u64 = "getpwuid";
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut buf: [u8], size: i32) -> i32 = "proc_pidinfo";
+    fn proc_pidpath(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath";
+    fn gethostname(@ptr mut buf: [u8], n: u64) -> i32 = "gethostname";
+    fn copy_from(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn text_len(s: u64) -> u64 = "strlen";
+    fn setxattr(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: u64, at: u32, options: i32) -> i32 = "setxattr";
+}
+
+const SHORT_BSD_INFO: i32 = 13
+const SHORT_BSD_SIZE: u64 = 64
+const BSD_INFO: i32 = 3
+const BSD_SIZE: u64 = 136
+const PATH_MAX: u64 = 4096
+/// `pw_dir` in macOS's `struct passwd`.
+const PW_DIR: u64 = 48
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+
+pub struct Process {
+    pid: u32
+    birth_micros: u64
+    executable: str
+}
+
+priv struct ProcInfo { ppid: u32, birth: u64 }
+
+/// `pid`'s parent and birth, for any user's process; the birth reads 0 for another user's.
+priv fn info(pid: u32) -> ProcInfo needs { Os, Win } fails { Failed } {
+    let id = pid.to_i32()
+    let short: Vec<u8> = Vec.filled(SHORT_BSD_SIZE, 0)
+    let n = Os.proc_pidinfo(id, SHORT_BSD_INFO, 0, mut short, SHORT_BSD_SIZE.to_i32())
+    if n != SHORT_BSD_SIZE.to_i32() { fail Failed { why: "no process $pid" } }
+    let full: Vec<u8> = Vec.filled(BSD_SIZE, 0)
+    let m = Os.proc_pidinfo(id, BSD_INFO, 0, mut full, BSD_SIZE.to_i32())
+    let birth: u64 = if m == BSD_SIZE.to_i32() {
+        std.bytes.load_u64_le(full, 120) * 1_000_000 + std.bytes.load_u64_le(full, 128)
+    } else { 0 }
+    ProcInfo { ppid: std.bytes.load_u32_le(short, 4), birth }
+}
+
+pub fn process(pid: u32) -> Process needs { Os, Win } fails { Failed } {
+    if std.os.target() is .Windows { return win_process(pid)? }
+    let i = info(pid)?
+    let path: Vec<u8> = Vec.filled(PATH_MAX, 0)
+    let len = Os.proc_pidpath(pid.to_i32(), mut path, PATH_MAX.to_u32())
+    if len <= 0 { fail Failed { why: "no executable path for $pid" } }
+    Process { pid, birth_micros: i.birth, executable: std.text.from_utf8_lossy(path.view_of()[0..len.to_u64()]) }
+}
+
+/// What started `child`; pid 0 on Windows when there is none to name.
+pub fn parent(child: Process) -> Process needs { Os, Win } fails { Failed } {
+    if std.os.target() is .Windows { return win_parent(child)? }
+    process(info(child.pid)?.ppid)?
+}
+
+pub fn started_ms(pid: u32) -> Option<u64> needs { Os, Win } {
+    if std.os.target() is .Windows { return win_started_ms(pid) }
+    let i = info(pid) catch { Failed { .. } => return .None }
+    .Some(i.birth / 1000)
+}
+
+pub fn my_pid() -> u32 needs { Os, Win } { if std.os.target() is .Windows { Win.my_pid() } else { Os.getpid().to_u32() } }
+
+pub fn exists(pid: u32) -> bool needs { Os, Win } {
+    if std.os.target() is .Windows { return win_started_ms(pid) is .Some(_) }
+    Os.raw_kill(pid.to_i32(), 0) == 0
+}
+
+/// Whether `pid` is still the process born at `birth`.
+pub fn is_alive(pid: u32, birth: u64) -> bool needs { Os, Win } {
+    if std.os.target() is .Windows { return (try win_process(pid)).ok().map_or(false, { move p => p.birth_micros == birth }) }
+    let i = info(pid) catch { Failed { .. } => return false }
+    i.birth == birth
+}
+
+/// The home folder of the user's account, whatever `$HOME` says.
+pub fn passwd_home() -> Option<str> needs { Os, Win } {
+    if std.os.target() is .Windows { return win_home() }
+    let pw = Os.getpwuid(Os.getuid())
+    if pw == 0 { return .None }
+    let p: Vec<u8> = Vec.filled(8, 0)
+    let _ = Os.copy_from(mut p, pw + PW_DIR, 8)
+    let at = std.bytes.load_u64_le(p, 0)
+    if at == 0 { return .None }
+    let b: Vec<u8> = Vec.filled(Os.text_len(at), 0)
+    let n = b.len()
+    if n > 0 { let _ = Os.copy_from(mut b, at, n) }
+    .Some(std.text.from_utf8_lossy(b))
+}
+
+/// The computer's short name.
+pub fn hostname() -> str needs { Os, Win } {
+    if std.os.target() is .Windows { return short_host(win_hostname()) }
+    let b: Vec<u8> = Vec.filled(256, 0)
+    if Os.gethostname(mut b, 256) != 0 { return "" }
+    let n: u64 = 0
+    while n < 256 && b[n] != 0 { n += 1 }
+    short_host(std.text.from_utf8_lossy(b.view_of()[0..n]))
+}
+priv fn short_host(all: str) -> str {
+    let short = all.split(".")[0].clone()
+    take_chars(short.trim(), 64)
+}
+
+test "this test runner has a readable parent" {
+    provide { Os, Win } {
+        let me = process(my_pid())?
+        assert me.birth_micros > 0 && me.executable.starts_with("/")
+        assert parent(me)?.pid > 0 && is_alive(me.pid, me.birth_micros) && !is_alive(me.pid, 5)
+        assert (passwd_home() ?? "").starts_with("/")
+    }
+}

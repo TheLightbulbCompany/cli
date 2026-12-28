@@ -1,0 +1,367 @@
+/// What waits for the person's answer, and the system dialogs that ask for it. Port of
+/// `src/holds.rs` and `src/dialog.rs`. `workers.blood` starts the worker a hold allows.
+namespace lightbulb
+
+const PERMISSION_S: i64 = 600
+
+/// Dialogs and what else the network keeps in memory only.
+pub struct Asks {
+    /// Each dialog still to be shown: its id, text and buttons.
+    waiting: Vec<(str, str, Vec<str>)> = []
+    /// The one on screen, "" for none, and whether it is to go.
+    showing: str = ""
+    withdrawn: bool = false
+    running: bool = false
+    /// Answers a task waits for (`ask_person`), by dialog; `None` inside until there is one.
+    awaited: Vec<(str, Option<Option<str>>)> = []
+    /// Where each answered hold was answered.
+    answered_in: Vec<(str, str)> = []
+    /// The links agents asked for: link, agent.
+    invites: Vec<(str, str)> = []
+    told: Vec<(str, str, str)> = []
+    codes: Vec<Code> = []
+    joining: bool = false
+}
+
+// ---- dialogs ------------------------------------------------------------------------------------
+
+/// Puts a dialog in line; `first`: before the others.
+pub fn ask_dialog(d: Daemon, id: str, text: str, buttons: Vec<str>, first: bool) needs { World } {
+    let start = d.net.asks.with { mut a =>
+        let x = (id.clone(), text.clone(), buttons.clone())
+        if first {
+            let rest = a.waiting.clone()
+            a.waiting = [x]
+            a.waiting.append_move(rest)
+        } else { a.waiting.push(x) }
+        let start = !a.running
+        a.running = true
+        start
+    }
+    if start { spawn(d, .Dialogs) }
+}
+priv fn withdraw(d: Daemon, id: str) {
+    d.net.asks.with { mut a =>
+        a.waiting.retain { x => x.0 != id }
+        if a.showing == id { a.withdrawn = true }
+    }
+}
+priv fn is_pending(d: Daemon, id: str) -> bool { d.net.asks.with { mut a => a.showing == id || a.waiting.any({ x => x.0 == id }) } }
+
+/// Shows one dialog after another and acts on each answer.
+pub fn show_dialogs(d: Daemon) needs { World } {
+    loop {
+        let next: Option<(str, str, Vec<str>)> = d.net.asks.with { mut a =>
+            let x = a.waiting.try_remove(0)
+            a.withdrawn = false
+            a.showing = if x is .Some(y) { y.0.clone() } else { "" }
+            if x is .None { a.running = false }
+            x
+        }
+        let .Some(n) = next else { return }
+        // Set by a test: an answer with no window; "" for none.
+        let said: Option<str> = if d.v.get("LIGHTBULB_CONNECT_DIALOG") is .Some(k) { if k == "" { .None } else { .Some(k) } } else { show_one(d, n.0, n.1, n.2) }
+        let keep = d.net.asks.with { mut a =>
+            let keep = !a.withdrawn
+            a.showing = ""
+            keep
+        }
+        if d.is_stopping() { return }
+        if keep { answered(d, n.0, said) }
+    }
+}
+priv fn show_one(d: Daemon, id: str, text: str, buttons: Vec<str>) -> Option<str> needs { World } {
+    let items = std.text.join(["item ${i + 3} of argv" for i in 0..buttons.len()], ", ")
+    let args: Vec<str> = ["-e", "on run argv", "-e", "display dialog (item 2 of argv) with title (item 1 of argv) buttons {$items} default button 1 giving up after 600", "-e", "end run", "--", "Lightbulb", text.clone()]
+    args.append_cloned(buttons)
+    let program = "/usr/bin/osascript"
+    if std.os.target() is .Windows {
+        program = (try self_exe()).unwrap_or("")
+        args = ["ask-person", "--", "Lightbulb", text.clone()]
+        args.append_cloned(buttons)
+    }
+    let child = std.sys.spawn_io(command(d.v.some("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT") ?? program, args, 0), .{ stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => {
+            log("dialog $id: no answer: ${io_text(kind)}")
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        if d.is_stopping() || d.net.asks.with({ mut a => a.withdrawn }) {
+            child.abort()
+            return .None
+        }
+        match try child.read_stdout_within(mut out, 200_000_000) {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => if !(e.kind is .TimedOut) { break },
+        }
+    }
+    let ok = child.close_exit() catch { std.sys.IoError { .. } => return .None }
+    if !(ok is .Code(0)) {
+        log("dialog $id: no answer")
+        return .None
+    }
+    answer_of((try out.to_str()).unwrap_or(""))
+}
+priv fn answer_of(out: str) -> Option<str> {
+    if out.contains("gave up:true") { return .None }
+    let p = split_once(out, "button returned:") ?? return .None
+    let b = p.1.replace("\n", ",").split(",")[0].trim().clone()
+    if b == "" { .None } else { .Some(b) }
+}
+priv fn answered(d: Daemon, id: str, said: Option<str>) needs { World } {
+    let waited = d.net.asks.with { mut a =>
+        for i in 0..a.awaited.len() {
+            if a.awaited[i].0 == id {
+                a.awaited[i].1 = .Some(said.clone())
+                return true
+            }
+        }
+        false
+    }
+    if waited { return }
+    let .Some(b) = said else { return }
+    if without_start(id, "AR:") is .Some(key) {
+        if b == "Remove" {
+            let done: Option<std.json.Value> = try remove_teammate(d, key)
+            if done is .None { log("team.remove: not done") }
+        }
+    } else if hold_number(id) is .Some(n) {
+        let r: Option<std.json.Value> = try answer_here(d, n, b == "Allow" || b == "Always allow", if b == "Always allow" { "always" } else { "once" }, "local", "dialog")
+        let .Some(done) = r else {
+            log("hold $id: not answered")
+            return
+        }
+        if b == "Stop worker" { stop_requested(d, text_of(done, "target")) }
+    }
+}
+/// The button the person pressed in dialog `id`; `None` with no answer.
+pub fn ask_person(d: Daemon, id: str, text: str, buttons: Vec<str>) -> Option<str> needs { World } {
+    d.net.asks.with { mut a => a.awaited.push((id.clone(), .None)) }
+    ask_dialog(d, id, text, buttons, true)
+    let said: Option<str> = .None
+    for _ in 0..12_200 {
+        let got = d.net.asks.with { mut a => if a.awaited.find({ x => x.0 == id }) is .Some(x) { x.1.clone() } else { Option.None } }
+        if got is .Some(x) {
+            said = x
+            break
+        }
+        if d.is_stopping() { break }
+        sleep_ms(50)
+    }
+    withdraw(d, id)
+    d.net.asks.with { mut a => a.awaited.retain { x => x.0 != id } }
+    said
+}
+/// Whether the person lets agent `by` have an invite: the link is the grant.
+pub fn invite_confirmed(d: Daemon, by: str) -> bool needs { World } fails { Failed } {
+    if d.net.asks.with({ mut a => a.awaited.any({ x => x.0 == "IC" }) }) { return false }
+    let who = if by == "agent" { "An agent on this computer" } else { agent_label(d, by)? }
+    ask_person(d, "IC", "$who wants to invite someone to your team.\nWhoever joins can see your sessions and ask your Spark to do things.", ["Don't invite", "Invite"]) == .Some("Invite")
+}
+
+// ---- holds --------------------------------------------------------------------------------------
+
+pub struct Hold { id: i64, m: Message, target: str, from: str, member: str, at: i64, state: str, shown: Option<str>, kind: str, gone: bool }
+pub fn Hold.name(h: Hold) -> str { "H${h.id}" }
+pub fn hold_number(s: str) -> Option<i64> { if without_start(s, "H") is .Some(n) && parse_n(n) is .Some(x) { .Some(x.to_i64()) } else { .None } }
+
+pub fn Store.held(s: Store, filter: str, move a: Sql) -> Vec<Hold> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT h.*, (SELECT ended_at IS NOT NULL FROM sessions x WHERE x.key = h.target_session) AS over FROM holds h WHERE $filter ORDER BY h.id", [a])?
+    let out: Vec<Hold> = []
+    for i in 0..r.len() {
+        let .Some(m) = s.message(r.text(i, "message_id"))? else { continue }
+        // One of an older build, about a rule that is no more, reads as a message's.
+        let kind = match r.text(i, "kind") {
+            "authority" => "message",
+            "" => match m.kind { "permission" => "permission", "assign" => "worker", _ => "message" },
+            _ => r.text(i, "kind"),
+        }
+        out.push(Hold {
+            id: r.int(i, "id"), m, target: r.text(i, "target_session"), from: r.text(i, "from_session"), member: r.text(i, "from_member"), at: r.int(i, "created_at"),
+            state: r.text(i, "state"), shown: r.opt_text(i, "shown"), kind, gone: r.opt_int(i, "over") != .Some(0),
+        })
+    }
+    out
+}
+pub fn Store.hold(s: Store, id: i64) -> Option<Hold> needs { Sqlite } fails { Failed } {
+    let all = s.held("h.id = ?1", .Int(id))?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+priv fn worker_of(s: Store, h: Hold) -> Option<Worker> needs { Sqlite } fails { Failed } {
+    let w = s.worker_by_session(h.target)?
+    if w is .Some(x) && x.ended_at is .None { w } else { .None }
+}
+
+/// A hold's dialog: its text and buttons.
+priv fn dialog_of(d: Daemon, s: State, h: Hold) -> (str, Vec<str>) needs { World } fails { Failed } {
+    let me = d.identity.key
+    if h.kind == "worker" {
+        let harness = agent_name(new_harness(h.m.to_key) ?? "")
+        let a = if "AEIOU".contains(take_chars(harness, 1)) && harness != "" { "an" } else { "a" }
+        let asker = if s.roster.by_short(member_of(h.from)) is .Some(m) { member_name(m) } else { "the asker" }
+        let dir = "${d.v.expand(s.config.workers_folder)}/${h.m.id}"
+        return ("${label(s.roster, me, h.from, .None)} wants to start $a $harness worker in $dir: \"${preview(h.m.body)}\". Always allow lets $asker's computer start workers here without asking.", ["Decline", "Allow", "Always allow"])
+    }
+    if worker_of(s.store, h)? is .Some(w) {
+        let asker = if s.store.message(w.assignment)? is .Some(a) { label(s.roster, me, a.from_key, .None) } else { "a worker" }
+        let row = s.store.session(w.session)?
+        let handle = if row is .Some(r) { r.handle.clone() ?? w.session } else { w.session.clone() }
+        return ("worker $handle (${w.provider}) for $asker in ${w.folder} wants to: ${preview_long(h.m.body)}", ["Decline", "Allow", "Stop worker"])
+    }
+    let rest = rest_of(h.target) ?? ""
+    let who = if rest == "terminal" { "terminal" } else if split_once(rest, ":") is .Some(p) { agent_name(p.0) } else { "$rest mailbox" }
+    ("$who asks: \"${preview(h.m.body)}\"", ["Decline", "Allow"])
+}
+
+/// Shows an open hold's dialog again when it is neither on screen nor in line.
+/// One for a worker that is no longer offered is declined.
+pub fn reraise(d: Daemon) needs { World } fails { Failed } {
+    let stale: Vec<i64> = []
+    let show: Vec<(str, str, Vec<str>)> = d.state.with { mut s =>
+        let out: Vec<(str, str, Vec<str>)> = []
+        let offers = worker_offers(s.config)
+        for h in s.store.held("h.state = ?1", t("open"))? {
+            if h.kind == "worker" && !offers.contains(new_harness(h.m.to_key) ?? "") {
+                stale.push(h.id)
+                continue
+            }
+            if is_pending(d, h.name()) { continue }
+            let (text, buttons) = dialog_of(d, s, h)?
+            let _ = s.store.db.run("UPDATE holds SET shown = ?2 WHERE id = ?1", [.Int(h.id), t(text)])?
+            out.push((h.name(), text, buttons))
+        }
+        out
+    }
+    for x in show {
+        ask_dialog(d, x.0, x.1, x.2, false)
+        log("hold ${x.0}: shown again")
+    }
+    decline_holds(d, stale, "no_worker", "local", .None)?
+}
+
+/// The first showing of a new hold: its text kept, subscribers told, its dialog put in line.
+pub fn show_hold(d: Daemon, id: i64) needs { World } fails { Failed } {
+    let (h, text, buttons, who) = d.state.with { mut s =>
+        let h = s.store.hold(id)? ?? fail Failed { why: "no hold $id" }
+        let (text, buttons) = dialog_of(d, s, h)?
+        let _ = s.store.db.run("UPDATE holds SET shown = ?2 WHERE id = ?1", [.Int(id), t(text)])?
+        (h.clone(), text, buttons, label(s.roster, d.identity.key, h.from, .None))
+    }
+    ask_dialog(d, h.name(), text, buttons, false)
+    // No preview: subscribers include agents.
+    emit(d, obj([("event", js("held")), ("id", js(h.name())), ("kind", js(h.kind)), ("target_session", js(h.target)), ("from", js(h.from)), ("label", js(who))]))
+    log("hold ${h.name()}: open")
+}
+
+/// `verdict`: allow, decline or expired. `by` is none for one that expired; `reason` says why when it is no answer.
+pub fn hold_closed(d: Daemon, h: Hold, verdict: str, by: Option<str>, surface: str, reason: Option<str>) needs { World } {
+    prompt_answered(d, h.id, verdict, if by is .Some(b) { .Some(named_here(d, b)) } else { .None })
+    withdraw(d, h.name())
+    let e: Vec<(str, std.json.Value)> = [("event", js("hold_closed")), ("id", js(h.name())), ("by", jo(by)), ("verdict", js(verdict))]
+    if reason is .Some(r) { e.push(("reason", js(r))) }
+    emit(d, obj(move e))
+    if surface != "" { d.net.asks.with { mut a => a.answered_in.push((h.name(), surface.clone())) } }
+    log("hold ${h.name()}: $verdict${if surface == "" { "" } else { " (from the $surface)" }}")
+}
+
+priv fn close_hold(d: Daemon, store: Store, h: Hold, allow: bool, scope: str, by: str, at: i64, nonce: str, record: str) needs { World } fails { Failed } {
+    store.db.tx() {
+        let _ = store.db.run("UPDATE holds SET state = ?2 WHERE id = ?1", [.Int(h.id), t(if allow { "allowed" } else { "declined" })])?
+        let _ = store.db.run("INSERT INTO approvals (hold_id, verdict, scope, \"by\", nonce, decided_at, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", [.Int(h.id), t(if allow { "allow" } else { "decline" }), t(scope), t(by), t(nonce), .Int(at), t(record)])?
+        if scope == "always" { store.set_policy(d.identity, h.member, "always", by, at)? }
+        if h.kind == "worker" { let _ = store.advance(h.m.from_key, h.m.request_id, if allow { "stored" } else { "refused" }, if allow { .None } else { .Some("declined") }, .None, at)? }
+    }?
+}
+
+priv fn answer_here(d: Daemon, id: i64, allow: bool, scope: str, by: str, surface: str) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let verdict = if allow { "allow" } else { "decline" }
+    let h = d.state.with { mut s =>
+        let at = now()
+        let h = s.store.hold(id)? ?? fail nope("not_found")
+        let late = h.kind == "worker" && at >= (int_of(h.m.meta, "deadline_at") ?? std.i64.MAX)
+        if h.state != "open" || h.kind == "message" || late {
+            let place: Option<str> = d.net.asks.with { mut a => if a.answered_in.find({ x => x.0 == h.name() }) is .Some(x) { Option<str>.Some(x.1.clone()) } else { Option<str>.None } }
+            fail Nope { code: "not_open", more: obj([("answered_in", jo(place))]) }
+        }
+        if by != "local" && (h.kind == "worker" || worker_of(s.store, h)? is .Some(_)) { fail refusal("not_a_person") }
+        if scope == "always" && !(allow && h.kind == "worker") { fail nope("bad_request") }
+        let text = h.shown.clone() ?? dialog_of(d, s, h)?.0
+        let nonce = ulid()
+        let record = d.identity.signed(obj([("hold", js(h.name())), ("verdict", js(verdict)), ("scope", js(scope)), ("by", js(by)), ("decided_at", jn(at)), ("member", js(d.identity.key)), ("text", js(text)), ("nonce", js(nonce))])).encode()
+        close_hold(d, s.store, h, allow, scope, by, at, nonce, record)?
+        h
+    }
+    hold_closed(d, h, verdict, .Some(by.clone()), surface, .None)
+    let note: Option<str> = .None
+    if h.kind == "worker" && allow { note = start_worker(d, h.m.id) catch { Failed { why } => {
+        log("hold ${h.name()}: worker not started: $why")
+        Option<str>.None
+    } } }
+    poke(d)
+    obj([("id", js(h.name())), ("verdict", js(verdict)), ("scope", js(scope)), ("note", jo(note)), ("target", js(h.target))])
+}
+
+/// Closes what waited too long, or whose session is gone.
+pub fn expire_holds(d: Daemon) needs { World } fails { Failed } {
+    let over: Vec<Hold> = d.state.with { mut s =>
+        let at = now()
+        let over: Vec<Hold> = []
+        for h in s.store.held("h.state = ?1", t("open"))? {
+            let (due, reason): (bool, Option<str>) = match h.kind {
+                // A worker's question waits as long as the worker lives.
+                "permission" => (h.gone || (worker_of(s.store, h)? is .None && h.at <= at - PERMISSION_S), .None),
+                "worker" => (at >= (int_of(h.m.meta, "deadline_at") ?? std.i64.MAX), .Some("timed_out")),
+                _ => (true, .Some("not_allowed")),
+            }
+            if !due { continue }
+            let _ = s.store.db.run("UPDATE holds SET state = 'expired' WHERE id = ?1", [.Int(h.id)])?
+            if h.kind != "permission" { let _ = s.store.advance(h.m.from_key, h.m.request_id, "expired", reason, .None, at)? }
+            over.push(h.clone())
+        }
+        over
+    }
+    for h in over { hold_closed(d, h, "expired", .None, "", .None) }
+}
+
+pub fn holds_op(d: Daemon, who: Caller, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    // An agent may answer a hold, and nothing else here.
+    let by = "local"
+    if !who.is_person(d.v) {
+        if op != "hold.answer" { fail refusal("not_a_person") }
+        by = actor(d, who)? ?? fail refusal("not_a_person")
+    }
+    if op == "holds" {
+        if is_true(b, "reshow") { reraise(d)? }
+        return d.state.with { mut s =>
+            let me = d.identity.key
+            let out: Vec<std.json.Value> = []
+            for h in s.store.held("h.state = ?1", t("open"))? {
+                let ours = if s.roster.by_short(member_of(h.from)) is .Some(m) { m.key == me } else { false }
+                out.push(obj([("id", js(h.name())), ("kind", js(h.kind)), ("target_session", js(h.target)), ("from", js(h.from)), ("label", js(label(s.roster, me, h.from, .None))),
+                    ("verified", jb(ours)), ("preview", js(preview(h.m.body))), ("shown", jo(h.shown)), ("created_at", jn(h.at))]))
+            }
+            obj([("holds", jlist(out))])
+        }
+    }
+    let n = hold_number(text_of(b, "hold"))
+    if op == "hold.get" {
+        return d.state.with { mut s =>
+            let h = s.store.hold(n ?? fail nope("not_found"))? ?? fail nope("not_found")
+            let row = s.store.session(h.target)?
+            obj([("id", js(h.name())), ("kind", js(h.kind)), ("target_session", js(h.target)), ("from", js(h.from)), ("label", js(label(s.roster, d.identity.key, h.from, .None))),
+                ("body", js(h.m.body)), ("state", js(h.state)), ("created_at", jn(h.at)), ("target_birth_micros", if row is .Some(r) { jon(r.birth_micros) } else { jnull() })])
+        }
+    }
+    let allow = match text_of(b, "verdict") { "allow" => true, "decline" => false, _ => fail nope("bad_request") }
+    let scope = field(b, "scope") ?? "once"
+    if scope != "once" && scope != "always" { fail nope("bad_request") }
+    without(answer_here(d, n ?? fail nope("not_found"), allow, scope, by, "cli")?, "target")
+}
+
+test "a dialog's answer is read" {
+    assert answer_of("button returned:Always allow, gave up:false\n") == .Some("Always allow")
+    assert answer_of("button returned:, gave up:true") is .None
+    assert answer_of("") is .None
+}

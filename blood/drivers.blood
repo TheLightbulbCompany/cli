@@ -1,0 +1,992 @@
+/// What is said to each harness a worker runs: which program, why it may not run here, and its
+/// headless protocol over stdio (Claude Code, Codex, and Cursor and Grok by ACP) or loopback
+/// HTTP (OpenCode). Port of `src/workers/*.rs`.
+namespace lightbulb
+
+const NO_PERSON: str = "no person is attached to this worker; decide yourself or report what you need"
+const NOT_ASKED: str = "the person could not be asked"
+const MAX_LINE: u64 = 1 << 20
+const INIT_WAIT_NS: u64 = 30_000_000_000
+/// How long one look for the harness's output waits before the person's answers are looked at.
+const READ_NS: u64 = 50_000_000
+
+/// A harness found here that may run a worker.
+pub struct Harness {
+    harness: str
+    program: str
+    args: Vec<str> = []
+    /// How its environment differs: a variable set, or removed.
+    env: Vec<(str, Option<str>)> = []
+    /// Where OpenCode's server will listen, and its credential: never logged.
+    port: u16 = 0
+    auth: str = ""
+}
+
+/// One run: what is read but not used yet, and the prompts that wait for the person.
+pub struct Talk {
+    w: Worker
+    conversation: str
+    rx: std.bytes.Bytes
+    asks: Vec<Ask> = []
+    ended: bool = false
+    /// On Windows: when a stopped worker's talk is given up.
+    give_up: Option<u64> = .None
+}
+/// `req` is the harness's own request, by `key`.
+struct Ask { key: str, hold: i64, req: std.json.Value }
+enum Said { Line(str), Answer(std.json.Value, bool, str), Broke(str), Ended, Late }
+
+/// The value at a dotted path; null where there is none.
+priv fn dig(v: std.json.Value, path: str) -> std.json.Value {
+    let x = v.clone()
+    for k in path.split(".") { x = get(x, k) }
+    x
+}
+priv fn dig_str(v: std.json.Value, path: str) -> Option<str> { if dig(v, path) is .Str(s) { .Some(s.clone()) } else { .None } }
+priv fn has_key(v: std.json.Value, k: str) -> bool { v.get_view(k) is .Some(_) }
+/// A string, or an array's strings as one; none when empty.
+priv fn wordy(v: std.json.Value) -> Option<str> {
+    let s = match v { .Str(s) => s.clone(), .List { .. } => std.text.join(strings(v), " "), _ => "" }
+    if s == "" { .None } else { .Some(s) }
+}
+priv fn any_of(all: Vec<str>, s: str) -> bool { all.contains(s) }
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items(v) { if x is .Str(s) { out.push(s.clone()) } }
+    out
+}
+
+// ---- which program ------------------------------------------------------------------------------
+
+/// The harness for `provider` here, or why no worker of it can run.
+pub fn harness_for(d: Daemon, provider: str) -> Harness needs { World } fails { Failed } {
+    let home = d.claude_home
+    let names: Vec<str> = match provider { "cursor" => ["cursor-agent", "agent"], "grok" => ["grok", "grok-native"], _ => [provider.clone()] }
+    let program = program_for(d, provider, names)?
+    let missing = match provider { "claude" => "Claude Code", "codex" => "Codex", "cursor" => "Cursor Agent", "grok" => "Grok CLI", _ => "OpenCode" }
+    if program == "" { fail Failed { why: "$missing is not installed where the daemon can find it" } }
+    let h = Harness { harness: provider.clone(), program }
+    let why = ""
+    match provider {
+        "claude" => if parse_json(read_opt("$home/.claude/settings.json") ?? "") is .Some(s) && dig_str(s, "permissions.defaultMode") == .Some("bypassPermissions") {
+            why = "this computer's Claude Code runs in bypass mode; a worker needs prompts to reach a person (set permissions.defaultMode in ~/.claude/settings.json)"
+        },
+        "codex" => {
+            h.args = ["app-server"]
+            let t: Option<toml.Value> = (try toml.parse(read_opt("$home/.codex/config.toml") ?? "")).ok()
+            if t is .Some(c) && c.get_str("approval_policy") == .Some("never") && c.get_str("sandbox_mode") == .Some("danger-full-access") {
+                why = "this computer's Codex runs without approvals; a worker needs prompts to reach a person (approval_policy = \"never\" with sandbox_mode = \"danger-full-access\" in ~/.codex/config.toml)"
+            }
+        }
+        "cursor" => {
+            let own = d.v.some("CURSOR_CONFIG_DIR") ?? ""
+            let xdg = d.v.some("XDG_CONFIG_HOME") ?? ""
+            let dir = if std.text.trim(own) != "" { own } else if std.text.trim(xdg) != "" { "$xdg/cursor" } else { "$home/.cursor" }
+            h.args = ["acp"]
+            h.env = [("CURSOR_CONFIG_DIR", .Some(dir.clone()))]
+            if cursor_allows("$dir/cli-config.json", false) { why = CURSOR_BYPASS }
+        }
+        "grok" => {
+            h.args = ["agent", "--no-leader", "stdio"]
+            h.env = [("GROK_CONFIG", .None), ("GROK_CONFIG_PATH", .None), ("GROK_HOME", .None)]
+            if grok_config(home, false) is .Some(_) { why = GROK_BYPASS }
+        }
+        _ => {
+            let xdg = d.v.some("XDG_CONFIG_HOME") ?? ""
+            let dirs: Vec<str> = ["$home/.config/opencode", "$home/.opencode"]
+            if xdg != "" { dirs.push("$xdg/opencode") }
+            if dirs.any({ x => opencode_folder_allows(x) }) { why = OPENCODE_BYPASS } else {
+                let password = std.enc.hex_str(std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail Failed { why: errno_text(code) } })
+                h.auth = std.enc.base64_str("opencode:$password", .Standard)
+                h.port = free_port()
+                h.args = ["serve", "--hostname", "127.0.0.1", "--port", "${h.port}"]
+                h.env = [("OPENCODE_SERVER_USERNAME", .Some("opencode")), ("OPENCODE_SERVER_PASSWORD", .Some(password)),
+                    // Every permission asks, and no config comes from the worker's folder.
+                    ("OPENCODE_PERMISSION", .Some("{\"*\":\"ask\"}")), ("OPENCODE_DISABLE_PROJECT_CONFIG", .Some("1")),
+                    ("OPENCODE_CONFIG", .None), ("OPENCODE_CONFIG_CONTENT", .None), ("OPENCODE_CONFIG_DIR", .None), ("OPENCODE_TEST_HOME", .None), ("OPENCODE_TEST_MANAGED_CONFIG_DIR", .None)]
+            }
+        }
+    }
+    if why != "" { fail Failed { why } }
+    h
+}
+
+/// The first executable of: a test's own (then the only one), where it is installed, what its
+/// sessions here ran, newest first, and `PATH`; "" for none.
+priv fn program_for(d: Daemon, provider: str, names: Vec<str>) -> str needs { World } fails { Failed } {
+    if d.v.some("LIGHTBULB_CONNECT_DEBUG_${std.text.upper(provider)}") is .Some(k) { return if is_executable(k) { k.clone() } else { "" } }
+    let home = d.claude_home
+    let name = names[0]
+    let win = std.os.target() is .Windows
+    let system: Vec<str> = if win { win_tool_paths(home, d.v.some("LOCALAPPDATA") ?? "$home\\AppData\\Local", d.v.some("APPDATA") ?? "$home\\AppData\\Roaming", name) } else { ["/opt/homebrew/bin/$name", "/usr/local/bin/$name"] }
+    let local = "$home/.local/bin/$name"
+    let all: Vec<str> = if win { [] } else { match provider {
+        "claude" => [local.clone(), "$home/.claude/local/claude"],
+        "cursor" => [local.clone()],
+        _ => [],
+    } }
+    all.append_cloned(system)
+    if !win && (provider == "codex" || provider == "grok" || provider == "opencode") { all.push(local) }
+    if !win && provider == "opencode" { all.push("$home/.opencode/bin/opencode") }
+    let ran = d.state.with { mut s =>
+        let r = s.store.db.query("SELECT executable FROM sessions WHERE provider = ?1 AND executable IS NOT NULL ORDER BY seen_at DESC", [t(provider)])?
+        [r.text(i, "executable") for i in 0..r.len()]
+    }
+    for p in ran { if names.contains(if win { win_names(p).0 } else { file_name(p) }) || (provider == "claude" && slashed(p).contains("/.local/share/claude/versions/")) { all.push(p.clone()) } }
+    for x in path_dirs(d.v.some("PATH") ?? "") { all.append_move(program_files("$x$SEP$name")) }
+    for p in all { if is_executable(p) { return p.clone() } }
+    ""
+}
+
+/// A free loopback port: bound, read, and let go for the server to take; 0 for none.
+priv fn free_port() -> u16 needs { World } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{}) catch { _ => return 0 }
+    let port = (try std.sys.Net.local_port(fd)).unwrap_or(0)
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+// ---- what may not run ---------------------------------------------------------------------------
+
+const CURSOR_BYPASS: str = "this computer's Cursor Agent runs without approvals; a worker needs prompts to reach a person (approvalMode \"unrestricted\" or \"auto-review\", or a wildcard such as \"Shell(*)\" in permissions.allow, in cli-config.json in its config folder: $$CURSOR_CONFIG_DIR, else $$XDG_CONFIG_HOME/cursor, else ~/.cursor; or a cli-config.json it cannot read)"
+const CURSOR_FOLDER: str = "this worker's folder has a Cursor Agent config that could run without approvals; a worker needs prompts to reach a person (approvalMode or any permissions.allow rule in .cursor/cli.json, or a .cursor/hooks.json or .cursor/mcp.json; or a cli.json it cannot read)"
+const GROK_BYPASS: str = "this computer's Grok CLI runs without approvals; a worker needs prompts to reach a person (permission-mode such as \"bypassPermissions\", \"dontAsk\", \"auto\" or \"yolo\", at the top or under [ui], or a rule allowing every command or edit under [permission], in ~/.grok/config.toml; defaultMode \"bypassPermissions\", \"acceptEdits\", \"auto\" or \"dontAsk\", or an allow rule such as \"Bash\" or \"Edit(**)\", in ~/.grok/settings.json, ~/.claude/settings.json or ~/.claude/settings.local.json, which Grok reads too; or one of them it cannot read)"
+const GROK_FOLDER: str = "this worker's folder has a Grok CLI config that could run without approvals; a worker needs prompts to reach a person (a skipping permission mode or any allow rule in .grok/config.toml, .grok/settings.json, .claude/settings.json or .claude/settings.local.json; or one of them it cannot read)"
+const OPENCODE_BYPASS: str = "this computer's OpenCode can run without approvals; a worker needs prompts to reach a person (any \"allow\" under permission, agent.<name>.permission or mode.<name>.permission, or a tool set true under tools, in config.json, opencode.json or opencode.jsonc in ~/.config/opencode, $$XDG_CONFIG_HOME/opencode or ~/.opencode; an agent or mode file there whose header allows; a plugin there that mentions permission; or one it cannot read)"
+
+/// Why the harness may not run in `folder`: a config there would skip its person's approvals.
+pub fn Harness.refuses(h: Harness, folder: str) -> Option<str> needs { World } {
+    match h.harness {
+        "cursor" => {
+            if cursor_allows("$folder/.cursor/cli.json", true) { return .Some("$CURSOR_FOLDER: $folder/.cursor/cli.json") }
+            for f in ["hooks.json", "mcp.json"] { if !is_absent("$folder/.cursor/$f") { return .Some("$CURSOR_FOLDER: $folder/.cursor/$f") } }
+            .None
+        }
+        "grok" => if grok_config(folder, true) is .Some(p) { .Some("$GROK_FOLDER: $p") } else { .None },
+        "opencode" => {
+            for f in ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"] {
+                if opencode_file_allows("$folder/$f") { return .Some("$OPENCODE_BYPASS: $folder/$f") }
+            }
+            if ["plugin", "plugins"].any({ p => any_file("$folder/.opencode/$p", 0, false) }) { return .Some("$OPENCODE_BYPASS: $folder/.opencode") }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Whether nothing is at `path`, not even a link; one that cannot be looked at is there.
+priv fn is_absent(path: str) -> bool needs { World } {
+    let _ = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind, .. } => return kind is .NotFound }
+    false
+}
+enum Conf { Missing, Unreadable, Read(str) }
+priv fn conf_text(path: str) -> Conf needs { World } {
+    .Read(std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Missing } else { .Unreadable },
+        _ => return .Unreadable,
+    })
+}
+/// A JSON config that may have comments: null when missing, none when it cannot be read.
+priv fn conf_json(path: str) -> Option<std.json.Value> needs { World } {
+    match conf_text(path) { .Missing => .Some(jnull()), .Unreadable => .None, .Read(s) => parse_json(uncommented(s)) }
+}
+
+/// JSON without the comments and trailing commas its cousins allow.
+pub fn uncommented(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let string = false
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1 < b.len() { b[i + 1] } else { ' ' }
+        if string {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < b.len() { out.push_byte(next); i += 1 } else if c == '"' { string = false }
+        } else if c == '/' && next == '/' {
+            while i + 1 < b.len() && b[i + 1] != '\n' { i += 1 }
+            out.push_byte(' ')
+        } else if c == '/' && next == '*' {
+            i += 2
+            while i < b.len() && !(b[i] == '*' && i + 1 < b.len() && b[i + 1] == '/') { i += 1 }
+            i += 1
+            out.push_byte(' ')
+        } else if c == '}' || c == ']' {
+            let e = out.len()
+            while e > 0 && (out.byte(e - 1) == ' ' || out.byte(e - 1) == '\n' || out.byte(e - 1) == '\r' || out.byte(e - 1) == '\t') { e -= 1 }
+            if e > 0 && out.byte(e - 1) == ',' { out.truncate(e - 1) }
+            out.push_byte(c)
+        } else {
+            if c == '"' { string = true }
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether a Cursor config skips the prompts; in a worker's folder (`any`), any allow rule does.
+priv fn cursor_allows(path: str, any: bool) -> bool needs { World } {
+    let c = conf_json(path) ?? return true
+    let mode = std.text.trim(dig_str(c, "approvalMode") ?? "")
+    if mode == "unrestricted" || mode == "auto-review" { return true }
+    let rules = dig(c, "permissions.allow")
+    if any && !rules.is_null() && !(rules is .List { .. } && items(rules).is_empty()) { return true }
+    strings(rules).any { r => any_of(["*", "Shell(*)", "Shell(**)", "Shell(*:*)", "Write(*)", "Write(**)"], std.text.trim(r)) }
+}
+
+/// The config under `home` that lets Grok skip its prompts, if any.
+priv fn grok_config(home: str, any: bool) -> Option<str> needs { World } {
+    if grok_toml_allows("$home/.grok/config.toml", any) { return .Some("$home/.grok/config.toml") }
+    for f in [".grok/settings.json", ".claude/settings.json", ".claude/settings.local.json"] {
+        if grok_settings_allow("$home/$f", any) { return .Some("$home/$f") }
+    }
+    .None
+}
+/// A rule that is not a string counts as allowing.
+priv fn grok_rule(rule: Option<str>, any: bool) -> bool {
+    any || rule is .None || any_of(["*", "Bash", "Bash(*)", "Edit", "Edit(**)", "Write", "Write(**)"], std.text.trim(rule ?? ""))
+}
+priv fn grok_settings_allow(path: str, any: bool) -> bool needs { World } {
+    let c = conf_json(path) ?? return true
+    for k in ["defaultMode", "permissions.defaultMode"] {
+        if any_of(["bypassPermissions", "acceptEdits", "auto", "dontAsk"], std.text.trim(dig_str(c, k) ?? "")) { return true }
+    }
+    let rules = dig(c, "permissions.allow")
+    if rules.is_null() { return false }
+    if !(rules is .List { .. }) { return true }
+    items(rules).any { r => grok_rule(if r is .Str(x) { .Some(x.clone()) } else { .None }, any) }
+}
+priv fn grok_toml_allows(path: str, any: bool) -> bool needs { World } {
+    let text = match conf_text(path) { .Missing => return false, .Unreadable => return true, .Read(s) => s.clone() }
+    let c = toml.parse(text) catch { _ => return true }
+    let tables: Vec<toml.Value> = [c.clone()]
+    if c.get("ui") is .Some(ui) { tables.push(ui) }
+    for x in tables {
+        for k in ["permission-mode", "permission_mode"] {
+            if any_of(["bypassPermissions", "dontAsk", "auto", "always-approve", "always_approve", "yolo"], std.text.trim(x.get_str(k) ?? "")) { return true }
+        }
+    }
+    let p = c.get("permission") ?? return false
+    if p.get("allow") is .Some(a) {
+        let rules = p.get_array("allow") ?? return true
+        if (rules.any { r => grok_rule(if r is .Str { v } { .Some(v.clone()) } else { .None }, any) }) { return true }
+    }
+    if p.get("rules") is .Some(_) {
+        let rules = p.get_array("rules") ?? return true
+        // One of another shape counts as allowing everything.
+        return rules.any { r => std.text.trim(r.get_str("action") ?? "allow") == "allow" && (any || any_of(["", "*"], std.text.trim(r.get_str("pattern") ?? ""))) }
+    }
+    false
+}
+
+/// Whether the person's OpenCode config folder `dir` could allow without asking.
+priv fn opencode_folder_allows(dir: str) -> bool needs { World } {
+    ["config.json", "opencode.json", "opencode.jsonc"].any({ f => opencode_file_allows("$dir/$f") })
+        || ["agent", "agents", "mode", "modes"].any({ f => any_file("$dir/$f", 0, true) })
+        || ["plugin", "plugins"].any({ f => any_file("$dir/$f", 0, false) })
+}
+priv fn opencode_file_allows(path: str) -> bool needs { World } {
+    let c = conf_json(path) ?? return true
+    let all: Vec<std.json.Value> = [c.clone()]
+    for k in ["agent", "mode"] { for a in pairs(get(c, k)) { all.push(a.1.clone()) } }
+    all.any { a => says(get(a, "permission"), .Str("allow")) || says(get(a, "tools"), .Bool(true)) }
+}
+/// Whether `leaf` is anywhere in `v`.
+priv fn says(v: std.json.Value, leaf: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => pairs(v).any { p => says(p.1, leaf) },
+        .List { .. } => items(v).any { x => says(x, leaf) },
+        _ => v == leaf,
+    }
+}
+/// Whether an agent file, or else a plugin, that allows is under `dir`, 8 levels deep, or one cannot be listed.
+priv fn any_file(dir: str, depth: u64, agents: bool) -> bool needs { World } {
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => return !(kind is .NotFound) }
+    for e in all {
+        let p = "$dir/${e.name}"
+        if is_dir(p) { if depth >= 8 || any_file(p, depth + 1, agents) { return true } } else if (if agents { agent_allows(p) } else { plugin_asks(p) }) { return true }
+    }
+    false
+}
+// ponytail: text scans, not a parse; a false match refuses, never allows.
+priv fn plugin_asks(p: str) -> bool needs { World } { (read_opt(p) ?? "permission").contains("permission") }
+priv fn agent_allows(p: str) -> bool needs { World } {
+    if !p.ends_with(".md") { return false }
+    let text = read_opt(p) ?? return true
+    if !text.starts_with("---") { return false }
+    let header = (split_once(text, "\n---") ?? (text.clone(), "")).0
+    if header.contains("allow") { return true }
+    let tools = false
+    for l in header.lines() {
+        if !l.starts_with(" ") && !l.starts_with("\t") { tools = l.starts_with("tools") }
+        if tools && l.contains("true") { return true }
+    }
+    false
+}
+
+/// Whether what follows the program names no way past the person's approvals.
+pub fn is_launchable(program: str, args: Vec<str>) -> bool {
+    let bad: Vec<str> = ["--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "bypassPermissions", "--approve-for-me", "--force", "--yolo", "--always-approve",
+        "--auto-review", "--approve-mcps", "--trust", "--auto", "dontAsk", "--cors", "--mdns"]
+    if program == "" { return false }
+    for a in args {
+        let p = split_once(a, "=") ?? (a.clone(), "")
+        if bad.contains(a) || bad.contains(p.0) || bad.contains(p.1) { return false }
+        if (["dangerously", "bypassPermissions", "always-approve", "yolo"].any { x => a.contains(x) }) { return false }
+    }
+    true
+}
+
+/// Starts it in `folder`: its own process group, stdin and stdout ours, stderr added to `errors`.
+pub fn Harness.spawn(h: Harness, v: Vars, folder: str, conversation: str, errors: str) -> std.sys.IoChild needs { World } fails { Failed } {
+    let args = h.args.clone()
+    if h.harness == "claude" {
+        args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-prompts", "host", "--permission-prompt-tool", "stdio",
+            "--setting-sources", "user", "--session-id", conversation.clone()]
+    }
+    if (h.harness == "opencode" && h.port == 0) || !is_launchable(h.program, args) { fail Failed { why: "refused: the launch argv has no program or names a bypass" } }
+    // A service's own PATH is the bare system one; Claude Code from npm needs `node`.
+    let win = std.os.target() is .Windows
+    let dirs: Vec<str> = if win { [parent_of(h.program)] } else { [parent_of(h.program), "/opt/homebrew/bin", "/usr/local/bin", "${v.home}/.local/bin"] }
+    dirs.append_move(path_dirs(v.some("PATH") ?? ""))
+    let env: Vec<str> = ["PATH=${std.text.join(dirs, if win { ";" } else { ":" })}"]
+    for e in v.all.entries() { if e.0 != "PATH" && !h.env.any({ x => x.0 == e.0 }) { env.push("${e.0}=${e.1}") } }
+    for e in h.env { if e.1 is .Some(x) { env.push("${e.0}=$x") } }
+    let (program, line) = runnable(h.program, args)
+    try {
+        append_private(errors, "")?
+        std.sys.spawn_io(std.sys.Command { program, args: line, cwd: folder.clone(), env: .Some(env), stdout: .Capture, stderr: .Null, timeout_ns: 0 },
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: errors.clone(), append: true }, own_group: true, reset_sigpipe: true })?
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+// ---- the talk over stdio ------------------------------------------------------------------------
+
+/// The next line, answer or end; with `until`, `Late` once that has passed.
+priv fn Talk.next(mut k: Talk, d: Daemon, mut c: std.sys.IoChild, until: Option<u64>) -> Said needs { World } {
+    loop {
+        if k.next_answer(d) is .Some(a) { return .Answer(a.0.clone(), a.1, a.2.clone()) }
+        if k.line() is .Some(l) { return .Line(l) }
+        if k.rx.len() > MAX_LINE { return .Broke("the worker's harness wrote a line over 1 MiB") }
+        if k.ended || d.is_stopping() { return .Ended }
+        // Windows has no signal that asks: its input ends, and 5 s later it is ended with its job.
+        if std.os.target() is .Windows && d.crew.with({ mut c => c.running.any({ r => r.id == k.w.id && r.stop is .Some(_) }) }) {
+            if k.give_up is .Some(at) { if std.sync.wait_clock_ns() > at { return .Ended } } else {
+                k.give_up = .Some(std.sync.wait_clock_ns() + 5_000_000_000)
+                c.close_stdin()
+            }
+        }
+        if until is .Some(u) && std.sync.wait_clock_ns() > u { return .Late }
+        let n = c.read_stdout_within(mut k.rx, READ_NS) catch { std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { continue }
+            return .Broke("the worker's harness output could not be read")
+        } }
+        if n == 0 { k.ended = true }
+    }
+}
+/// The next whole line already read, or the rest at the end.
+priv fn Talk.line(mut k: Talk) -> Option<str> {
+    let at = std.bytes.find_byte_opt(k.rx.view_of(), '\n')
+    if at is .None && (!k.ended || k.rx.len() == 0) { return .None }
+    let n = at ?? k.rx.len()
+    if n > MAX_LINE { return .None }
+    let s = std.text.trim_end(std.text.from_utf8_lossy(k.rx.view_range(0, n)))
+    k.rx.consume(if at is .Some(_) { n + 1 } else { n })
+    .Some(s)
+}
+priv fn Talk.next_answer(mut k: Talk, d: Daemon) -> Option<(std.json.Value, bool, str)> {
+    for i in 0..k.asks.len() {
+        if answer_to(d, k.asks[i].hold) is .Some(a) {
+            let req = k.asks[i].req.clone()
+            let _ = k.asks.try_remove(i)
+            return .Some((req, a.0, a.1.clone()))
+        }
+    }
+    .None
+}
+/// Asks the person about `req`; whether they could be.
+priv fn Talk.ask(mut k: Talk, d: Daemon, key: str, req: std.json.Value, text: str) -> bool needs { World } {
+    k.drop_ask(d, key)
+    let hold = file_prompt(d, k.w, text) catch { Failed { why } => {
+        log("worker ${k.w.id}: $why")
+        return false
+    } }
+    k.asks.push(Ask { key: key.clone(), hold, req: req.clone() })
+    true
+}
+/// The harness took its request back.
+priv fn Talk.drop_ask(mut k: Talk, d: Daemon, key: str) needs { World } {
+    let i = k.asks.find_index({ a => a.key == key }) ?? return
+    prompt_withdrawn(d, k.asks[i].hold)
+    let _ = k.asks.try_remove(i)
+}
+/// Writes one line to the harness; whether it took it.
+priv fn tell(mut c: std.sys.IoChild, v: std.json.Value) -> bool { (try c.write_all("${v.encode()}\n")).is_ok() }
+
+/// Hands the harness its prompt and speaks with it until it is done.
+pub fn Harness.talk(h: Harness, d: Daemon, mut c: std.sys.IoChild, mut k: Talk, prompt: str) -> Outcome needs { World } {
+    let r = try {
+        match h.harness {
+            "claude" => claude_talk(d, mut c, mut k, prompt)?,
+            "opencode" => opencode_talk(d, h, mut c, mut k, prompt)?,
+            _ => rpc_talk(d, h.harness, mut c, mut k, prompt)?,
+        }
+    }
+    match r { .Ok(o) => o.clone(), .Err(e) => failed_with(e.why) }
+}
+
+/// What a handshake waits for, 30 s from its start.
+priv fn Talk.first(mut k: Talk, d: Daemon, mut c: std.sys.IoChild, until: u64) -> std.json.Value needs { World } fails { Failed } {
+    match k.next(d, mut c, .Some(until)) {
+        .Line(l) => parse_json(l) ?? jnull(),
+        .Broke(why) => fail Failed { why: why.clone() },
+        .Late => fail Failed { why: "the worker's harness did not start within 30 s" },
+        _ => fail Failed { why: "the worker's harness ended before it started" },
+    }
+}
+priv fn late() -> u64 { std.sync.wait_clock_ns() + INIT_WAIT_NS }
+
+const AT_ONCE: str = "the worker's harness exited at once"
+const NO_PROMPT: str = "the worker's harness took no prompt"
+
+// ---- Claude Code: stream-json -------------------------------------------------------------------
+
+priv fn claude_answer(req: std.json.Value, allow: bool, why: str) -> std.json.Value {
+    let r = if allow { obj([("behavior", js("allow")), ("updatedInput", dig(req, "request.input"))]) } else { obj([("behavior", js("deny")), ("message", js(why))]) }
+    obj([("type", js("control_response")), ("response", obj([("subtype", js("success")), ("request_id", js(text_of(req, "request_id"))), ("response", r)]))])
+}
+priv fn claude_talk(d: Daemon, mut c: std.sys.IoChild, mut k: Talk, prompt: str) -> Outcome needs { World } fails { Failed } {
+    if !tell(mut c, obj([("type", js("control_request")), ("request_id", js("lb-init")), ("request", obj([("subtype", js("initialize"))]))])) { fail Failed { why: AT_ONCE } }
+    let until = late()
+    loop {
+        let v = k.first(d, mut c, until)?
+        if text_of(v, "type") == "control_response" && dig_str(v, "response.request_id") == .Some("lb-init") { break }
+    }
+    if !tell(mut c, obj([("type", js("user")), ("session_id", js(k.conversation)), ("message", obj([("role", js("user")), ("content", js(prompt))])), ("parent_tool_use_id", jnull())])) { fail Failed { why: NO_PROMPT } }
+    let last = ""
+    loop {
+        let line = match k.next(d, mut c, .None) {
+            .Line(l) => l.clone(),
+            .Answer(req, allow, why) => {
+                if !tell(mut c, claude_answer(req, allow, why)) { return failed_with(last) }
+                continue
+            }
+            .Broke(why) => return failed_with(why),
+            _ => return failed_with(last),
+        }
+        let v = parse_json(line) ?? continue
+        match text_of(v, "type") {
+            "assistant" => {
+                let said = [x for m in items(dig(v, "message.content")) if field(m, "text") is .Some(x)]
+                if !said.is_empty() { last = std.text.join(said, "\n") }
+            }
+            "control_request" => {
+                if dig_str(v, "request.subtype") != .Some("can_use_tool") { continue }
+                let tool = dig_str(v, "request.tool_name") ?? "a tool"
+                let on = match tool {
+                    "Bash" => dig_str(v, "request.input.command"),
+                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => dig_str(v, "request.input.file_path"),
+                    _ => Option<str>.None,
+                }
+                let no = if tool == "AskUserQuestion" { NO_PERSON } else if k.ask(d, text_of(v, "request_id"), v, "$tool: ${preview_long(on ?? tool)}") { "" } else { NOT_ASKED }
+                if no != "" && !tell(mut c, claude_answer(v, false, no)) { return failed_with(last) }
+            }
+            "control_cancel_request" => k.drop_ask(d, text_of(v, "request_id")),
+            "result" => {
+                let body = field(v, "result") ?? std.text.join(strings(get(v, "errors")), "\n")
+                return if is_true(v, "is_error") { failed_with(body) } else { Outcome { status: "done", body } }
+            }
+            _ => {}
+        }
+    }
+    failed_with(last)
+}
+
+// ---- Codex's app server, and ACP: JSON-RPC ------------------------------------------------------
+
+/// The answer to request `id`, 30 s from now.
+priv fn Talk.response(mut k: Talk, d: Daemon, mut c: std.sys.IoChild, id: i64) -> std.json.Value needs { World } fails { Failed } {
+    let until = late()
+    loop {
+        let v = k.first(d, mut c, until)?
+        if int_of(v, "id") != .Some(id) || has_key(v, "method") { continue }
+        if has_key(v, "error") { fail Failed { why: dig_str(v, "error.message") ?? "refused" } }
+        return get(v, "result")
+    }
+}
+/// A result for the harness's own request; ACP names the protocol in each message.
+priv fn rpc_result(req: std.json.Value, acp: bool, body: (str, std.json.Value)) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = if acp { [("jsonrpc", js("2.0"))] } else { [] }
+    p.push(("id", get(req, "id")))
+    p.push(body.clone())
+    obj(move p)
+}
+priv fn rpc_call(acp: bool, id: i64, method: str, move params: std.json.Value) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = if acp { [("jsonrpc", js("2.0"))] } else { [] }
+    p.push(("id", jn(id)))
+    p.push(("method", js(method)))
+    p.push(("params", params))
+    obj(move p)
+}
+const CODEX_COMMAND: str = "item/commandExecution/requestApproval"
+const CODEX_EDIT: str = "item/fileChange/requestApproval"
+const CODEX_ALLOW: str = "item/permissions/requestApproval"
+const ACP_ASK: str = "session/request_permission"
+
+priv fn rpc_answer(req: std.json.Value, allow: bool) -> std.json.Value {
+    let params = get(req, "params")
+    match text_of(req, "method") {
+        "session/request_permission" => {
+            // Only ever a one-time option: a standing one could be kept by the harness.
+            let kind = if allow { "allow_once" } else { "reject_once" }
+            let o = items(get(params, "options")).find { o => text_of(o, "kind") == kind && !get(o, "optionId").is_null() }
+            let out = if o is .Some(x) { obj([("outcome", js("selected")), ("optionId", get(x, "optionId"))]) } else { obj([("outcome", js("cancelled"))]) }
+            rpc_result(req, true, ("result", obj([("outcome", out)])))
+        }
+        "item/permissions/requestApproval" => rpc_result(req, false, ("result", obj([("permissions", if allow { get(params, "permissions") } else { obj([]) }), ("scope", js("turn"))]))),
+        _ => rpc_result(req, false, ("result", obj([("decision", js(if allow { "accept" } else { "decline" }))]))),
+    }
+}
+/// The answer to a request nobody is asked about: a question gets none, anything else is refused.
+priv fn rpc_unasked(req: std.json.Value, acp: bool) -> std.json.Value {
+    let method = text_of(req, "method")
+    let body: (str, std.json.Value) = if acp {
+        match method {
+            "cursor/ask_question" | "cursor/create_plan" => ("result", obj([("outcome", js("cancelled"))])),
+            "elicitation/create" => ("result", obj([("action", js("cancel"))])),
+            _ => ("error", obj([("code", jn(-32601)), ("message", js("not supported by this host"))])),
+        }
+    } else {
+        match method {
+            "item/tool/requestUserInput" => {
+                let a: Vec<(str, std.json.Value)> = []
+                for q in items(dig(req, "params.questions")) { if field(q, "id") is .Some(id) { a.push((id, obj([("answers", jstrs([NO_PERSON]))]))) } }
+                ("result", obj([("answers", obj(move a))]))
+            }
+            "mcpServer/elicitation/request" => ("result", obj([("action", js("decline"))])),
+            "execCommandApproval" | "applyPatchApproval" => ("result", obj([("decision", js("abort"))])),
+            _ => ("error", obj([("code", jn(-32601)), ("message", js("not supported by this host"))])),
+        }
+    }
+    rpc_result(req, acp, body)
+}
+
+/// What Codex asks: `files` are those its change touches, told when the change started.
+pub fn codex_asks(method: str, p: std.json.Value, files: Option<str>) -> str {
+    let on: Vec<str> = []
+    let tool = "Permissions"
+    if method == CODEX_COMMAND {
+        tool = "Command"
+        if dig_str(p, "networkApprovalContext.protocol") is .Some(a) && dig_str(p, "networkApprovalContext.host") is .Some(b) { on.push("network: $a://$b") }
+        let command = get(p, "command")
+        if command is .List { .. } { on.push(std.text.join(strings(command), " ")) } else if command is .Str(s) { on.push(s.clone()) }
+    } else if method == CODEX_EDIT {
+        tool = "Edit"
+        if files is .Some(f) && f != "" { on.push(f.clone()) }
+        if text_of(p, "grantRoot") != "" { on.push("grant root: ${text_of(p, "grantRoot")}") }
+    } else {
+        let fs = dig(p, "permissions.fileSystem")
+        let writes = strings(get(fs, "write"))
+        for e in list_of(fs, "entries") {
+            if text_of(e, "access") != "write" { continue }
+            let to = get(e, "path")
+            if or_else(field(to, "path"), field(to, "pattern")) is .Some(x) { writes.push(x) } else if dig_str(to, "value.kind") is .Some(x) { writes.push("<$x>") }
+        }
+        if !writes.is_empty() { on.push("write ${std.text.join(writes, ", ")}") }
+        if is_true(dig(p, "permissions.network"), "enabled") { on.push("network") }
+    }
+    if tool != "Command" && text_of(p, "reason") != "" { on.push("reason: ${text_of(p, "reason")}") }
+    "$tool: ${preview_long(if on.is_empty() { method.clone() } else { std.text.join(on, "; ") })}"
+}
+/// What an ACP harness asks: its title and kind, and what it would act on in its own words.
+pub fn acp_asks(p: std.json.Value) -> str {
+    let call = get(p, "toolCall")
+    let raw = get(call, "rawInput")
+    let on: Option<str> = .None
+    for k in ["command", "cmd", "path", "file_path"] { if on is .None { on = wordy(get(raw, k)) } }
+    if on is .None && list_of(call, "locations").len() > 0 { on = wordy(get(list_of(call, "locations")[0], "path")) }
+    if on is .None && !raw.is_null() && raw.encode() != "{}" { on = .Some(raw.encode()) }
+    let kind = wordy(get(call, "kind"))
+    let parts: Vec<str> = []
+    for x in [wordy(get(call, "title")), kind.clone(), on] { if x is .Some(s) { parts.push(s.clone()) } }
+    "${kind ?? "tool"}: ${preview_long(if parts.is_empty() { ACP_ASK } else { std.text.join(parts, "; ") })}"
+}
+
+/// One session and one turn with `codex app-server`, or with an ACP harness.
+priv fn rpc_talk(d: Daemon, harness: str, mut c: std.sys.IoChild, mut k: Talk, prompt: str) -> Outcome needs { World } fails { Failed } {
+    let acp = harness != "codex"
+    let me = obj([("name", js("lightbulb")), ("version", js(VERSION))])
+    let hello = if acp {
+        obj([("protocolVersion", jn(1)), ("clientInfo", me), ("clientCapabilities", obj([("fs", obj([("readTextFile", jb(false)), ("writeTextFile", jb(false))])), ("terminal", jb(false))]))])
+    } else { obj([("clientInfo", me)]) }
+    if !tell(mut c, rpc_call(acp, 1, "initialize", hello)) { fail Failed { why: AT_ONCE } }
+    let r = k.response(d, mut c, 1)?
+    if acp && int_of(r, "protocolVersion") != .Some(1) { fail Failed { why: "the worker's $harness does not speak ACP version 1" } }
+    if !acp && !tell(mut c, obj([("method", js("initialized")), ("params", obj([]))])) { fail Failed { why: AT_ONCE } }
+    // Codex's approvals go to the person, never to its own reviewer.
+    let start = if acp { rpc_call(true, 2, "session/new", obj([("cwd", js(k.w.folder)), ("mcpServers", jlist([]))])) }
+        else { rpc_call(false, 2, "thread/start", obj([("cwd", js(k.w.folder)), ("approvalsReviewer", js("user"))])) }
+    if !tell(mut c, start) { fail Failed { why: AT_ONCE } }
+    r = k.response(d, mut c, 2)?
+    let session = (if acp { field(r, "sessionId") } else { dig_str(r, "thread.id") }) ?? ""
+    if !is_word(session, 128) || session == "new" { fail Failed { why: "the worker's harness named no valid ${if acp { "session" } else { "thread" }}" } }
+    rekey_worker(d, mut k.w, session)
+    let input = jlist([obj([("type", js("text")), ("text", js(prompt))])])
+    let turn = if acp { rpc_call(true, 3, "session/prompt", obj([("sessionId", js(session)), ("prompt", input)])) } else { rpc_call(false, 3, "turn/start", obj([("threadId", js(session)), ("input", input)])) }
+    if !tell(mut c, turn) { fail Failed { why: NO_PROMPT } }
+    let last = ""
+    // The files each change touches, by item; and whether an ACP message starts a new one.
+    let files: Map<str, str> = Map.new()
+    let after_tool = false
+    loop {
+        let line = match k.next(d, mut c, .None) {
+            .Line(l) => l.clone(),
+            .Answer(req, allow, _) => {
+                if !tell(mut c, rpc_answer(req, allow)) { return failed_with(last) }
+                continue
+            }
+            .Broke(why) => return failed_with(if acp && last != "" { last } else { why.clone() }),
+            _ => return failed_with(if acp && last == "" { "the worker's harness exited" } else { last }),
+        }
+        let v = parse_json(line) ?? continue
+        let method = text_of(v, "method")
+        let p = get(v, "params")
+        let ours = text_of(p, if acp { "sessionId" } else { "threadId" }) == session
+        if method == "" {
+            if int_of(v, "id") != .Some(3) { continue }
+            if has_key(v, "error") { return failed_with(dig_str(v, "error.message") ?? (if acp { "the prompt was refused" } else { "the turn was refused" })) }
+            if !acp { continue }
+            let stop = dig_str(v, "result.stopReason") ?? ""
+            if stop == "end_turn" { return Outcome { status: "done", body: last } }
+            return failed_with(if last == "" { "the worker's harness stopped: $stop" } else { last })
+        }
+        if has_key(v, "id") {
+            let asks = if acp { method == ACP_ASK } else { method == CODEX_COMMAND || method == CODEX_EDIT || method == CODEX_ALLOW }
+            if asks {
+                let item = text_of(p, "itemId")
+                let text = if acp { acp_asks(p) } else { codex_asks(method, p, files.lookup(item)) }
+                if (!acp || ours) && k.ask(d, get(v, "id").encode(), v, text) { continue }
+            }
+            if !tell(mut c, if asks { rpc_answer(v, false) } else { rpc_unasked(v, acp) }) { return failed_with(last) }
+            continue
+        }
+        match method {
+            "session/update" => {
+                if !acp || !ours { continue }
+                let u = get(p, "update")
+                match text_of(u, "sessionUpdate") {
+                    "agent_message_chunk" => if dig_str(u, "content.type") == .Some("text") {
+                        if after_tool { last = ""; after_tool = false }
+                        last.push(dig_str(u, "content.text") ?? "")
+                    },
+                    "tool_call" => after_tool = true,
+                    _ => {}
+                }
+            }
+            "item/started" => if dig_str(p, "item.type") == .Some("fileChange") {
+                files.insert(dig_str(p, "item.id") ?? "", std.text.join([x for e in items(dig(p, "item.changes")) if field(e, "path") is .Some(x)], ", "))
+            },
+            "item/completed" => if ours && dig_str(p, "item.type") == .Some("agentMessage") { last = dig_str(p, "item.text") ?? "" },
+            // Answered without us.
+            "serverRequest/resolved" => k.drop_ask(d, get(p, "requestId").encode()),
+            "turn/completed" => if ours && !acp {
+                if dig_str(p, "turn.status") == .Some("completed") { return Outcome { status: "done", body: last } }
+                return failed_with(dig_str(p, "turn.error.message") ?? last)
+            },
+            _ => {}
+        }
+    }
+    failed_with(last)
+}
+
+// ---- OpenCode: its server over HTTP/1.1 ---------------------------------------------------------
+
+/// One request to a worker's own loopback server, and what has come back of its answer.
+linear struct Flow {
+    fd: std.os.Fd
+    from: Rx
+    rx: std.bytes.Bytes
+    body: std.bytes.Bytes
+    /// 0 until its head was read.
+    status: i64
+    chunked: bool
+    left: Option<u64>
+    done: bool
+}
+priv fn Flow.close(move f: Flow) needs { World } {
+    let Flow { fd, from, .. } = move f
+    from.close()
+    std.sys.Net.close_quiet(move fd)
+}
+const NO_ANSWER: str = "the connection closed before its answer ended"
+const MAX_REPLY: u64 = 16 << 20
+
+priv fn Harness.open(h: Harness, method: str, path: str, body: str) -> Flow needs { World } fails { Failed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(h.port), .Some(std.os.Timespec { sec: 3, nsec: 0 })) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let accept = if path == "/event" { "text/event-stream" } else { "application/json" }
+    let head = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\nAuthorization: Basic ${h.auth}\r\nAccept: $accept\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let sent = try std.sys.Net.send(fd, head)
+    if sent is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail Failed { why: io_text(e.kind) }
+    }
+    let from = rx_of(fd) catch { Failed { why } => {
+        std.sys.Net.close_quiet(move fd)
+        fail Failed { why }
+    } }
+    Flow { fd, from: move from, rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), status: 0, chunked: false, left: .None, done: false }
+}
+/// Reads what comes within `ms`, at least 1: a time already past would not look at the socket at all.
+priv fn Flow.pump(mut f: Flow, ms: i32) needs { World } fails { Failed } {
+    if f.done { return }
+    let got = try f.from.some(f.fd, (if ms > 0 { ms.to_u64() } else { 1u64 }) * 1_000_000, 1 << 20)
+    let n: u64 = 0
+    match got {
+        .Ok(b) => { n = b.len(); f.rx.push_bytes(b.view_of()) }
+        .Err(e) => { if e.why == TIMED_OUT { return } else { fail Failed { why: e.why } } }
+    }
+    f.digest()?
+    if n > 0 || f.done { return }
+    if f.status == 0 || f.chunked || f.left is .Some(_) { fail Failed { why: NO_ANSWER } }
+    f.done = true
+}
+/// Moves what was read into the answer's head and body.
+priv fn Flow.digest(mut f: Flow) fails { Failed } {
+    if f.status == 0 {
+        // The head is ASCII and comes first, so the text's offsets are the bytes'.
+        let text = std.text.from_utf8_lossy(f.rx.view_of())
+        let .Ok(end) = try text.find("\r\n\r\n") else {
+            if f.rx.len() > 65536 { fail Failed { why: "too many headers" } }
+            return
+        }
+        let top = text[0..end].clone()
+        let lines = top.split("\r\n")
+        let code = if lines[0].starts_with("HTTP/1.") && lines[0].len() >= 12 { parse_n(lines[0][9..12].clone()) } else { Option<u64>.None }
+        f.status = (code ?? fail Failed { why: "not an HTTP response" }).to_i64()
+        for l in lines {
+            let p = split_once(l, ":") ?? continue
+            let x = std.text.trim(p.1)
+            match std.text.trim(p.0).lower() {
+                "content-length" => f.left = .Some(parse_n(x) ?? fail Failed { why: "a bad Content-Length" }),
+                "transfer-encoding" => f.chunked = x.lower().contains("chunked"),
+                _ => {}
+            }
+        }
+        f.rx.consume(end + 4)
+    }
+    if f.chunked {
+        loop {
+            let at = std.bytes.find_byte_opt(f.rx.view_of(), '\n') ?? return
+            let size = hex_n(std.text.trim(std.text.from_utf8_lossy(f.rx.view_range(0, at)).split(";")[0])) ?? fail Failed { why: "a bad chunk size" }
+            if size > MAX_REPLY { fail Failed { why: "a chunk over 16 MiB" } }
+            if size == 0 { f.done = true; return }
+            if f.rx.len() < at + 1 + size + 2 { return }
+            f.body.push_bytes(f.rx.view_range(at + 1, at + 1 + size))
+            f.rx.consume(at + 1 + size + 2)
+        }
+    }
+    let n = f.rx.len()
+    if f.left is .Some(l) { n = std.num.min(n, l); f.left = .Some(l - n) }
+    f.body.push_bytes(f.rx.view_range(0, n))
+    f.rx.consume(n)
+    if f.left == .Some(0) { f.done = true }
+}
+priv fn hex_n(s: str) -> Option<u64> {
+    if s == "" || s.len() > 8 { return .None }
+    let n: u64 = 0
+    let b: [u8] = s
+    for c in b {
+        let x = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = n * 16 + x.to_u64()
+    }
+    .Some(n)
+}
+priv fn Flow.json(f: Flow) -> std.json.Value { parse_json(std.text.from_utf8_lossy(f.body.view_of())) ?? jnull() }
+
+/// One short request and its whole answer.
+// ponytail: the run waits for it (at most `ms`); a server that is slow to take an answer delays only its own worker.
+priv fn Harness.request(h: Harness, method: str, path: str, body: str, ms: u64) -> (i64, std.json.Value) needs { World } fails { Failed } {
+    let f = h.open(method, path, body)?
+    defer f.close()
+    let until = std.sync.wait_clock_ns() + ms * 1_000_000
+    while !f.done {
+        if std.sync.wait_clock_ns() > until || f.body.len() > MAX_REPLY { fail Failed { why: NO_ANSWER } }
+        f.pump(50)?
+    }
+    (f.status, f.json())
+}
+
+/// The events that have come whole; `data` is the one still coming.
+priv fn Flow.events(mut f: Flow, mut data: str) -> Vec<std.json.Value> fails { Failed } {
+    let out: Vec<std.json.Value> = []
+    while std.bytes.find_byte_opt(f.body.view_of(), '\n') is .Some(at) {
+        let l = std.text.from_utf8_lossy(f.body.view_range(0, at))
+        f.body.consume(at + 1)
+        if l.ends_with("\r") { l = l[..l.len() - 1].clone() }
+        if l == "" {
+            if parse_json(data) is .Some(v) { out.push(v) }
+            data = ""
+        } else if l.starts_with("data:") {
+            if data != "" { data.push("\n") }
+            data.push(if l.starts_with("data: ") { l[6..] } else { l[5..] })
+        }
+        if data.len() > MAX_LINE { fail Failed { why: "an event over 1 MiB" } }
+    }
+    if f.body.len() > MAX_LINE { fail Failed { why: "a line over 1 MiB" } }
+    out
+}
+
+const OC_EXITED: str = "the worker's OpenCode exited before it served"
+const OC_LATE: str = "the worker's OpenCode did not start within 30 s"
+const OC_SILENT: str = "the worker's OpenCode stopped answering"
+
+/// Waits for the server to say it listens, and then to be healthy.
+priv fn opencode_ready(d: Daemon, h: Harness, mut c: std.sys.IoChild, mut k: Talk) needs { World } fails { Failed } {
+    let until = late()
+    loop {
+        match k.next(d, mut c, .Some(until)) {
+            .Line(l) => if l.contains("listening on http://127.0.0.1:${h.port}") { break },
+            .Late => fail Failed { why: OC_LATE },
+            _ => fail Failed { why: OC_EXITED },
+        }
+    }
+    loop {
+        if (try c.try_wait()).ok() is .Some(x) && x is .Some(_) { fail Failed { why: OC_EXITED } }
+        let r: Option<(i64, std.json.Value)> = try h.request("GET", "/global/health", "", 1000)
+        if r is .Some(x) {
+            if x.0 == 200 && is_true(x.1, "healthy") { return }
+            if x.0 == 401 { fail Failed { why: "the worker's OpenCode refused its password" } }
+        }
+        if std.sync.wait_clock_ns() > until { fail Failed { why: OC_LATE } }
+        if d.is_stopping() { fail Failed { why: OC_EXITED } }
+        sleep_ms(100)
+    }
+}
+pub fn opencode_asks(p: std.json.Value) -> str {
+    let tool = or_else(wordy(get(p, "permission")), wordy(get(p, "type")))
+    let parts: Vec<str> = []
+    for x in [or_else(wordy(get(p, "title")), wordy(dig(p, "metadata.title"))), tool.clone(), or_else(wordy(get(p, "patterns")), wordy(get(p, "pattern")))] { if x is .Some(s) { parts.push(s.clone()) } }
+    "${tool ?? "tool"}: ${preview_long(if parts.is_empty() { "permission.asked" } else { std.text.join(parts, "; ") })}"
+}
+priv fn opencode_end(status: i64, v: std.json.Value, last: str) -> Outcome {
+    if status != 200 { return failed_with(if last == "" { "the worker's OpenCode refused the turn: HTTP $status" } else { last }) }
+    let e = dig(v, "info.error")
+    if !e.is_null() { return failed_with(or_else(dig_str(e, "data.message"), field(e, "name")) ?? "the worker's OpenCode failed the turn") }
+    Outcome { status: "done", body: std.text.join([x for p in list_of(v, "parts") if text_of(p, "type") == "text" && field(p, "text") is .Some(x)], "\n") }
+}
+
+/// A session on its server and one message as the turn, its events followed meanwhile.
+priv fn opencode_talk(d: Daemon, h: Harness, mut c: std.sys.IoChild, mut k: Talk, prompt: str) -> Outcome needs { World } fails { Failed } {
+    opencode_ready(d, h, mut c, mut k)?
+    let made = h.request("POST", "/session", obj([("title", js("Lightbulb worker"))]).encode(), 30_000) catch { _ => fail Failed { why: OC_SILENT } }
+    if made.0 != 200 { fail Failed { why: "the worker's OpenCode refused a session: HTTP ${made.0}" } }
+    let session = text_of(made.1, "id")
+    if !is_word(session, 128) || session == "new" { fail Failed { why: "the worker's OpenCode named no valid session" } }
+    rekey_worker(d, mut k.w, session)
+    let events = h.open("GET", "/event", "") catch { Failed { why } => fail Failed { why: "the worker's OpenCode sent no events: $why" } }
+    defer events.close()
+    let until = late()
+    while events.status == 0 {
+        events.pump(50) catch { Failed { why } => fail Failed { why: "the worker's OpenCode sent no events: $why" } }
+        if std.sync.wait_clock_ns() > until || d.is_stopping() { fail Failed { why: OC_SILENT } }
+    }
+    if events.status != 200 { fail Failed { why: "the worker's OpenCode sent no events: HTTP ${events.status}" } }
+    let turn = h.open("POST", "/session/$session/message", obj([("parts", jlist([obj([("type", js("text")), ("text", js(prompt))])]))]).encode()) catch { _ => fail Failed { why: OC_SILENT } }
+    defer turn.close()
+    let s = Heeding { session: session.clone(), ours: [session.clone()] }
+    let data = ""
+    loop {
+        if d.is_stopping() { return failed_with(s.last) }
+        while k.next_answer(d) is .Some(a) {
+            let body = if a.1 { obj([("reply", js("once"))]) } else { obj([("reply", js("reject")), ("message", js(a.2))]) }
+            let r: Option<(i64, std.json.Value)> = try h.request("POST", "/permission/${text_of(a.0, "id")}/reply", body.encode(), 10_000)
+            // A 404: it was answered already, or is gone.
+            if r is .Some(x) && x.0 != 200 && x.0 != 404 { return failed_with(if s.last == "" { "the worker's OpenCode refused an answer: HTTP ${x.0}" } else { s.last.clone() }) }
+        }
+        let heard = try {
+            events.pump(50)?
+            events.events(mut data)?
+        }
+        for e in (if heard is .Ok(x) { x.clone() } else { [] }) { if s.heed(d, h, mut k, e) is .Some(o) { return o } }
+        let r = try turn.pump(0)
+        if r is .Err(_) || turn.body.len() > MAX_REPLY { return failed_with(if s.last == "" { OC_SILENT } else { s.last.clone() }) }
+        if turn.done { return opencode_end(turn.status, turn.json(), s.last) }
+        if heard is .Err(_) || events.done { return failed_with(if s.last == "" { "the worker's OpenCode event stream ended" } else { s.last.clone() }) }
+        // Its own output is read and let go, or it would stop at a full pipe.
+        if !k.ended {
+            let n = c.read_stdout_within(mut k.rx, 1_000_000) catch { _ => 1 }
+            if n == 0 { k.ended = true }
+            k.rx.clear()
+        }
+    }
+    failed_with(s.last)
+}
+
+/// What the events have told: the session and its subagents', and the worker's latest words.
+struct Heeding {
+    session: str
+    ours: Vec<str>
+    assistant: Vec<str> = []
+    part: str = ""
+    last: str = ""
+}
+/// Follows one event; how the turn ends when it does.
+priv fn Heeding.heed(mut s: Heeding, d: Daemon, h: Harness, mut k: Talk, e: std.json.Value) -> Option<Outcome> needs { World } {
+    let kind = text_of(e, "type")
+    // Unanswerable in any other shape, so the turn ends rather than waits.
+    if kind.starts_with("permission.") && kind != "permission.asked" && kind != "permission.replied" { return .Some(failed_with("this OpenCode asks in a way the worker host does not read yet")) }
+    let p = get(e, "properties")
+    if kind == "session.created" || kind == "session.updated" {
+        if dig_str(p, "info.parentID") is .Some(parent) && s.ours.contains(parent) && dig_str(p, "info.id") is .Some(child) && !s.ours.contains(child) { s.ours.push(child) }
+        return .None
+    }
+    let from = field(p, "sessionID") ?? return .None
+    if !s.ours.contains(from) { return .None }
+    // The worker's own words are its session's, never a subagent's.
+    let root = from == s.session
+    let id = text_of(p, "id")
+    let valid = is_word(id, 128) && id != "new"
+    match kind {
+        "permission.asked" => if valid && !k.ask(d, id, p, opencode_asks(p)) {
+            let _ = try h.request("POST", "/permission/$id/reply", obj([("reply", js("reject")), ("message", js(NOT_ASKED))]).encode(), 10_000)
+        },
+        "permission.replied" => k.drop_ask(d, text_of(p, "requestID")),
+        "question.asked" => if valid { let _ = try h.request("POST", "/question/$id/reject", "", 10_000) },
+        "message.updated" => if root && dig_str(p, "info.role") == .Some("assistant") && dig_str(p, "info.id") is .Some(m) && !s.assistant.contains(m) { s.assistant.push(m) },
+        "message.part.updated" => {
+            let x = get(p, "part")
+            if root && s.assistant.contains(text_of(x, "messageID")) && text_of(x, "type") == "text" && !is_true(x, "synthetic") {
+                s.part = text_of(x, "id")
+                s.last = text_of(x, "text")
+            }
+        }
+        "message.part.delta" => if root && text_of(p, "field") == "text" && s.assistant.contains(text_of(p, "messageID")) {
+            if text_of(p, "partID") != s.part {
+                s.part = text_of(p, "partID")
+                s.last = ""
+            }
+            s.last.push(text_of(p, "delta"))
+        },
+        _ => {}
+    }
+    .None
+}
+
+test "a config with comments reads, and an argv past the person does not start" {
+    let c = parse_json(uncommented("{ // a\n \"u\": \"http://x\", /* b */ \"l\": [1, 2, ], }")) ?? jnull()
+    assert text_of(c, "u") == "http://x"
+    assert list_of(c, "l").len() == 2
+    assert is_launchable("/opt/yolo/claude", ["-p", "--automation"])
+    for a in ["--force=true", "--permission-mode=dontAsk", "--x-yolo", "--auto"] { assert !is_launchable("claude", [a.clone()]) }
+    assert !is_launchable("", [])
+}
+test "only a one-time option answers an ACP prompt" {
+    let req = parse_json("{\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"a\"},{\"kind\":\"reject_once\",\"optionId\":\"r\"}]}}") ?? jnull()
+    assert dig_str(rpc_answer(req, true), "result.outcome.outcome") == .Some("cancelled")
+    assert dig_str(rpc_answer(req, false), "result.outcome.optionId") == .Some("r")
+}
+test "a release is installed when strictly newer, once" {
+    assert should_update("0.3.2", "v0.10.0", "") && should_update("0.3.2", "v0.3.4", "v0.3.3")
+    assert !should_update("0.3.3", "v0.3.3", "") && !should_update("0.3.3", "v0.3.2", "") && !should_update("0.3.2", "latest", "") && !should_update("0.3.2", "v0.3.3", "v0.3.3")
+}

@@ -1,0 +1,237 @@
+/// The command line: what each command takes is read from its own help text, and errors read as the
+/// Rust version's (clap) do.
+namespace lightbulb
+
+pub struct Args { command: str, words: Vec<str>, options: Map<str, str> }
+
+pub fn Args.has(a: Args, name: str) -> bool { a.options.contains(name) }
+pub fn Args.option(a: Args, name: str) -> Option<str> { a.options.lookup(name) }
+
+/// What to print instead of running a command, and the exit code.
+pub struct Usage { text: str, code: u8 }
+
+priv struct Takes { name: str, value: str, values: str }
+priv fn shown(t: Takes) -> str { std.text.trim("--${t.name} ${t.value}") }
+
+/// What cannot be given together: the command, an option, and an option or "[URL]" for a word.
+const CONFLICTS: [(str, str, str); 5] = [
+    ("daemon", "install", "uninstall"), ("invite", "new", "once"), ("memory list", "team", "me"), ("relay", "clear", "[URL]"), ("update", "auto", "version"),
+]
+
+/// The part of `s` between `a` and `b`; "" when it is not there.
+pub fn between(s: str, a: str, b: str) -> str {
+    let .Some(p) = split_once(s, a) else { return "" }
+    if split_once(p.1, b) is .Some(q) { q.0.clone() } else { "" }
+}
+
+/// The lines under `head` that name something.
+priv fn section(help: str, head: str) -> Vec<Takes> {
+    let out: Vec<Takes> = []
+    let inside = false
+    for l in help.lines() {
+        if l == head { inside = true; continue }
+        if !l.starts_with(" ") && l != "" { inside = false }
+        if !inside { continue }
+        let t = std.text.trim(l)
+        let values = between(l, "[possible values: ", "]")
+        if head == "Options:" {
+            let .Some(p) = split_once(t, "--") else { continue }
+            if p.0 != "" && p.0 != "-h, " { continue }
+            let name = p.1.split(" ")[0].clone()
+            out.push(Takes { name, value: if p.1.starts_with("$name <") { "<${between(p.1, "<", ">")}>" } else { "" }, values })
+        } else if l.starts_with("  ") && !l.starts_with("   ") {
+            out.push(Takes { name: t.split(" ")[0].clone(), value: "", values })
+        }
+    }
+    out
+}
+
+priv fn usage_line(help: str) -> str { between(help, "Usage: ", "\n") }
+/// The usage with what must be given, what was, and what to give it.
+priv fn used_line(help: str, used: Vec<str>) -> str {
+    let w = [w.clone() for w in usage_line(help).split(" ") if w != "[OPTIONS]"]
+    let places = [x.clone() for x in w if (x.starts_with("<") || x.starts_with("[")) && x != "<NAME>"]
+    let out = [x.clone() for x in w if !places.contains(x) && !used.contains("$x <NAME>") && !(x == "<NAME>" && used.any({ u => u.ends_with("<NAME>") }))]
+    for u in used { out.push(u.clone()) }
+    out.append_cloned(places)
+    std.text.join(out, " ")
+}
+priv fn needed_line(help: str) -> str { used_line(help, []) }
+priv fn bad(text: str, usage: str) -> Usage {
+    let u = if usage == "" { "" } else { "\nUsage: $usage\n" }
+    Usage { text: "error: $text\n$u\nFor more information, try '--help'.", code: 2 }
+}
+
+/// How alike two words are, 0 to 1 (Jaro's measure, as clap uses it).
+priv fn alike(a: str, b: str) -> f64 {
+    let (n, m) = (a.len(), b.len())
+    if n == 0 || m == 0 { return if n == m { 1.0 } else { 0.0 } }
+    let half = std.num.max(n, m) / 2
+    let reach = if half > 0 { half - 1 } else { 0u64 }
+    let (got_a, got_b): (Vec<bool>, Vec<bool>) = (Vec.filled(n, false), Vec.filled(m, false))
+    let same: u64 = 0
+    for i in 0..n {
+        for j in (if i > reach { i - reach } else { 0u64 })..std.num.min(m, i + reach + 1) {
+            if got_b[j] || a.byte(i) != b.byte(j) { continue }
+            got_a[i] = true
+            got_b[j] = true
+            same += 1
+            break
+        }
+    }
+    if same == 0 { return 0.0 }
+    let (turned, j): (u64, u64) = (0, 0)
+    for i in 0..n {
+        if !got_a[i] { continue }
+        while !got_b[j] { j += 1 }
+        if a.byte(i) != b.byte(j) { turned += 1 }
+        j += 1
+    }
+    let k = same.to_f64()
+    (k / n.to_f64() + k / m.to_f64() + (k - (turned / 2).to_f64()) / k) / 3.0
+}
+priv fn bare(x: str) -> str { if x.starts_with("--") { x[2..].clone() } else { x.clone() } }
+/// Those of `all` that `w` may be a slip for, the likeliest last.
+priv fn near(w: str, all: Vec<str>) -> Vec<str> {
+    let out = [(alike(bare(w), bare(a)), a.clone()) for a in all if alike(bare(w), bare(a)) > 0.7]
+    out.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    [x.1.clone() for x in out]
+}
+priv fn tip(what: str, w: str, all: Vec<str>) -> str {
+    let n = near(w, all)
+    if n.is_empty() { return "" }
+    let named = std.text.join(["'$x'" for x in n], ", ")
+    if n.len() == 1 { "\n\n  tip: a similar $what exists: $named" } else { "\n\n  tip: some similar ${what}s exist: $named" }
+}
+
+pub fn parse_args(given: Vec<str>) -> Args fails { Usage } {
+    let first = if given.is_empty() { "" } else { given[0].clone() }
+    if first == "" { fail Usage { text: help_of(""), code: 2 } }
+    if first == "-h" || first == "--help" || (first == "help" && given.len() == 1) { fail Usage { text: help_of(""), code: 0 } }
+    if first == "-V" || first == "--version" { fail Usage { text: "lightbulb $VERSION\n", code: 0 } }
+    let at: u64 = 1
+    if first == "help" {
+        let of = std.text.join([g.clone() for g in given[1..]], " ")
+        let h = help_of(of)
+        if h == "" { fail bad("unrecognized subcommand '$of'", "lightbulb <COMMAND>") }
+        fail Usage { text: h, code: 0 }
+    }
+    if first.starts_with("-") {
+        let t = tip("argument", first, ["--help", "--version"])
+        fail bad("unexpected argument '$first' found$t", if t == "" { "lightbulb <COMMAND>" } else { "lightbulb ${between(t, "exists: '", "'")} <COMMAND>" })
+    }
+    let command = first.clone()
+    let help = help_of(command)
+    if help == "" || command.contains(" ") { fail Usage { text: "Unknown command: $first. Run lightbulb --help.", code: 2 } }
+    if usage_line(help).ends_with("<COMMAND>") {
+        if given.len() < 2 { fail Usage { text: help, code: 2 } }
+        let sub = given[1].clone()
+        if sub == "-h" || sub == "--help" || sub == "help" {
+            let h = if given.len() > 2 && help_of("$command ${given[2]}") != "" { help_of("$command ${given[2]}") } else { help }
+            fail Usage { text: h, code: 0 }
+        }
+        if sub.starts_with("-") {
+            let t = tip("argument", sub, ["--help"])
+            fail bad("unexpected argument '$sub' found$t", if t == "" { usage_line(help) } else { "lightbulb $command --help <COMMAND>" })
+        }
+        if help_of("$command $sub") == "" { fail bad("unrecognized subcommand '$sub'${tip("subcommand", sub, [x.name.clone() for x in section(help, "Commands:")])}", usage_line(help)) }
+        command = "$command $sub"
+        help = help_of(command)
+        at = 2
+    }
+    let takes = section(help, "Options:")
+    // Only the service's own call of `setup` uses it, so the help does not name it.
+    if command == "setup" { takes.push(Takes { name: "refresh", value: "", values: "" }) }
+    let places = section(help, "Arguments:")
+    let many = !places.is_empty() && places[places.len() - 1].name.ends_with("...")
+    let raw = command == "config" || command == "workers"
+    let out = Args { command: command.clone(), words: [], options: Map.new() }
+    let plain_only = false
+    // Each option given, as the usage names it.
+    let used: Vec<str> = []
+    let word_first = false
+    while at < given.len() {
+        let w = given[at].clone()
+        at += 1
+        if plain_only || !w.starts_with("-") || w == "-" || (raw && !(out.words.is_empty() && (w == "-h" || w == "--help"))) {
+            if out.words.len() >= places.len() && !many { fail bad("unexpected argument '$w' found", usage_line(help)) }
+            let p = places[if out.words.len() < places.len() { out.words.len() } else { places.len() - 1 }]
+            if p.values != "" && !p.values.split(", ").any({ x => x == w }) {
+                fail bad("invalid value '$w' for '${p.name}'\n  [possible values: ${p.values}]${tip("value", w, [x.clone() for x in p.values.split(", ")])}", "")
+            }
+            if used.is_empty() { word_first = true }
+            out.words.push(w)
+            continue
+        }
+        if w == "--" { plain_only = true; continue }
+        if w == "-h" || w == "--help" { fail Usage { text: help, code: 0 } }
+        let named = split_once(w, "=")
+        let flag = if named is .Some(p) { p.0.clone() } else { w.clone() }
+        let found = takes.find { t => "--${t.name}" == flag }
+        let .Some(o) = found else {
+            let names = ["--${t.name}" for t in takes]
+            names.push("--help")
+            let slip = near(flag, names)
+            let whole = if used.is_empty() && out.words.is_empty() { usage_line(help) } else { used_line(help, used) }
+            if slip.is_empty() || !flag.starts_with("--") { fail bad("unexpected argument '$flag' found${if places.is_empty() { "" } else { "\n\n  tip: to pass '$flag' as a value, use '-- $flag'" }}", whole) }
+            let best = slip[slip.len() - 1]
+            for t in takes { if "--${t.name}" == best && !used.contains(shown(t)) { used.push(shown(t)) } }
+            if best == "--help" { used.push(best.clone()) }
+            fail bad("unexpected argument '$flag' found\n\n  tip: a similar argument exists: '$best'", if best == "--refresh" { usage_line(help) } else { used_line(help, used) })
+        }
+        if out.has(o.name) { fail bad("the argument '${shown(o)}' cannot be used multiple times", usage_line(help)) }
+        used.push(shown(o))
+        if o.value == "" {
+            if named is .Some(p) { fail bad("unexpected value '${p.1}' for '$flag' found; no more were expected", used_line(help, [flag])) }
+            out.options.insert(o.name.clone(), "true")
+            continue
+        }
+        let value = if named is .Some(p) { p.1.clone() } else if at < given.len() && (!given[at].starts_with("-") || given[at] == "-") {
+            at += 1
+            given[at - 1].clone()
+        } else { fail bad("a value is required for '$flag ${o.value}' but none was supplied", "") }
+        if o.values != "" && !o.values.split(", ").any({ x => x == value }) {
+            fail bad("invalid value '$value' for '$flag ${o.value}'\n  [possible values: ${o.values}]${tip("value", value, [x.clone() for x in o.values.split(", ")])}", "")
+        }
+        out.options.insert(o.name.clone(), value)
+    }
+    for c in CONFLICTS {
+        if c.0 != command || !out.has(c.1) || !(if c.2.starts_with("[") { !out.words.is_empty() } else { out.has(c.2) }) { continue }
+        // The one given first is named first.
+        let word = c.2.starts_with("[")
+        let both: Vec<str> = []
+        if word { both.push(c.2.clone()) }
+        for u in used { if takes.any({ t => (t.name == c.1 || t.name == c.2) && shown(t) == u }) { both.push(u.clone()) } }
+        if word && !word_first { both.reverse() }
+        let (x, y) = (both[0].clone(), both[1].clone())
+        used.retain { u => u != y }
+        if word && word_first { fail bad("the argument '$x' cannot be used with '$y'", "lightbulb $command <${between(x, "[", "]")}>") }
+        fail bad("the argument '$x' cannot be used with '$y'", used_line(help, used))
+    }
+    let missing: Vec<str> = []
+    if usage_line(help).contains("--as <NAME>") && !out.has("as") { missing.push("  --as <NAME>") }
+    for i in 0..places.len() { if i >= out.words.len() && places[i].name.starts_with("<") { missing.push("  ${places[i].name}") } }
+    if !missing.is_empty() {
+        fail bad("the following required arguments were not provided:\n${std.text.join(missing, "\n")}", needed_line(help))
+    }
+    out
+}
+
+test "commands, options and errors read as clap's" {
+    let ok = try parse_args(["send", "codex-1", "hi", "there", "--from=x", "--reply-to", "r1"])
+    assert ok is .Ok(a) && a.words == ["codex-1", "hi", "there"] && a.option("from") == .Some("x") && a.option("reply-to") == .Some("r1")
+    let sub = try parse_args(["memory", "team", "on"])
+    assert sub is .Ok(b) && b.command == "memory team" && b.words == ["on"]
+    let raw = try parse_args(["workers", "on", "--offer", "claude"])
+    assert raw is .Ok(c) && c.words == ["on", "--offer", "claude"]
+    let none = try parse_args(["listen"])
+    assert none is .Err(e) && e.code == 2 && e.text == "error: the following required arguments were not provided:\n  --as <NAME>\n\nUsage: lightbulb listen --as <NAME>\n\nFor more information, try '--help'."
+    let bad = try parse_args(["update", "--auto", "x"])
+    assert bad is .Err(f) && f.text == "error: invalid value 'x' for '--auto <AUTO>'\n  [possible values: on, off]\n\nFor more information, try '--help'."
+    let unknown = try parse_args(["frob"])
+    assert unknown is .Err(g) && g.text == "Unknown command: frob. Run lightbulb --help."
+    let slip = try parse_args(["memory", "lst"])
+    assert slip is .Err(h) && h.text.contains("\n\n  tip: some similar subcommands exist: 'list', 'last'\n\nUsage: lightbulb memory <COMMAND>\n")
+    let flag = try parse_args(["send", "--form", "x", "a"])
+    assert flag is .Err(i) && i.text.contains("\n\n  tip: a similar argument exists: '--from'\n\nUsage: lightbulb send --from <FROM> <TARGET> <TEXT>...\n")
+}

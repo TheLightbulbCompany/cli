@@ -1,0 +1,258 @@
+/// What Windows' names and texts look like: nothing here calls Windows, so all of it is tested on any
+/// computer. Port of `src/os/{hook_line,local_name}.rs` and the pure parts of
+/// `src/os/windows/{service,ipc,tools}.rs`, `src/agents/caller.rs` and `src/hook.rs`.
+namespace lightbulb
+
+/// `path` with Windows' own slashes there, as people and programs expect it.
+pub fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
+/// `path` with `/` only.
+pub fn slashed(path: str) -> str { path.replace("\\", "/") }
+
+/// `C:\x`, `C:/x`, `\\host\x` or `/x` elsewhere.
+pub fn is_absolute(path: str) -> bool { is_absolute_as(path, std.os.target() is .Windows) }
+priv fn is_absolute_as(path: str, windows: bool) -> bool {
+    if !windows { return path.starts_with("/") }
+    let p = slashed(path)
+    p.starts_with("//") || (p.len() >= 3 && std.text.is_ascii_alpha(p.byte(0)) && p[1..3] == ":/")
+}
+/// The folders of a `PATH` value to look for programs in. On Windows only the absolute ones: `.` is
+/// wherever a process stands, such as a worker's folder, a teammate's repository.
+pub fn path_dirs(path: str) -> Vec<str> { path_dirs_as(path, std.os.target() is .Windows) }
+priv fn path_dirs_as(path: str, windows: bool) -> Vec<str> {
+    if !windows { return [d.clone() for d in path.split(":") if d != ""] }
+    let all = [d.replace("\"", "") for d in path.split(";")]
+    [d.clone() for d in all if is_absolute_as(d, true)]
+}
+/// The files that run as the program `p`, in order. Never `p` itself on Windows: npm puts a shell
+/// script there.
+pub fn program_files(p: str) -> Vec<str> { if std.os.target() is .Windows { ["$p.exe", "$p.cmd"] } else { [p.clone()] } }
+
+/// The files a coding tool's installers make for its `program` on Windows, in the order to try: the
+/// tool's own installer, then npm's.
+pub fn win_tool_paths(home: str, local: str, roaming: str, program: str) -> Vec<str> {
+    let own: Vec<str> = match program {
+        "claude" => ["$home\\.local\\bin\\claude.exe"],
+        "codex" => ["$local\\Programs\\OpenAI\\Codex\\bin\\codex.exe", "$home\\.codex\\packages\\standalone\\current\\bin\\codex.exe", "$home\\.codex\\packages\\standalone\\current\\codex.exe"],
+        "cursor-agent" => ["$local\\cursor-agent\\cursor-agent.exe", "$local\\cursor-agent\\cursor-agent.cmd"],
+        "grok" => ["$home\\.grok\\bin\\grok.exe"],
+        _ => [],
+    }
+    own.push("$roaming\\npm\\$program.cmd")
+    own
+}
+
+/// A Windows path's file name without `.exe`, and the whole path with `/` for `\`, both lowercase.
+/// What follows `.exe` goes too: a program that updates itself while it runs is renamed aside
+/// (`claude.exe.old.1`) and is still that program.
+pub fn win_names(path: str) -> (str, str) {
+    let full = slashed(path).lower()
+    let parts = full.split("/")
+    (parts[parts.len() - 1].split(".exe")[0].clone(), full)
+}
+
+/// What some Windows shell reads as more than a letter of a name, even between double quotes.
+priv fn shell_reads(c: u32) -> bool {
+    match c { '$' | '%' | '[' | '`' | '"' | 0x201C | 0x201D | 0x201E => true, _ => is_control(c) }
+}
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+/// `exe args` as a hook line for the shells Windows' agents choose (`cmd`, Windows PowerShell, `pwsh`,
+/// Git Bash); `None` when no form of it is safe in every one. Forward slashes, and double quotes
+/// around just the folder names that need them, `C:/Users/"Ana O'Neil"/x.exe` (PowerShell takes a
+/// path quoted whole for a string, not a command). Never a line that starts `cmd` with switches: Git
+/// Bash turns those into folder names.
+pub fn win_hook_line(exe: str, args: str) -> Option<str> {
+    let path = slashed(exe)
+    // Only a path on a drive was measured: not a share, nor `\\?\C:\x`.
+    let .Some(p) = split_once(path, ":/") else { return .None }
+    if p.0.len() != 1 || !std.text.is_ascii_alpha(p.0.byte(0)) { return .None }
+    for c in p.1.chars() { if shell_reads(c) { return .None } }
+    let parts: Vec<str> = []
+    for x in p.1.split("/") {
+        let plain = true
+        for c in x.chars() { if !(std.text.is_alphanumeric(c) || c == '.' || c == '-' || c == '_' || c == '~') { plain = false } }
+        parts.push(if plain { x.clone() } else { "\"$x\"" })
+    }
+    .Some("${p.0}:/${std.text.join(parts, "/")} $args")
+}
+
+priv fn units16(s: str) -> u64 { wide(s).len() - 1 }
+
+/// `wire`, the name a teammate's computer gave a file, as one plain file name on Windows: `_` for each
+/// character it refuses or reads as more than a letter (`:` starts a stream, `\` a folder), no dot or
+/// space at the end (it drops them), and never a device (`con`, `NUL.tar.gz`).
+pub fn local_name(wire: str) -> str {
+    let name = ""
+    for c in wire.chars() {
+        let bad = is_control(c) || (match c { '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => true, _ => false })
+        name.push(if bad { "_" } else { std.text.from_scalar(c) })
+    }
+    while name.ends_with(".") || name.ends_with(" ") { name = name[0..name.len() - 1].clone() }
+    if name == "" { return "file" }
+    if !is_device(name) { return name }
+    // With no room for one more, the `_` takes the first letter's place.
+    if units16(name) == 255 { "_${name[1..]}" } else { "_$name" }
+}
+/// Whether Windows takes `name` for a device, whatever folder it is in: the part before its first
+/// dot, without the spaces after it.
+priv fn is_device(name: str) -> bool {
+    let base = name.split(".")[0].clone()
+    while base.ends_with(" ") { base = base[0..base.len() - 1].clone() }
+    let b = std.text.upper(base)
+    match b { "CON" | "PRN" | "AUX" | "NUL" | "CONIN$$" | "CONOUT$$" => return true, _ => {} }
+    if !b.starts_with("COM") && !b.starts_with("LPT") { return false }
+    // Windows counts the superscript digits too.
+    match b[3..] { "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true, _ => false }
+}
+
+/// What every pipe name starts with; 32 lowercase hex digits follow.
+pub const PIPE_START: str = "\\\\.\\pipe\\lightbulb-"
+priv fn is_secret(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..32 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+/// The first line on every connection. Clients compare it whole, so it never changes but for the proof.
+pub fn pipe_hello(proof: str) -> str { "{\"event\":\"hello\",\"proof\":\"$proof\"}\n" }
+/// The pipe that the text of a `sock` file names (one of ours, nothing else that a path could open),
+/// and the line it must greet with.
+pub fn read_sock(text: str) -> Option<(str, str)> {
+    let .Some(p) = split_once(text, "\n") else { return .None }
+    if text.len() > 128 || !p.0.starts_with(PIPE_START) || !is_secret(p.0[PIPE_START.len()..]) || !is_secret(p.1) { return .None }
+    .Some((p.0.clone(), pipe_hello(p.1)))
+}
+
+/// The task that keeps `starter daemon` running: from sign-in, and every minute, which does nothing
+/// while it runs (Task Scheduler has no shorter way back after a crash). Without a time limit in its
+/// settings a task has one of 72 hours. The usual priority, 7, is below normal.
+pub fn task_xml(starter: str, sid: str) -> str {
+    r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>@SID</UserId></LogonTrigger>
+    <TimeTrigger><Enabled>true</Enabled><StartBoundary>2020-01-01T00:00:00</StartBoundary><Repetition><Interval>PT1M</Interval></Repetition><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></TimeTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>@SID</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>@STARTER</Command><Arguments>daemon</Arguments></Exec></Actions>
+</Task>
+"#.replace("@SID", sid).replace("@STARTER", xml(starter))
+}
+
+/// Whether the folder `dir` is in the user's `Path` value `path`, as it is or under `%USERPROFILE%`
+/// (which only a value of the type `REG_EXPAND_SZ`, 2, stands for anything in).
+pub fn path_has(kind: u32, path: str, dir: str, profile: str) -> bool {
+    let want = plain_dir(dir)
+    let at = plain_dir(profile)
+    for p in path.split(";") {
+        let x = plain_dir(p)
+        if x == want || (kind == 2 && at != "" && x.replace("%userprofile%", at) == want) { return true }
+    }
+    false
+}
+priv fn plain_dir(s: str) -> str {
+    let x = s.replace("\"", "").lower()
+    while x.ends_with("\\") { x = x[0..x.len() - 1].clone() }
+    x
+}
+
+/// `name` with each run of `?` and characters outside ASCII as one `*`, which no Windows name holds.
+pub fn loose(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c < 128 && c != '?' { out.push(std.text.from_scalar(c)) } else if !out.ends_with("*") { out.push("*") }
+    }
+    out
+}
+
+/// The program an npm `.cmd` shim runs, from the shim's text and folder; "" when it is none.
+pub fn npm_target(shim: str, folder: str) -> str {
+    for line in shim.lines() {
+        if !line.contains("%*") { continue }
+        let words = line.split("\"")
+        let i = words.len()
+        while i > 0 {
+            i -= 1
+            for start in ["%dp0%\\", "%~dp0\\"] { if words[i].starts_with(start) { return "$folder\\${words[i][start.len()..]}" } }
+        }
+    }
+    ""
+}
+
+test "the line for Windows' shells is exact" {
+    for x in [("C:\\Users\\Ana María O'Neil\\.lightbulb\\connect\\bin\\lightbulb.exe", "C:/Users/\"Ana María O'Neil\"/.lightbulb/connect/bin/lightbulb.exe"),
+        ("C:\\Users\\Ana\\x.exe", "C:/Users/Ana/x.exe"), ("C:/Users/Ana/x.exe", "C:/Users/Ana/x.exe"), ("C:\\tmp\\Maria-é_1.x~\\x.exe", "C:/tmp/Maria-é_1.x~/x.exe"),
+        ("C:\\tmp\\Ольга\\李雷\\x.exe", "C:/tmp/Ольга/李雷/x.exe"), ("C:\\two words\\and more\\x.exe", "C:/\"two words\"/\"and more\"/x.exe"),
+        ("D:\\a&b\\c;d\\x.exe", "D:/\"a&b\"/\"c;d\"/x.exe"), ("C:\\a–b\\c’d\\x.exe", "C:/\"a–b\"/\"c’d\"/x.exe")] {
+        assert win_hook_line(x.0, "hook codex stop") == .Some("${x.1} hook codex stop")
+    }
+    for c in ["$$", "%", "[", "`", "\"", "“", "”", "„", "\n", "\r", "\0"] { assert win_hook_line("C:\\a${c}b\\x.exe", "") is .None && win_hook_line("C:\\a ${c}b\\x.exe", "") is .None }
+    for p in ["\\\\host\\share\\x.exe", "\\\\?\\C:\\a\\x.exe", "C:x.exe", "/opt/x", "x.exe", "CC:/x.exe", ""] { assert win_hook_line(p, "") is .None }
+}
+
+test "a received name is one Windows can hold" {
+    for x in [("report.pdf", "report.pdf"), ("résumé 🎉.txt", "résumé 🎉.txt"), (" two  words.txt", " two  words.txt"), ("a:b.txt", "a_b.txt"), ("x.txt:evil.exe", "x.txt_evil.exe"),
+        ("x.txt::$$DATA", "x.txt__$$DATA"), ("q?*<>|\".md", "q______.md"), ("a\\..\\x.bat", "a_.._x.bat"), ("C:\\Windows\\x.dll", "C__Windows_x.dll"), ("\\\\host\\share\\x", "__host_share_x"),
+        ("a/b", "a_b"), ("a\u{1}b\u{7f}c\u{85}d", "a_b_c_d"), ("notes.txt. .", "notes.txt"), ("run.exe.", "run.exe"), ("run.exe ", "run.exe"), ("a:", "a_"), ("   ", "file"), (". .", "file"), ("", "file"),
+        ("con", "_con"), ("Con .", "_Con"), ("NUL.tar.gz", "_NUL.tar.gz"), ("nul   .txt", "_nul   .txt"), ("com1.txt", "_com1.txt"), ("COM¹", "_COM¹"), ("lpt³.x.y", "_lpt³.x.y"), ("LPT9 .x", "_LPT9 .x"),
+        ("PRN", "_PRN"), ("aux.h", "_aux.h"), ("CONOUT$$", "_CONOUT$$"), ("conin$$.txt", "_conin$$.txt"), ("console.log", "console.log"), ("com.txt", "com.txt"), ("COM10", "COM10"), ("COM⁴", "COM⁴"),
+        ("com1x.txt", "com1x.txt"), ("x.con", "x.con"), ("nul_.txt", "nul_.txt"), ("NUL:", "NUL_"), ("日本1", "日本1")] {
+        assert local_name(x.0) == x.1 && local_name(x.1) == x.1
+    }
+    let longest = "nul.${std.text.repeat("a", 247)}.txt"
+    assert longest.len() == 255 && units16(local_name(longest)) == 255 && local_name(longest).starts_with("_ul.")
+}
+
+test "a sock file names one of our pipes or nothing" {
+    let (a, b) = (std.text.repeat("0a", 16), std.text.repeat("f1", 16))
+    assert read_sock("$PIPE_START$a\n$b") == .Some(("$PIPE_START$a", "{\"event\":\"hello\",\"proof\":\"$b\"}\n"))
+    for t in ["", "$PIPE_START$a", "$PIPE_START$a\n", "C:\\x\n$b", "$PIPE_START${std.text.upper(a)}\n$b", "$PIPE_START$a\n$b\n", "$PIPE_START$a\\..\\x\n$b"] { assert read_sock(t) is .None }
+}
+
+test "PATH, programs and shims" {
+    let home = "C:\\Users\\Ana"
+    let bin = "$home\\.lightbulb\\connect\\bin"
+    assert path_has(1, "C:\\x;$bin\\", bin, home) && path_has(2, "%USERPROFILE%\\.lightbulb\\connect\\BIN", bin, home) && path_has(1, "\"$bin\"", bin, home)
+    assert !path_has(1, "%USERPROFILE%\\.lightbulb\\connect\\bin", bin, home) && !path_has(2, "$bin\\x;", bin, home) && !path_has(2, "", bin, home)
+    assert path_dirs_as("C:\\a;.;\\b;c:d;\"D:/e\";\\\\h\\s;", true) == ["C:\\a", "D:/e", "\\\\h\\s"] && path_dirs_as("/a::/b", false) == ["/a", "/b"]
+    let codex = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n"
+    assert npm_target(codex, "C:\\n") == "C:\\n\\node_modules\\@openai\\codex\\bin\\codex.js"
+    assert npm_target("\"%~dp0\\node_modules\\c\\bin\\claude.exe\"   %*", "C:\\n") == "C:\\n\\node_modules\\c\\bin\\claude.exe" && npm_target("echo hi", "C:\\n") == ""
+    assert win_names("C:\\X\\Claude.exe.old.1").0 == "claude" && win_names("C:\\X\\Node.EXE").1 == "c:/x/node.exe"
+    assert win_tool_paths(home, "L", "R", "codex").len() == 4 && win_tool_paths(home, "L", "R", "opencode") == ["R\\npm\\opencode.cmd"]
+    assert loose("Mar?a é") == "Mar*a *" && loose("MarÃ­a") == loose("Mar?a")
+    let x = task_xml("C:\\a&b\\lightbulbw.exe", "S-1-5-21-7")
+    assert x.contains("<Command>C:\\a&amp;b\\lightbulbw.exe</Command><Arguments>daemon</Arguments>") && x.split("<UserId>S-1-5-21-7</UserId>").len() == 3 && !x.contains("@S")
+}
+
+/// The length of the command line made for `program` and `args`, in UTF-16 units: the program in quotes,
+/// then each argument, in quotes when it is empty or holds a space or a tab; a `"` is escaped, and so is
+/// each backslash before one or before a closing quote.
+pub fn win_line_len(program: str, args: Vec<str>) -> u64 {
+    let all = units16(program) + 2
+    for a in args {
+        let slashes: u64 = 0
+        let quote = a == "" || a.contains(" ") || a.contains("\t")
+        all += 1 + units16(a)
+        for i in 0..a.len() {
+            if a.byte(i) == '"' { all += slashes + 1 }
+            slashes = if a.byte(i) == '\\' { slashes + 1 } else { 0 }
+        }
+        if quote { all += 2 + slashes }
+    }
+    all
+}
+test "a command line's length is the one Windows counts" {
+    // `"x.exe" a "" "b c\\" \\\"`
+    assert win_line_len("x.exe", ["a", "", "b c\\", "\\\""]) == 7 + 2 + 3 + 8 + 5 && win_line_len("é", ["李"]) == 3 + 2
+}

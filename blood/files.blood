@@ -1,0 +1,149 @@
+/// Files and folders, private ones above all. Port of `os::files` in `src/os/unix.rs`.
+namespace lightbulb
+
+const O_WRONLY: i32 = 1
+const O_CREAT: i32 = 512
+const O_TRUNC: i32 = 1024
+const O_EXCL: i32 = 2048
+const O_APPEND: i32 = 8
+
+/// The text of `path`; `None` when it is not there or cannot be read.
+pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+/// Metadata of what `path` leads to; `std.sys.Fs.stat` would tell of a link itself.
+pub fn follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() == .Some(true) }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = follow(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = follow(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return is_file(path) }
+    let st = follow(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (st.mode.to_u32() & 73) != 0
+}
+/// The permission bits of `path`. On Windows they say nothing: who may open a file is in its list.
+pub fn mode_of(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let st = follow(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.mode.to_u32() & 511)
+}
+
+pub fn chmod(path: str, mode: u32) -> bool needs { Os, Win } {
+    if std.os.target() is .Windows { return true }
+    Os.chmod(c_str(path), mode) == 0
+}
+/// Whether only this user can read `path`.
+pub fn is_private(path: str) -> bool needs { std.sys.Fs, Win } {
+    if std.os.target() is .Windows { return win_is_private(path) }
+    ((mode_of(path) ?? 511) & 63) == 0
+}
+
+/// Makes `path` and its parents, only this user's to read.
+pub fn private_dir(path: str) needs { std.sys.Fs, Os, Win } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        win_private_dir(path) catch { Failed { .. } => fail std.sys.io_of(std.os.EACCES, path) }
+        return
+    }
+    let made = "" 
+    for part in path.split("/") {
+        if part == "" { made.push("/"); continue }
+        if made != "" && !made.ends_with("/") { made.push("/") }
+        made.push(part)
+        std.sys.Fs.create_dir_mode(made, 448) catch {
+            std.sys.IoError { kind, path } => if !is_dir(made) { fail std.sys.IoError { kind, path } },
+        }
+    }
+    let _ = chmod(path, 448)
+}
+
+/// Opens `path` for writing with `mode` when it is made here; `extra` are open(2) flags.
+pub fn open_mode(path: str, extra: i32, mode: u32) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    // A new file takes its folder's list there, which for the state folder is this user alone.
+    if std.os.target() is .Windows { return std.sys.Fs.open(path, if extra & O_EXCL != 0 { .CreateNew } else if extra & O_TRUNC != 0 { .Truncate } else if extra & O_APPEND != 0 { .Append } else { .ReadWriteCreate })? }
+    std.os.open(path, O_WRONLY | O_CREAT | extra, mode) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+/// Writes `text` to `path`, which only this user can read when it is made here.
+pub fn write_private(path: str, text: [u8]) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    write_mode(path, text, 384)?
+}
+
+pub fn write_mode(path: str, text: [u8], mode: u32) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_mode(path, O_TRUNC, mode)?
+    let r = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+pub fn append_private(path: str, text: [u8]) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_mode(path, O_APPEND, 384)?
+    let r = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Renames over what is there. On Windows a program that has the file open (an antivirus) holds it up.
+pub fn rename_file(from: str, to: str) needs { std.sys.Fs, Win } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        win_rename(from, to) catch { Failed { .. } => fail std.sys.io_of(std.os.EACCES, to) }
+        return
+    }
+    std.sys.Fs.rename(from, to)?
+}
+
+/// Removes a file; whether it was there.
+pub fn remove_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }
+
+/// `path` with links followed and `..` taken out; itself when it is not there.
+pub fn resolved(path: str) -> str needs { std.sys.Fs } { (try real_path(path)).unwrap_or(path.clone()) }
+/// `path` with links followed, which must be there; on Windows without the `\\?\` that programs and people
+/// do not expect.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    if std.os.target() is .Windows { without_verbatim(real) } else { real }
+}
+/// What parts a path here.
+pub const SEP: str = if std.os.target() is .Windows { "\\" } else { "/" }
+
+/// The folder with links and `..` resolved: its nearest parent that exists, then the rest as given.
+/// One that exists ends in `/`, as the Rust version writes it.
+pub fn resolved_folder(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    while at != "" {
+        if (try real_path(at)).ok() is .Some(real) && is_there(real) {
+            let rest = if at.len() < path.len() { path[at.len()..] } else { "" }
+            return "${without_end(real, SEP)}$SEP${if rest.starts_with(SEP) { rest[1..].clone() } else { rest.clone() }}"
+        }
+        at = parent_of(at)
+    }
+    path.clone()
+}
+
+pub fn without_end(s: str, end: str) -> str { if s.ends_with(end) { s[0..s.len() - end.len()].clone() } else { s.clone() } }
+
+pub fn parent_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+pub fn file_name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+
+test "private files and folders are only this user's" {
+    provide { Cli } {
+        let t = std.test.TempDir.with_prefix("lb")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = "${t.path()}/a/b"
+        private_dir(d)?
+        assert mode_of(d) == .Some(448)
+        write_private("$d/f", "one")?
+        append_private("$d/f", "two")?
+        assert mode_of("$d/f") == .Some(384) && read_opt("$d/f") == .Some("onetwo") && read_opt("$d/g") is .None
+        assert remove_file("$d/f") && !remove_file("$d/f")
+    }
+}

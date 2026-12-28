@@ -13,7 +13,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{endpoint, seed_pair, session, until, Env, Peer, EXE};
+use common::{endpoint, seed_pair, session, until, Env, Peer, bin_exe};
 
 const PAGE_BYTES: usize = 512 * 1024;
 
@@ -164,7 +164,7 @@ async fn test_removed_member_entries_refused() {
     until(10, "B holds it while a member", || {
         held(&b, &ka) == [before.clone()]
     });
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     until(10, "B is gone", || a.status()["peers"]["online"] == 0);
 

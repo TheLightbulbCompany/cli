@@ -24,7 +24,13 @@ use std::os::windows::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-pub const EXE: &str = env!("CARGO_BIN_EXE_lightbulb");
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+pub fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 
 pub struct Env {
     pub state: tempfile::TempDir,
@@ -81,7 +87,7 @@ impl Env {
         let config = format!("lan = {lan}\n{config}");
         std::fs::write(self.state.path().join("config.toml"), config).unwrap();
         let log = std::fs::File::create(self.state.path().join("daemon.log")).unwrap();
-        let mut c = self.base_cmd(Command::new(EXE));
+        let mut c = self.base_cmd(Command::new(bin_exe()));
         c.arg("daemon")
             // No real dialog on the screen of whoever runs the tests: unanswered, unless a test
             // asks for an answer (`dialog`) or a fake `osascript`.

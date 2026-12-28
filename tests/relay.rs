@@ -11,7 +11,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{out, peers, person, seed_pair, session, until, Env, EXE};
+use common::{out, peers, person, seed_pair, session, until, Env, bin_exe};
 
 /// A relay server on the loopback, at `port` (0: any), and its URL.
 /// A fixed port can stay held for a moment after the last server on it shut down: retry.
@@ -197,7 +197,7 @@ async fn team_relay_from_meta_replaces_the_default() {
     );
 
     // `relay` alone prints the list and its source.
-    let o = a.detached(&[EXE, "relay"], "");
+    let o = a.detached(&[bin_exe(), "relay"], "");
     assert_eq!(out(&o), format!("config  {}\n", canon(mine)));
     // An agent may not move the team's traffic.
     let r: Value = a.ask(json!({"id": 1, "op": "relay.set", "url": "http://x"}));
@@ -271,21 +271,21 @@ async fn relay_clear_returns_to_the_default() {
     let on = ("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "0".to_string());
     let config = format!("relay = \"{url}\"\n");
     e.daemon(false, &config, &[on]);
-    let o = e.detached(&[EXE, "relay"], "");
+    let o = e.detached(&[bin_exe(), "relay"], "");
     assert_eq!(out(&o), format!("config  {}\n", canon(&url)));
-    let o = e.detached(&[EXE, "relay", "--clear", "--local"], "");
+    let o = e.detached(&[bin_exe(), "relay", "--clear", "--local"], "");
     assert_eq!(
         out(&o),
         "Relay cleared for this computer. Back to the default: the iroh project's public relays.\n"
     );
-    let o = e.detached(&[EXE, "relay"], "");
+    let o = e.detached(&[bin_exe(), "relay"], "");
     assert_eq!(
         out(&o),
         "default  the iroh project's public relays (aps1-1.relay.n0.iroh.link, \
          euc1-1.relay.n0.iroh.link, use1-1.relay.n0.iroh.link, usw1-1.relay.n0.iroh.link)\n\
          Set your own: lightbulb relay <url>\n"
     );
-    let o = e.detached(&[EXE, "doctor"], "");
+    let o = e.detached(&[bin_exe(), "doctor"], "");
     assert!(
         out(&o).contains("\nRelay                default\n"),
         "{}",

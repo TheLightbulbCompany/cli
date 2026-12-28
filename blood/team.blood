@@ -1,0 +1,634 @@
+/// The team: installing a new roster, invites, joining, removing and leaving. Port of
+/// `src/daemon/net_ops.rs`, `src/ticket.rs` and `src/admission.rs`.
+namespace lightbulb
+
+const APP_LINK: str = "lightbulb://join/"
+const WEB_LINK: str = "https://thelightbulb.company/j#"
+/// Mail programs end a link at a longer run of letters.
+const WEB_RUN: u64 = 100
+const LINK_MODE: str = "open"
+const JOIN_WAIT_S: i64 = 600
+const DIAL_WAIT_S: i64 = 30
+const MAX_JOIN_ENTRIES: u64 = 100_000
+const JOIN_REASONS: [str; 12] = ["bad_ticket", "expired_ticket", "name_taken", "key_collision", "declined", "bad_name", "too_many_requests", "not_answered", "unsupported", "bad_request", "internal", "not_admin"]
+
+// ---- the roster ---------------------------------------------------------------------------------
+
+/// Makes `new` this computer's team, and tells everyone it concerns. A computer that was removed
+/// is on its own again.
+pub fn install_roster(d: Daemon, mut s: State, move new: Roster) needs { World } fails { Failed } {
+    let me = d.identity.key
+    s.store.sync_team_row(s.roster, new)?
+    if !new.is_solo(me) { let _ = remove_file("${d.v.dir}/removed.json") }
+    let old = s.roster.clone()
+    let removed: Option<std.json.Value> = .None
+    if old.team_id == new.team_id {
+        let took = [e.1.clone() for e in new.log if new.ended.contains(e.0) && !old.knows(e.0)]
+        for m in old.members {
+            if new.has(m.key) || !took.any({ e => text_of(e.body, "member") == m.key }) { continue }
+            emit(d, obj([("event", js("member_removed")), ("member", js(m.key))]))
+        }
+        if old.has(me) && !new.has(me) && took.find({ e => e.kind == "remove" && text_of(e.body, "member") == me }) is .Some(e) {
+            let by = if old.member(e.signer) is .Some(m) { m.name.clone() } else { short_name(e.signer) }
+            removed = .Some(obj([("team", js(old.team_name)), ("by", js(by)), ("at", jn(e.at))]))
+        }
+    }
+    s.roster = move new
+    d.net.changed.store(true, .Release)
+    poke(d)
+    poke_presence(d)
+    let .Some(note) = removed else {
+        prune_known(d, s.roster)
+        return
+    }
+    s.store.refuse_outbox("not_member", now())?
+    go_solo(d, mut s, old.created_at)?
+    write_private("${d.v.dir}/removed.json", note.encode()) catch { std.sys.IoError { kind, .. } => log("removed.json: ${io_text(kind)}") }
+    log("net: removed from \"${old.team_name}\" by ${text_of(note, "by")}; on our own network again")
+}
+/// Starts a network of this computer's own. Its first entry is later than the last team's, so its
+/// id is a new one.
+priv fn go_solo(d: Daemon, mut s: State, began: i64) needs { World } fails { Failed } {
+    s.store.clear_roster()?
+    let at = std.num.max(now(), began + 1)
+    let _ = s.store.accept(solo_genesis(d.v, d.identity, s.config.computer, at), now())?
+    let new = replay(s.store.entries()?)
+    s.store.sync_team_row(s.roster, new)?
+    s.roster = new
+    prune_known(d, s.roster)
+    d.net.changed.store(true, .Release)
+    poke(d)
+    poke_presence(d)
+}
+
+/// Leaves: the entry goes to who is online, up to 5 s for one of them to take it.
+pub fn leave_team(d: Daemon) -> std.json.Value needs { World } fails { Failed } {
+    let me = d.identity.key
+    let (name, began, tell) = d.state.with { mut s =>
+        let r = s.roster.clone()
+        let tell = r.has(me) && !r.is_solo(me)
+        if r.has(me) {
+            // Told by hand below: the usual way closes with everyone at once.
+            let e = signed_entry(d.identity, r.heads, "leave", obj([("member", js(me))]), now())
+            let _ = s.store.accept(e, now())?
+            if tell { return (r.team_name.clone(), r.created_at, roster_pages([e])) }
+        }
+        (r.team_name.clone(), r.created_at, [])
+    }
+    let told = tell.is_empty()
+    let end = std.sync.wait_clock_ns() + 5_000_000_000
+    let sent: Vec<u64> = []
+    while !told && std.sync.wait_clock_ns() < end {
+        let online = d.net.links.with { mut v => [(r.id, r.key.clone()) for r in v] }
+        // It lets go of us once it has applied that.
+        if sent.any({ id => !online.any({ x => x.0 == id }) }) { told = true }
+        for x in online { if !sent.contains(x.0) && send_to(d, x.1, tell[0]) { sent.push(x.0) } }
+        sleep_ms(20)
+    }
+    d.state.with { mut s => go_solo(d, mut s, began)? }
+    obj([("name", js(name)), ("told", jb(told))])
+}
+
+// ---- tickets ------------------------------------------------------------------------------------
+
+pub fn b64(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
+priv fn encoded(ticket: std.json.Value) -> str { b64(canonical(ticket)) }
+fn web_link(e: str) -> str {
+    let runs: Vec<str> = []
+    let at: u64 = 0
+    while at < e.len() {
+        let end = std.num.min(at + WEB_RUN, e.len())
+        runs.push(e[at..end].clone())
+        at = end
+    }
+    "$WEB_LINK${std.text.join(runs, ".")}"
+}
+/// A ticket from any way it is written.
+pub fn ticket_of(text: str) -> Option<std.json.Value> {
+    let s = text.trim()
+    let bare = if without_start(s, WEB_LINK) is .Some(w) { w.replace(".", "") } else { without_start(s, APP_LINK) ?? s }
+    let b = std.enc.base64_decode_vec(bare.trim(), .UrlNoPad) catch { std.Malformed { .. } => return .None }
+    let v = parse_json((try std.text.from_utf8(b)).ok() ?? return .None) ?? return .None
+    if int_of(v, "v") != .Some(1) || !is_shaped(v, "ticket_id:s team_id:s secret:s mode:s inviter:s inviter_name:S relay_hint:s addrs:L members:l expires_at:n sig:s") { return .None }
+    .Some(v)
+}
+/// Whether the computer it names as its inviter signed it: all a joiner can tell.
+pub fn is_signed(t: std.json.Value) -> bool { verify(text_of(t, "inviter"), without(t, "inviter_name"), text_of(t, "sig")) }
+
+priv fn signed_ticket(d: Daemon, s: State, id: str, secret: str, expires_at: i64) -> std.json.Value needs { World } {
+    let r = s.roster
+    let members: Vec<str> = [d.identity.key.clone()]
+    for m in r.members { if m.founder && !members.contains(m.key) { members.push(m.key.clone()) } }
+    if members.len() > 6 { members.truncate(6) }
+    let p: Vec<(str, std.json.Value)> = [("v", jn(1)), ("ticket_id", js(id)), ("team_id", js(r.team_id)), ("secret", js(secret)), ("mode", js(LINK_MODE)), ("inviter", js(d.identity.key)),
+        ("relay_hint", js(relay_hint(d, s))), ("members", jstrs(members)), ("expires_at", jn(expires_at))]
+    let a = own_addrs(d)
+    if a.len() > 0 { p.push(("addrs", jstrs(a))) }
+    let v = d.identity.signed(obj(move p))
+    let name = if r.member(d.identity.key) is .Some(m) { take_chars(plain(m.name, NO_MAX).trim(), 40).trim().clone() } else { "" }
+    if name == "" { v } else { with(v, "inviter_name", js(name)) }
+}
+
+/// Makes a link and its ticket. `ttl` only shortens its life; 0 is a link that is over.
+pub fn new_link(d: Daemon, mut s: State, once: bool, ends_all: bool, ttl: Option<i64>) -> std.json.Value needs { World } fails { Failed } {
+    let secret = b64(std.crypto.ed25519_keygen() catch { std.os.Errno { .. } => fail Failed { why: "no random bytes" } })
+    let longest: i64 = if once { 86_400 } else { 604_800 }
+    let at = now()
+    let expires_at = at + std.num.max(0, std.num.min(ttl ?? longest, longest))
+    let id = "${d.identity.short}.${ulid()}"
+    let kept = if once { std.enc.hex_str(std.crypto.sha256(secret)) } else { secret.clone() }
+    let ticket = signed_ticket(d, s, id, secret, expires_at)
+    let body: Vec<(str, std.json.Value)> = [("ticket_id", js(id)), ("secret", js(kept)), ("mode", js(LINK_MODE)), ("once", jb(once)), ("expires_at", jn(expires_at))]
+    if ends_all { body.push(("ends_all", jb(true))) }
+    let _ = write_entry(d, mut s, "link", obj(move body))?
+    let _ = s.store.db.run("INSERT INTO team_link VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+        [t(id), if once { .Null } else { t(secret) }, if once { t(kept) } else { .Null }, t(LINK_MODE), .Int(if once { 1 } else { 0 }), .Int(expires_at)])?
+    ticket
+}
+
+// ---- the operations -----------------------------------------------------------------------------
+
+/// The agent session above the caller, as `<member>/<handle>`; "local" for a person, `None` when it cannot be told.
+pub fn actor(d: Daemon, who: Caller) -> Option<str> needs { World } fails { Failed } {
+    if who.is_person(d.v) { return .Some("local") }
+    let pid = who.pid ?? return .None
+    for x in ancestors_from(d.v, pid) {
+        let .Ok(a) = x else { continue }
+        if !a.agent { continue }
+        for r in d.state.with({ mut s => s.store.sessions()? }) {
+            if r.pid == .Some(a.p.pid.to_i64()) && r.birth_micros == .Some(a.p.birth_micros.to_i64()) {
+                return .Some(if r.handle is .Some(h) { "${member_of(r.key)}/$h" } else { r.key.clone() })
+            }
+        }
+        return .Some("agent")
+    }
+    .None
+}
+/// `by` as the person reads it.
+pub fn agent_label(d: Daemon, by: str) -> str needs { World } fails { Failed } {
+    let h = rest_of(by) ?? by
+    d.state.with { mut s =>
+        let key = by.clone()
+        for r in s.store.sessions()? { if r.handle == .Some(h.clone()) { key = r.key.clone() } }
+        label(s.roster, d.identity.key, key, .None)
+    }
+}
+
+/// A name a dialog can show as it is.
+pub fn is_name(n: str) -> bool { n != "" && n.trim() == n && char_count(n) <= 64 && plain(n, NO_MAX) == n }
+
+pub fn invite_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let by = actor(d, who)? ?? fail refusal("not_a_person")
+    let agent = by != "local"
+    if agent && !invite_confirmed(d, by)? { fail refusal("not_a_person") }
+    let mode = "reusable"
+    if !get(b, "mode").is_null() {
+        mode = match text_of(b, "mode") { "open" | "reusable" => "reusable", "new" => "new", "once" => "once", _ => fail nope("bad_request") }
+    }
+    if agent { mode = "once" }
+    let ttl = int_of(b, "ttl_s")
+    if ttl is .Some(n) && n <= 0 { ttl = .None }
+    let me = d.identity.key
+    let v = d.state.with { mut s =>
+        let .Some(mine) = s.roster.member(me) else { fail nope("not_member") }
+        if !agent && field(b, "name") is .Some(n) {
+            let name = n.trim().clone()
+            if !is_name(name) { fail refusal("bad_name") }
+            if s.roster.is_solo(me) && mine.name != name {
+                let meta: Vec<(str, std.json.Value)> = [("name", js(name))]
+                // A network starts out called after its founder.
+                if s.roster.team_name == mine.name { meta.push(("team_name", js(name))) }
+                let _ = write_entry(d, mut s, "meta", obj(move meta))?
+            }
+        }
+        let at = now()
+        let own = [l.clone() for l in s.roster.links if l.signer == me && l.expires_at > at]
+        let live = own.find { l => !l.once && l.mode == LINK_MODE && (ttl is .None || l.expires_at <= at + (ttl ?? 0)) }
+        let ticket = if mode == "reusable" && live is .Some(l) { signed_ticket(d, s, l.ticket_id, l.secret, l.expires_at) } else { new_link(d, mut s, mode == "once", mode == "new", ttl)? }
+        let e = encoded(ticket)
+        if agent { d.net.asks.with { mut a => a.invites.push((text_of(ticket, "ticket_id"), by.clone())) } }
+        obj([("line", js("lightbulb join '$e'")), ("app_link", js("$APP_LINK$e")), ("link", js(web_link(e))), ("ticket", js(e)), ("invite_id", get(ticket, "ticket_id")),
+            ("expires_at", get(ticket, "expires_at")), ("replaced", jb(mode == "new" && own.len() > 0)), ("mode", js(mode))])
+    }
+    offer_code(d, v)
+}
+
+pub fn invite_cancel(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    must_be_person(d, who)?
+    let me = d.identity.key
+    let id = text_of(b, "invite_id")
+    d.state.with { mut s =>
+        if !s.roster.has(me) { fail nope("not_member") }
+        if !s.roster.links.any({ l => l.ticket_id == id && l.signer == me && l.expires_at > now() }) { fail nope("not_found") }
+        // ponytail: ends every live link of this computer, as `invite --new` does; one entry per link if that cost shows.
+        let _ = new_link(d, mut s, false, true, .Some(0))?
+    }
+    obj([])
+}
+
+pub fn remove_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    must_be_person(d, who)?
+    remove_teammate(d, text_of(b, "member"))?
+}
+pub fn remove_teammate(d: Daemon, who: str) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let me = d.identity.key
+    d.state.with { mut s =>
+        if !s.roster.has(me) { fail nope("not_member") }
+        let m = s.roster.member(who) ?? s.roster.members.find({ m => m.name.lower() == who.lower() }) ?? fail nope("not_found")
+        if m.key == me { fail nope("bad_request") }
+        if m.founder { fail nope("founder") }
+        let _ = write_entry(d, mut s, "remove", obj([("member", js(m.key))]))?
+        let link = new_link(d, mut s, false, false, .None)?
+        obj([("name", js(m.name)), ("line", js("lightbulb join '${encoded(link)}'"))])
+    }
+}
+
+/// Sets the relay of this computer, and of its team unless it is `local`; "" is the default again.
+pub fn relay_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    must_be_person(d, who)?
+    let url = text_of(b, "url").trim().clone()
+    if url != "" && relay_url(url) == "" { fail nope("bad_request") }
+    Config.set(d.v, "relay", url)?
+    let team = d.state.with { mut s =>
+        s.config.relay = .Some(url.clone())
+        let team = s.roster.has(d.identity.key) && !is_true(b, "local")
+        if team { let _ = write_entry(d, mut s, "meta", obj([("relay", js(url))]))? }
+        team
+    }
+    log("relay.set: \"$url\" (team: $team)")
+    keep_relays(d)
+    obj([("team", jb(team))])
+}
+// ---- letting someone in -------------------------------------------------------------------------
+
+priv fn proof_of(secret: str, candidate: str) -> str { std.enc.hex_str(std.crypto.sha256("$secret$candidate")) }
+
+/// A computer that wants to join: its signed request, our signed answer, then the roster.
+pub fn serve_join(d: Daemon, conn: i64, peer: str) needs { World } {
+    try {
+        let fd = stream_of(conn, false, false, 10_000)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = rx_of(fd)?
+        let got = try rx.next(fd, .Some(10_000_000_000))
+        rx.close()
+        let f = frame_of(got?) ?? jnull()
+        if text_of(f, "t") != "join_request" { return }
+        if text_of(f, "candidate") != peer || !verify(peer, f, text_of(f, "sig")) {
+            log("join: dropped a forged join request from ${short_name(peer)}")
+            return
+        }
+        let ticket = ticket_of(text_of(f, "ticket"))
+        let why = if ticket is .Some(t) { admit(d, peer, f, t) } else { "bad_ticket" }
+        if why != "" { log("join: refused ${short_name(peer)} ($why)") }
+        let id = if ticket is .Some(t) { text_of(t, "ticket_id") } else { "" }
+        let p: Vec<(str, std.json.Value)> = [("t", js("join_decision")), ("ticket_id", js(id)), ("candidate", js(peer)), ("verdict", js(if why == "" { "allow" } else if why == "declined" { "decline" } else { "refused" })), ("reason", if why == "" { jnull() } else { js(why) })]
+        send_frame(fd, d.identity.signed(obj(move p)).encode())?
+        if why == "" { for page in roster_pages(d.state.with { mut s => delta(s.roster, []) }) { send_frame(fd, page)? } }
+        let _ = try std.sys.Net.shutdown_write(fd)
+        // It hangs up when it has it all.
+        let _ = Iroh.gone(conn, 10_000)
+    } catch { Failed { .. } => {} }
+}
+
+/// Checks a request and writes its entry: "" once `peer` is a member, else why not.
+priv fn admit(d: Daemon, peer: str, f: std.json.Value, ticket: std.json.Value) -> str needs { World } {
+    let r = try judge_join(d, peer, f, ticket)
+    // An agent made the invite: its person hears who came, and may take that back.
+    let told: Vec<(str, str, str)> = d.net.asks.with { mut a =>
+        let told = a.told.clone()
+        a.told.clear()
+        told
+    }
+    for x in told {
+        let who = (try agent_label(d, x.2)).unwrap_or("An agent")
+        ask_dialog(d, "AR:${x.0}", "$who invited ${x.1} into your network.", ["Keep", "Remove"], false)
+    }
+    match r {
+        .Ok(why) => why,
+        .Err(e) => {
+            log("join: ${e.why}")
+            "internal"
+        }
+    }
+}
+priv fn judge_join(d: Daemon, peer: str, f: std.json.Value, ticket: std.json.Value) -> str needs { World } fails { Failed } {
+    d.state.with { mut s =>
+        // Let in before, and the roster lost on the way.
+        if s.roster.has(peer) { return "" }
+        let at = now()
+        let id = text_of(ticket, "ticket_id")
+        let secret = text_of(ticket, "secret")
+        let (name, computer) = (text_of(f, "name"), text_of(f, "computer"))
+        let .Some(link) = s.roster.links.find({ l => l.ticket_id == id }) else { return "bad_ticket" }
+        let kept = if link.once { std.enc.hex_str(std.crypto.sha256(secret)) } else { secret.clone() }
+        if !is_signed(ticket) || text_of(ticket, "team_id") != s.roster.team_id || link.signer != text_of(ticket, "inviter") || link.mode != text_of(ticket, "mode") || !std.crypto.ct_eq(link.secret, kept) { return "bad_ticket" }
+        if link.expires_at <= at { return "expired_ticket" }
+        if !std.crypto.ct_eq(text_of(f, "secret_proof"), proof_of(secret, peer)) || s.store.db.any("SELECT 1 FROM team_link WHERE ticket_id = ?1 AND used_by IS NOT NULL", [t(id)])? { return "bad_ticket" }
+        if !is_name(name) || !is_name(computer) { return "bad_name" }
+        if s.roster.collides(name, peer) is .Some(c) { return if c == "name" { "name_taken" } else { "key_collision" } }
+        if !s.roster.has(d.identity.key) { return "not_admin" }
+        // One that waited this long is one its candidate gave up.
+        let _ = s.store.db.run("UPDATE join_requests SET state = 'expired' WHERE state = 'open' AND created_at < ?1", [.Int(at - join_wait(d) - 10)])?
+        let _ = s.store.db.run("DELETE FROM join_requests WHERE state != 'open' AND created_at < ?1", [.Int(at - 2_592_000)])?
+        let n = s.store.db.query("SELECT COUNT(*) AS n, COALESCE(SUM(inviter = ?1), 0) AS i, COALESCE(SUM(candidate = ?2), 0) AS c FROM join_requests WHERE state = 'open'", [t(link.signer), t(peer)])?
+        if n.int(0, "n") >= 20 || n.int(0, "i") >= 5 || n.int(0, "c") >= 1 { return "too_many_requests" }
+        let by: Option<str> = d.net.asks.with { mut a => if a.invites.find_index({ x => x.0 == id }) is .Some(i) { let x = a.invites.try_remove(i); if x is .Some(y) { .Some(y.1.clone()) } else { .None } } else { .None } }
+        let _ = s.store.db.run("INSERT INTO join_requests (ticket_id, inviter, candidate, name, computer, created_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open')", [t(id), t(link.signer), t(peer), t(name), t(computer), .Int(at)])?
+        let row = s.store.db.last_rowid()
+        log("join: J$row for ${short_name(peer)}")
+        let body: Vec<(str, std.json.Value)> = [("member", js(peer)), ("name", js(name)), ("computer", js(computer)), ("role", js("member")), ("ticket_id", js(id))]
+        if by is .Some(x) { body.push(("by", js(x))) }
+        let wrote = try write_entry(d, mut s, "admit", obj(move body))
+        let why = if wrote is .Err(_) { "internal" } else if !s.roster.has(peer) { "bad_ticket" } else { "" }
+        if why == "" && link.once { let _ = s.store.db.run("UPDATE team_link SET used_by = ?2 WHERE ticket_id = ?1", [t(id), t(peer)])? }
+        let state = if why == "" { "admitted" } else { "refused" }
+        let _ = s.store.db.run("UPDATE join_requests SET state = ?2 WHERE id = ?1 AND state = 'open'", [.Int(row), t(state)])?
+        log("join: J$row $state")
+        if why == "" && by is .Some(x) { d.net.asks.with { mut a => a.told.push((peer.clone(), name.clone(), x.clone())) } }
+        why
+    }
+}
+priv fn join_wait(d: Daemon) -> i64 { knob(d, "LIGHTBULB_CONNECT_DEBUG_JOIN_WAIT_S") ?? JOIN_WAIT_S }
+
+// ---- joining ------------------------------------------------------------------------------------
+
+priv fn joined(state: str, reason: Option<str>, team: str, online: i64) -> std.json.Value { obj([("state", js(state)), ("reason", jo(reason)), ("team", js(team)), ("online", jn(online))]) }
+priv fn turned_down(why: str) -> std.json.Value { joined("refused", .Some(why.clone()), "", 0) }
+
+pub fn join_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    if (field(b, "ticket") is .Some(_)) == (field(b, "code") is .Some(_)) { fail nope("bad_request") }
+    // One at a time.
+    if d.net.asks.with({ mut a => { let was = a.joining; a.joining = true; was } }) { fail nope("bad_request") }
+    defer d.net.asks.with { mut a => a.joining = false }
+    let name = (field(b, "name") ?? user_name(d.v)).trim().clone()
+    let me = d.identity.key
+    let (computer, team, solo) = d.state.with { mut s => (s.config.computer.trim().clone(), s.roster.team_name.clone(), s.roster.is_solo(me)) }
+    if !solo { return joined("refused", .Some("already_in_team"), team, 0) }
+    if !is_name(name) || !is_name(computer) { return turned_down("bad_name") }
+    if !who.is_person(d.v) {
+        let from = ""
+        if field(b, "ticket") is .Some(l) {
+            // One that cannot be used asks nobody.
+            let given = ticket_of(l) ?? return turned_down("bad_ticket")
+            if !is_signed(given) { return turned_down("bad_ticket") }
+            from = ", invited by computer ${short_name(text_of(given, "inviter"))}"
+        }
+        let said = ask_person(d, "JC", "An agent on this computer asked to join a team$from. Teammates there will see your sessions' names, folders and status, and their Spark can ask yours to do things.", ["Don't join", "Join"])
+        if said is .None { return turned_down("needs_a_person") }
+        if said != .Some("Join") { return turned_down("person_said_no") }
+        let (still, team) = d.state.with { mut s => (s.roster.is_solo(me), s.roster.team_name.clone()) }
+        if !still { return joined("refused", .Some("already_in_team"), team, 0) }
+    }
+    let link = field(b, "ticket") ?? fetch_code(d, text_of(b, "code")) ?? return turned_down("no_code")
+    let ticket = ticket_of(link) ?? return turned_down("bad_ticket")
+    let addrs = [a.as_str() ?? "" for a in list_of(ticket, "addrs")]
+    if !is_signed(ticket) || (addrs.len() > 0 && good_addrs(addrs).is_empty()) { return turned_down("bad_ticket") }
+    let inviter = text_of(ticket, "inviter")
+    let ask = d.identity.signed(obj([("t", js("join_request")), ("ticket", js(encoded(ticket))), ("secret_proof", js(proof_of(text_of(ticket, "secret"), me))), ("candidate", js(me)), ("name", js(name)), ("computer", js(computer))])).encode()
+    let last: Option<str> = .None
+    let end = std.sync.wait_clock_ns() + (knob(d, "LIGHTBULB_CONNECT_DEBUG_DIAL_WAIT_S") ?? DIAL_WAIT_S).to_u64() * 1_000_000_000
+    loop {
+        for m in list_of(ticket, "members") {
+            let key = m.as_str() ?? ""
+            if key == me || key_bytes(key) is .None { continue }
+            let at = addrs_of(d, key)
+            if key == inviter { for a in addrs { if !at.contains(a) { at.push(a.clone()) } } }
+            match try reach(d, key, at, text_of(ticket, "relay_hint"), FOR_JOIN, 10_000) {
+                .Err(_) => log("join: dial ${short_name(key)} failed"),
+                .Ok(conn) => {
+                    let got = attempt(d, conn, ask, key, ticket)
+                    hang_up(conn)
+                    match got {
+                        "next" => {}
+                        "not_admin" | "bad_ticket" => last = .Some(got),
+                        "not_answered" => return joined("waiting", .None, "", 0),
+                        "" => {
+                            log("join: admitted by ${short_name(key)}")
+                            learn(d, inviter, addrs)
+                            poke(d)
+                            for _ in 0..250 {
+                                if d.state.with({ mut s => s.peers.online.len() }) > 0 { break }
+                                sleep_ms(20)
+                            }
+                            return d.state.with { mut s => joined("admitted", .None, s.roster.team_name, s.peers.online.len().to_i64() + 1) }
+                        }
+                        _ => return turned_down(if got == "roster" { "bad_ticket" } else { got }),
+                    }
+                }
+            }
+        }
+        if last is .Some(_) || std.sync.wait_clock_ns() >= end || d.is_stopping() { break }
+        for _ in 0..50 { if !d.is_stopping() { sleep_ms(100) } }
+    }
+    turned_down(last ?? "unreachable")
+}
+
+/// Asks one member: "" once in, "next" when it cannot say, else why not.
+priv fn attempt(d: Daemon, conn: i64, ask: str, member: str, ticket: std.json.Value) -> str needs { World } {
+    let fd = stream_of(conn, true, false, 10_000) catch { Failed { .. } => return "next" }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = rx_of(fd) catch { Failed { .. } => return "next" }
+    defer rx.close()
+    let r = try {
+        send_frame(fd, ask)?
+        let first = try rx.next(fd, .Some(1_000_000_000))
+        if first is .Err(e) && e.why == TIMED_OUT {
+            // It has the ticket and asks its person.
+            emit(d, obj([("event", js("join_asking"))]))
+            first = try rx.next(fd, .Some((join_wait(d) + 9).to_u64() * 1_000_000_000))
+            if first is .Err(e) && e.why == TIMED_OUT { return "not_answered" }
+        }
+        let f = frame_of(first?) ?? return "next"
+        if text_of(f, "t") != "join_decision" || !verify(member, f, text_of(f, "sig")) || text_of(f, "candidate") != d.identity.key || text_of(f, "ticket_id") != text_of(ticket, "ticket_id") { return "next" }
+        let verdict = text_of(f, "verdict")
+        if verdict == "decline" { return "declined" }
+        if verdict != "allow" {
+            for x in JOIN_REASONS { if x == text_of(f, "reason") { return x.clone() } }
+            return "refused"
+        }
+        // ponytail: a roster lost after this leaves the name taken; the person joins again with another.
+        let all: Vec<Entry> = []
+        loop {
+            let page = frame_of(rx.next(fd, .Some(10_000_000_000))?) ?? return "next"
+            if text_of(page, "t") != "roster" || all.len() >= MAX_JOIN_ENTRIES { return "next" }
+            for e in list_of(page, "entries") { all.push(entry_of(e) ?? return "next") }
+            if !is_true(page, "more") { break }
+        }
+        take_roster(d, all, text_of(ticket, "team_id"))?
+    }
+    match r {
+        .Ok(true) => "",
+        .Ok(false) => "roster",
+        .Err(e) => {
+            log("join: ${short_name(member)}: ${e.why}")
+            "next"
+        }
+    }
+}
+/// Puts `entries` in place of this computer's own network, when they make team `id` with it in.
+priv fn take_roster(d: Daemon, entries: Vec<Entry>, id: str) -> bool needs { World } fails { Failed } {
+    d.state.with { mut s =>
+        let me = d.identity.key
+        if !s.roster.is_solo(me) { return false }
+        match try swap_roster(s.store, entries, id, me) {
+            .Ok(new) => {
+                install_roster(d, mut s, new)?
+                true
+            }
+            .Err(e) => if e.why == NOT_THE_TEAM { false } else { fail Failed { why: e.why } },
+        }
+    }
+}
+const NOT_THE_TEAM: str = "not the team"
+priv fn swap_roster(store: Store, entries: Vec<Entry>, id: str, me: str) -> Roster needs { World } fails { Failed } {
+    store.db.tx() {
+        store.clear_roster()?
+        for e in entries { let _ = store.accept(e, now())? }
+        let new = replay(store.entries()?)
+        if new.team_id != id || !new.has(me) { fail Failed { why: NOT_THE_TEAM } }
+        new
+    }?
+}
+
+// ---- codes --------------------------------------------------------------------------------------
+
+/// A code this service answers for, on an endpoint of its own whose key it stands for, and the
+/// ticket it gives, once.
+pub struct Code { ep: i64, ticket: str, until: i64, bad: i64 }
+const CODE_S: i64 = 600
+
+pub fn code_endpoints(d: Daemon) -> Vec<i64> { d.net.asks.with { mut a => [c.ep for c in a.codes] } }
+pub fn expire_codes(d: Daemon) needs { World } {
+    let gone: Vec<i64> = d.net.asks.with { mut a =>
+        let gone = [c.ep for c in a.codes if c.until <= now()]
+        a.codes.retain { c => !gone.contains(c.ep) }
+        gone
+    }
+    for ep in gone { Iroh.stop(ep) }
+}
+
+/// The key a code stands for: slow to work out, so nobody tries them all.
+priv fn code_key(code: str, window: i64) -> Identity fails { Failed } {
+    let salt: Vec<u8> = []
+    for c in "lightbulb invite code v1".chars() { salt.push(c.to_u8()) }
+    let w = window.to_u64()
+    for i in 0..8 { salt.push(((w >> (56 - 8 * i)) & 255).to_u8()) }
+    let k = std.crypto.argon2id(code, salt, if DEBUG { 1024 } else { 65_536 }, 3, 1, 32) catch { _ => fail Failed { why: "no code key" } }
+    identity_of(array32(k))
+}
+/// `s` as a code: four of the words, however they are parted.
+pub fn code_words(s: str) -> Option<str> {
+    if s.len() > 100 { return .None }
+    let parts: Vec<str> = [""]
+    for c in s.lower().chars() {
+        if c >= 'a' && c <= 'z' { parts[parts.len() - 1].push_char(c) } else { parts.push("") }
+    }
+    parts.retain { p => p != "" }
+    let all = " $WORDS "
+    if parts.len() == 4 && parts.all({ p => all.contains(" $p ") }) { .Some(std.text.join(parts, "-")) } else { .None }
+}
+priv fn new_code() -> str needs { World } fails { Failed } {
+    let words: Vec<str> = [w.clone() for w in WORDS.split(" ")]
+    let r = std.crypto.ed25519_keygen() catch { std.os.Errno { .. } => fail Failed { why: "no random bytes" } }
+    let pick: Vec<str> = []
+    for i in 0..4 {
+        let n: u64 = 0
+        for j in 0..8 { n = (n << 8) | r[i * 8 + j].to_u64() }
+        pick.push(words[n % words.len()].clone())
+    }
+    std.text.join(pick, "-")
+}
+
+/// Adds a code to an invite: for its own link when that is for one join, else for a new such link.
+priv fn offer_code(d: Daemon, v: std.json.Value) -> std.json.Value needs { World } {
+    let r = try {
+        let (ticket, expires) = if text_of(v, "mode") == "once" { (text_of(v, "ticket"), int_of(v, "expires_at") ?? 0) } else {
+            let x = d.state.with { mut s => new_link(d, mut s, true, false, .None)? }
+            (encoded(x), int_of(x, "expires_at") ?? 0)
+        }
+        let at = now()
+        let code = new_code()?
+        let until = std.num.min(expires, at + CODE_S)
+        let urls = d.net.relays.with { mut r => r.clone() }
+        let ep = endpoint(code_key(code, at / CODE_S)?, FOR_CODE, urls, reach_flags(d, urls))?
+        let gone: Option<i64> = d.net.asks.with { mut a =>
+            let gone: Option<i64> = .None
+            if a.codes.len() >= 8 && a.codes.try_remove(0) is .Some(c) { gone = .Some(c.ep) }
+            a.codes.push(Code { ep, ticket, until, bad: 0 })
+            gone
+        }
+        if gone is .Some(old) { Iroh.stop(old) }
+        with(with(v, "code", js(code)), "code_secs", jn(until - at))
+    }
+    match r {
+        .Ok(x) => x,
+        .Err(e) => {
+            log("invite: no code link: ${e.why}")
+            v.clone()
+        }
+    }
+}
+
+/// Gives the ticket to the first who asks as it should and gets it; five who do not end the code.
+pub fn serve_code(d: Daemon, conn: i64, ep: i64) needs { World } {
+    let gave = false
+    try {
+        let fd = stream_of(conn, false, false, 10_000)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = rx_of(fd)?
+        let asked = try rx.rest(fd, 10_000_000_000, 6)
+        rx.close()
+        // Taken while it is on its way: nobody else gets it meanwhile.
+        let ticket = d.net.asks.with { mut a => if asked? == "ticket" && a.codes.find_index({ c => c.ep == ep }) is .Some(i) { std.mem.replace(mut a.codes[i].ticket, "") } else { "" } }
+        if ticket != "" {
+            gave = (try send_raw(fd, ticket)).is_ok() && (try std.sys.Net.shutdown_write(fd)).is_ok() && Iroh.acked(conn, 10_000) == 1
+            if !gave { d.net.asks.with { mut a => if a.codes.find_index({ c => c.ep == ep }) is .Some(i) { a.codes[i].ticket = ticket } } }
+        }
+    } catch { Failed { .. } => {} }
+    let over = d.net.asks.with { mut a =>
+        let .Some(i) = a.codes.find_index({ c => c.ep == ep }) else { return false }
+        if !gave { a.codes[i].bad += 1 }
+        if !gave && a.codes[i].bad < 5 { return false }
+        a.codes.try_remove(i) is .Some(_)
+    }
+    if over { Iroh.stop(ep) }
+}
+
+/// The ticket a code stands for, from whoever serves it now: its own ten minutes and the ten before.
+priv fn fetch_code(d: Daemon, text: str) -> Option<str> needs { World } {
+    let code = code_words(text) ?? return .None
+    let w = now() / CODE_S
+    try {
+        let keys: Vec<u8> = []
+        for x in [w, w - 1] { keys.append_move(key_bytes(code_key(code, x)?.key) ?? []) }
+        let urls = std.text.join(d.net.relays.with { mut r => r.clone() }, ",")
+        let conn = Iroh.dial(d.net.ep.load(.Acquire), keys, "", urls, FOR_CODE, 15_000)
+        if conn < 0 { return .None }
+        defer hang_up(conn)
+        let fd = stream_of(conn, true, false, 10_000)?
+        defer std.sys.Net.close_quiet(move fd)
+        send_raw(fd, "ticket")?
+        let _ = try std.sys.Net.shutdown_write(fd)
+        let rx = rx_of(fd)?
+        let got = try rx.rest(fd, 15_000_000_000, 8192)
+        rx.close()
+        .Some(got?)
+    } catch { Failed { .. } => .None }
+}
+
+test "a code is four of the words" {
+    assert code_words("Acid  acorn.acre-acts!") == .Some("acid-acorn-acre-acts")
+    assert code_words("acid acorn acre") is .None
+    assert code_words("acid acorn acre zzzz") is .None
+    assert [w.clone() for w in WORDS.split(" ")].len() == 1295
+    assert code_key("acid-acorn-acre-acts", 1)?.key != code_key("acid-acorn-acre-acts", 2)?.key
+}
+test "a ticket reads back from each way it is written" {
+    let id = identity_of([7u8; 32])
+    let v = id.signed(obj([("v", jn(1)), ("ticket_id", js("a.b")), ("team_id", js("t")), ("secret", js("s".repeat(300))), ("mode", js("reusable")), ("inviter", js(id.key)), ("relay_hint", js("")), ("members", jstrs([id.key.clone()])), ("expires_at", jn(5))]))
+    let e = encoded(v)
+    for s in [e.clone(), "$APP_LINK$e", web_link(e)] { assert is_signed(ticket_of(s) ?? jnull()) }
+    // The name is not signed; the rest is.
+    assert is_signed(with(v, "inviter_name", js("Ann")))
+    assert !is_signed(with(v, "expires_at", jn(6)))
+}

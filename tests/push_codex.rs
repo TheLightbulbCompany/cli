@@ -3,8 +3,10 @@
 //! On Windows the fake `codex` is a small program built once with `rustc`: a batch file cannot
 //! take the framed text (newlines, quotes) as an argument.
 
+#[path = "common/serve.rs"]
+mod serve;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
-use lightbulb::{daemon, frame, os, paths};
+use lightbulb::{frame, os, paths};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -127,7 +129,7 @@ async fn start(conv: &str, exe: &Path) -> (tempfile::TempDir, Conn, String) {
     // Network workers on: one test pushes an assignment.
     std::fs::write(dir.path().join("config.toml"), "network_workers = true\n").unwrap();
     let state = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&state).await.unwrap() });
+    tokio::spawn(async move { serve::run(&state).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let mut stream = None;
     for _ in 0..50 {

@@ -1,0 +1,83 @@
+/// The command `lightbulb`. Port of `src/main.rs`.
+namespace lightbulb
+
+pub fn main() -> u8 {
+    if std.os.target() is .Windows {
+        let shown: Option<u8> = provide { Cli, WinUi } {
+            let given = std.os.args()
+            if given.len() > 1 && given[0] == "ask-person" && given[1] == "--" { .Some(ask_person_here([g.clone() for g in given[2..]])) } else { .None }
+        }
+        if shown is .Some(code) { return code }
+    }
+    provide { Cli, std.sys.Signals.Live } {
+        run_main(std.os.args()) catch { Failed { why } => {
+            warn(why)
+            1
+        } }
+    }
+}
+
+priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { Failed } {
+    let a = parse_args(given) catch { Usage { text, code } => {
+        if code == 0 { say(without_end(text, "\n")) } else { warn(without_end(text, "\n")) }
+        // A hook never fails its agent.
+        return if !given.is_empty() && given[0] == "hook" { 0 } else { code }
+    } }
+    let v = Vars.load()?
+    let w = a.words
+    match a.command {
+        "version" => say("lightbulb $VERSION"),
+        "daemon" => {
+            if a.has("install") { return cli_daemon_install(v)? }
+            if a.has("uninstall") { return cli_daemon_uninstall(v)? }
+            v.ready()?
+            run_daemon(v)?
+        }
+        "hook" => {
+            let done = try hook_from_stdin(v, w[0], w[1])
+            if done is .Err(e) { warn("lightbulb hook ${w[0]} ${w[1]}: ${e.why}") }
+        }
+        "who" => return cli_who(v, a.has("json"), a.has("all"))?,
+        "send" => return cli_send(v, w[0], std.text.join([w[i].clone() for i in 1..w.len()], " "), a)?,
+        "listen" => return cli_listen(v, a.option("as") ?? "", a.has("once"))?,
+        "receipt" => return cli_receipt(v, w[0], a.option("from"), a.has("json"))?,
+        "doctor" => return cli_doctor(v)?,
+        "invite" => return cli_invite(v, if a.has("new") { "new" } else if a.has("once") { "once" } else { "reusable" })?,
+        "team" => return cli_team(v)?,
+        "remove" => return cli_remove(v, w[0])?,
+        "leave" => return cli_leave(v)?,
+        "join" => return cli_join(v, w[0], a.option("name"))?,
+        "update" => {
+            if a.option("auto") is .Some(on) {
+                v.ready()?
+                Config.set(v, "auto_update", if on == "on" { "true" } else { "false" })?
+                say("Automatic updates $on.")
+            } else { return cli_update(v, a.option("version"))? }
+        }
+        "approve" => return cli_answer(v, w[0], true, a.has("always"))?,
+        "decline" => return cli_answer(v, w[0], false, false)?,
+        "held" => return cli_held(v)?,
+        "workers" => return cli_workers(v, a)?,
+        "config" => return cli_config(v, a)?,
+        "folder" => return cli_folder(v, w[0], w[1] == "on")?,
+        "relay" => return cli_relay(v, if a.has("clear") { .Some("") } else if w.is_empty() { .None } else { .Some(w[0].clone()) }, a.has("local"))?,
+        "setup" => return cli_setup(v, a)?,
+        "service start" => return cli_service_start(v)?,
+        "mcp" => {
+            if a.has("tools-json") { std.sys.Stdio.write_out(TOOLS_JSON) catch { _ => {} } } else { run_mcp(v, a.option("server-name") ?? DEFAULT_SERVER)? }
+        }
+        // Windows' way to show a dialog: `main` runs it.
+        "ask-person" => {
+            warn("Unknown command: ask-person. Run lightbulb --help.")
+            return 2
+        }
+        c => return if c.starts_with("memory ") { cli_memory(v, a)? } else { cli_sessions(v, a)? },
+    }
+    0
+}
+
+priv fn hook_from_stdin(v: Vars, agent: str, event: str) needs { Cli } fails { Failed } {
+    let input = std.sys.Stdio.read_all_bytes(67_108_864) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let text = input.to_str() catch { _ => fail Failed { why: "stream did not contain valid UTF-8" } }
+    if run_hook(v, agent, event, text)? is .Some(t) { say(t) }
+}

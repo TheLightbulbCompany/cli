@@ -7,7 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const EXE: &str = env!("CARGO_BIN_EXE_lightbulb");
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 const STARTER: &str = env!("CARGO_BIN_EXE_lightbulbw");
 
 /// `exe args` with the test knobs, in this account's own home unless `home` names another.
@@ -123,7 +129,7 @@ fn setup_puts_back_a_missing_starter() {
     let program = canonical(home.path());
     let starter = program.with_file_name("lightbulbw.exe");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-    std::fs::copy(EXE, &program).unwrap();
+    std::fs::copy(bin_exe(), &program).unwrap();
     std::fs::copy(STARTER, program.with_file_name("lightbulbw.exe.old-1")).unwrap();
     // Run from where it is installed, so there is no other copy to take it from.
     lightbulb::cli::install_alias(home.path(), &program, false).unwrap();
@@ -146,7 +152,7 @@ fn the_real_task() {
     let installed = canonical(&home);
     // Whatever an earlier step left; also: nothing to remove is fine.
     for _ in 0..2 {
-        let o = run(Path::new(EXE), None, &["setup", "--remove"]);
+        let o = run(Path::new(bin_exe()), None, &["setup", "--remove"]);
         assert!(o.status.success(), "{}", words(&o));
     }
     assert!(tasks().is_empty());
@@ -156,7 +162,7 @@ fn the_real_task() {
     // It runs the canonical program, and setup does not hold its caller's output: `output`
     // returns only when nobody has it any more.
     let began = Instant::now();
-    let o = run(Path::new(EXE), None, &["setup", "--no-model"]);
+    let o = run(Path::new(bin_exe()), None, &["setup", "--no-model"]);
     assert!(o.status.success(), "{}", words(&o));
     assert!(began.elapsed() < Duration::from_secs(60));
     assert_eq!(tasks().len(), 1);
@@ -169,7 +175,7 @@ fn the_real_task() {
 
     // Again changes nothing.
     let xml = std::fs::read(state.join("task.xml")).unwrap();
-    let o = run(Path::new(EXE), None, &["setup", "--no-model"]);
+    let o = run(Path::new(bin_exe()), None, &["setup", "--no-model"]);
     assert!(o.status.success(), "{}", words(&o));
     assert_eq!(serves(&state), Some(first));
     assert_eq!(std::fs::read(state.join("task.xml")).unwrap(), xml);
@@ -177,7 +183,7 @@ fn the_real_task() {
 
     // Made by another version, the task is made again over its running daemon.
     std::fs::write(state.join("task.xml"), "another version's").unwrap();
-    let o = run(Path::new(EXE), None, &["setup", "--no-model"]);
+    let o = run(Path::new(bin_exe()), None, &["setup", "--no-model"]);
     assert!(o.status.success(), "{}", words(&o));
     assert_eq!(std::fs::read(state.join("task.xml")).unwrap(), xml);
     assert_eq!(tasks().len(), 1);
@@ -204,7 +210,7 @@ fn the_real_task() {
     task(&["/Change", "/DISABLE"]);
     let off = "<Enabled>false</Enabled>";
     assert!(task(&["/Query", "/XML"]).contains(off));
-    let o = run(Path::new(EXE), None, &["setup", "--no-model"]);
+    let o = run(Path::new(bin_exe()), None, &["setup", "--no-model"]);
     assert!(o.status.success(), "{}", words(&o));
     assert!(!task(&["/Query", "/XML"]).contains(off));
     assert_eq!(serves(&state), Some(first));
@@ -241,7 +247,7 @@ fn a_test_home_never_touches_the_real_task() {
         c.output().unwrap().stdout
     };
     let before = path();
-    let o = run(Path::new(EXE), Some(home.path()), &["setup", "--no-model"]);
+    let o = run(Path::new(bin_exe()), Some(home.path()), &["setup", "--no-model"]);
     assert!(o.status.success(), "{}", words(&o));
     assert!(
         words(&o).contains("Task Scheduler skipped"),
@@ -251,7 +257,7 @@ fn a_test_home_never_touches_the_real_task() {
     assert!(canonical(home.path()).is_file());
     assert!(tasks().is_empty());
     assert_eq!(path(), before);
-    let o = run(Path::new(EXE), Some(home.path()), &["setup", "--remove"]);
+    let o = run(Path::new(bin_exe()), Some(home.path()), &["setup", "--remove"]);
     assert!(o.status.success(), "{}", words(&o));
     assert_eq!(serves(&home.path().join(r".lightbulb\connect")), None);
 }
@@ -262,7 +268,7 @@ fn service_start_is_refused_to_an_agent_before_anything_is_written() {
     let home = tempfile::tempdir().unwrap();
     let me = std::process::id();
     let birth = os::process(me).unwrap().birth_micros;
-    let o = Command::new(EXE)
+    let o = Command::new(bin_exe())
         .args(["service", "start"])
         .env("LIGHTBULB_CONNECT_HOME", home.path().join("state"))
         .env("USERPROFILE", home.path())

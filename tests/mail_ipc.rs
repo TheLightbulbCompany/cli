@@ -1,5 +1,7 @@
+#[path = "common/serve.rs"]
+mod serve;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
-use lightbulb::{daemon, os, paths};
+use lightbulb::{os, paths};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
@@ -31,7 +33,7 @@ async fn send_wakes_a_waiting_inbox_and_the_receipt_walks_to_delivered() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
 
@@ -113,7 +115,7 @@ async fn shutdown_ends_a_waiting_inbox_promptly() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
     let short = call(&mut l, &mut w, json!({"id": 0, "op": "status"})).await["member_key_short"]
@@ -147,7 +149,7 @@ async fn mail_arriving_after_a_waiting_inbox_hung_up_stays_in_the_mailbox() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
     // An address here: mail under another member's prefix goes to the outbox.
@@ -194,7 +196,7 @@ async fn assignments_are_unsupported_until_network_workers_is_on() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let (mut l, mut w) = connect(&dir.path().join(paths::SOCKET)).await;
     let birth = os::process(std::process::id()).unwrap().birth_micros;
     let mut keys = vec![];
@@ -247,7 +249,7 @@ async fn send_qualifies_a_bare_name_and_refuses_bad_addresses() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let (mut l, mut w) = connect(&dir.path().join(paths::SOCKET)).await;
     let short = call(&mut l, &mut w, json!({"id": 1, "op": "status"})).await["member_key_short"]
         .as_str()
@@ -296,7 +298,7 @@ async fn a_peer_hanging_up_as_mail_arrives_never_loses_the_message() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
     let short = call(&mut l, &mut w, json!({"id": 1, "op": "status"})).await["member_key_short"]
@@ -330,7 +332,7 @@ async fn an_assignment_is_delivered_with_its_fields_and_its_reply_is_its_result(
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     workers_on(&dir);
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
     let birth = os::process(std::process::id()).unwrap().birth_micros;
@@ -470,7 +472,7 @@ async fn lapsed_assignment(
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     workers_on(dir);
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let (mut l, mut w) = connect(&dir.path().join(paths::SOCKET)).await;
     let birth = os::process(std::process::id()).unwrap().birth_micros;
     let mut keys = vec![];
@@ -584,7 +586,7 @@ async fn an_assign_to_my_own_new_claude_is_stored_and_a_cancel_reaches_the_worke
     )
     .unwrap();
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let sock = dir.path().join(paths::SOCKET);
     let (mut l, mut w) = connect(&sock).await;
     let birth = os::process(std::process::id()).unwrap().birth_micros;

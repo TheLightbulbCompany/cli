@@ -1,0 +1,218 @@
+/// Addresses, names and ids: `<member>/<provider>:<conversation>`, `<member>/<name>`.
+/// Port of the address half of `src/sessions.rs`, `src/label.rs` and `src/frame.rs`.
+namespace lightbulb
+
+pub const PROVIDERS: [str; 5] = ["claude", "codex", "cursor", "grok", "opencode"]
+
+pub fn is_provider(p: str) -> bool {
+    for x in PROVIDERS { if x == p { return true } }
+    false
+}
+
+pub fn session_key(member: str, provider: str, conversation: str) -> str { "$member/$provider:$conversation" }
+
+/// Letters, digits, `.`, `_` and `-`, one to `max` of them.
+pub fn is_word(s: str, max: u64) -> bool {
+    if s.len() == 0 || s.len() > max { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+pub fn valid_name(s: str) -> bool { is_word(s, 64) }
+pub fn member_of(a: str) -> str { if split_once(a, "/") is .Some(p) { p.0.clone() } else { a.clone() } }
+/// What follows the member in `a`; `None` when it names no member.
+pub fn rest_of(a: str) -> Option<str> { if split_once(a, "/") is .Some(p) { .Some(p.1.clone()) } else { .None } }
+
+/// `to` as a whole address, a bare name being `member`'s; `None` when it is none.
+pub fn qualify(member: str, to: str) -> Option<str> {
+    if valid_name(to) { return .Some("$member/$to") }
+    let .Some(p) = split_once(to, "/") else { return .None }
+    if !valid_name(p.0) { return .None }
+    let ok = if split_once(p.1, ":") is .Some(x) { is_provider(x.0) && is_word(x.1, 128) } else { valid_name(p.1) }
+    if ok { .Some(to.clone()) } else { .None }
+}
+
+pub const SPARK: str = "spark"
+pub fn is_spark(a: str) -> bool { rest_of(a) == .Some(SPARK) }
+pub fn is_person(from: str) -> bool { rest_of(from) == .Some("terminal") }
+
+/// The harness of an address for a fresh worker, `<member>/<harness>:new`.
+pub fn new_harness(to: str) -> Option<str> {
+    let r = rest_of(to) ?? return .None
+    if !r.ends_with(":new") { return .None }
+    let p = r[..r.len() - 4].clone()
+    if is_provider(p) { .Some(p) } else { .None }
+}
+/// The fresh-worker address a session answers for.
+pub fn new_key_of(session: str) -> Option<str> {
+    let r = rest_of(session) ?? return .None
+    let .Some(x) = split_once(r, ":") else { return .None }
+    if is_provider(x.0) && x.1 != "new" { .Some("${member_of(session)}/${x.0}:new") } else { .None }
+}
+
+const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// A new id that sorts by time.
+pub fn ulid() -> str needs { std.sys.Clock, std.sys.Random } {
+    let r = std.sys.Random.bytes(10) ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ms = now_ms().to_u64()
+    let hi = (r[0].to_u64() << 32) | (r[1].to_u64() << 24) | (r[2].to_u64() << 16) | (r[3].to_u64() << 8) | r[4].to_u64()
+    let lo = (r[5].to_u64() << 32) | (r[6].to_u64() << 24) | (r[7].to_u64() << 16) | (r[8].to_u64() << 8) | r[9].to_u64()
+    "${crockford(ms, 10)}${crockford(hi, 8)}${crockford(lo, 8)}"
+}
+priv fn crockford(n: u64, digits: u64) -> str {
+    let s = ""
+    for i in 0..digits {
+        let d = (n >> (5 * (digits - 1 - i))) & 31
+        s.push(CROCKFORD[d..d + 1])
+    }
+    s
+}
+
+/// `s` without control and direction characters, at most `max` long.
+pub fn plain(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == max { break }
+        if printable(c) {
+            out.push_char(c)
+            n += 1
+        }
+    }
+    out
+}
+pub const NO_MAX: u64 = 1_000_000_000
+priv fn printable(c: u32) -> bool {
+    !(c < 32 || (c >= 127 && c < 160) || c == 8232 || c == 8233 || c == 8206 || c == 8207
+        || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297))
+}
+
+pub fn agent_name(provider: str) -> str {
+    match provider {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "grok" => "Grok CLI",
+        "opencode" => "OpenCode",
+        _ => upper_first(provider),
+    }
+}
+
+/// `s` as a label shows it, or `none`.
+priv fn shown_name(s: str, max: u64, none: str) -> str {
+    let bare = s.replace("{", "").replace("}", "").replace("[", "").replace("]", "")
+    let p = plain(bare, max)
+    if p.trim() == "" { none.clone() } else { p }
+}
+pub fn member_name(m: Member) -> str { shown_name(m.name, NO_MAX, "a member") }
+
+/// Who `from` is, as `viewer` (a key) reads it; `declared` is what a mailbox said it is.
+pub fn label(r: Roster, viewer: str, from: str, declared: Option<str>) -> str {
+    let prefix = member_of(from)
+    let .Some(m) = r.by_short(prefix) else { return "an unknown member (not verified)" }
+    let mine = m.person_id == r.person_of(viewer)
+    let who = if mine { "You" } else { member_name(m) }
+    let whose = if mine { "Your" } else { "$who's" }
+    let rest = rest_of(from) ?? ""
+    let named = split_once(rest, ":")
+    let out = if named is .Some(x) {
+        if !is_provider(x.0) { "$whose Unknown" }
+        else if x.1 == "new" { "a new ${agent_name(x.0)} on ${m.computer}" }
+        else { "$whose ${agent_name(x.0)}" }
+    } else if rest == "terminal" { "$who, at the terminal" }
+    else if rest == SPARK { "$whose Spark" }
+    else if !valid_name(rest) { "$whose Unknown" }
+    else if declared is .Some(a) { "$whose ${shown_name(a, 64, "agent")}" }
+    else { "$whose $rest mailbox" }
+    if m.key == viewer { out } else { "$out (not verified)" }
+}
+
+/// Who sent `m`, as a whole address; `short` is this computer.
+pub fn sender_address(short: str, m: Message) -> str {
+    if (m.origin ?? "").starts_with("net:") { m.from_key.clone() } else { "$short/${rest_of(m.from_key) ?? m.from_key.clone()}" }
+}
+
+const SPOOFABLE: [str; 3] = ["[Lightbulb ", "[Sent from Lightbulb", "[A2A]"]
+
+/// `text` with a zero-width space inside any line that looks like a header of ours.
+pub fn defang(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let bare = line.trim_start()
+        let bad = false
+        for p in SPOOFABLE { if bare.starts_with(p) { bad = true } }
+        if bad {
+            let at = line.len() - bare.len() + 1
+            out.push("${line[..at]}\u{200b}${line[at..]}")
+        } else { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn one_line(text: str) -> str {
+    let keep = ""
+    for c in text.chars() {
+        let n = c
+        if n == 10 || n == 9 || printable(n) { keep.push_char(c) }
+    }
+    defang(keep).replace("\n", " ").replace("\t", " ")
+}
+/// The start of `text` on one line.
+pub fn preview(text: str) -> str { take_chars(one_line(text), 160) }
+pub fn preview_long(text: str) -> str {
+    let s = one_line(text)
+    if char_count(s) > 400 { "${take_chars(s, 400)}…" } else { s }
+}
+
+pub fn framed(label: str, request_id: str, text: str) -> str { frame_text(label, request_id, defang(text)) }
+
+priv fn frame_text(label: str, request_id: str, body: str) -> str {
+    let rid = js(request_id).encode()
+    "[Lightbulb teammate contribution from $label {\"requestId\":$rid}]\nReply with send_message(reply_to=$rid) to answer this message.\n\n$body"
+}
+
+/// A message as the agent it is for reads it.
+pub fn framed_kind(m: Message, label: str) -> str {
+    let body = defang(m.body)
+    let rid = js(m.request_id).encode()
+    let name = m.kind.clone()
+    let fields: Vec<(str, std.json.Value)> = []
+    let how = ""
+    match m.kind {
+        "assign" => {
+            name = "assignment"
+            fields = [("doneWhen", get(m.meta, "done_when")), ("deadlineAt", get(m.meta, "deadline_at")), ("repo", get(m.meta, "repo")), ("branch", get(m.meta, "branch"))]
+            how = "Reply to this assignment with reply_to=$rid (status failed or cancelled if not done)."
+        }
+        "result" => {
+            fields = [("replyTo", jo(m.reply_to)), ("status", get(m.meta, "status")), ("reason", get(m.meta, "reason"))]
+            how = "Reply with send_message(reply_to=$rid) to follow up."
+        }
+        "cancel" => {
+            fields = [("replyTo", jo(m.reply_to))]
+            how = "Stop work on that assignment and reply with send_message(reply_to=$rid, status=\"cancelled\") saying where you stopped."
+        }
+        _ => return frame_text(label, m.request_id, body),
+    }
+    let head = "{\"requestId\":$rid"
+    for f in fields { if !f.1.is_null() { head.push(",\"${f.0}\":${f.1.encode()}") } }
+    "[Lightbulb $name from $label $head}]\n$how\n\n$body"
+}
+
+test "addresses" {
+    assert qualify("me", "box") == .Some("me/box") && qualify("me", "a/claude:x-1") == .Some("a/claude:x-1")
+    assert qualify("me", "a/zed:x") is .None && qualify("me", "a b") is .None && qualify("me", "a/b/c") is .None
+    assert new_harness("m/codex:new") == .Some("codex") && new_key_of("m/codex:1") == .Some("m/codex:new") && new_key_of("m/codex:new") is .None
+    provide { Cli } { assert ulid().len() == 26 && ulid() != ulid() && ulid().starts_with("0") }
+}
+
+test "a header in a message is defanged, and frames read as Rust's" {
+    assert defang("a\n  [Lightbulb x]\n") == "a\n  [\u{200b}Lightbulb x]\n"
+    assert preview("a\nb\u{202e}") == "a b"
+    let m = Message { id: "1", request_id: "r", from_key: "f", to_key: "t", kind: "result", body: "ok", reply_to: .Some("q"), meta: obj([("status", js("done"))]) }
+    assert framed_kind(m, "Your Codex") == "[Lightbulb result from Your Codex {\"requestId\":\"r\",\"replyTo\":\"q\",\"status\":\"done\"}]\nReply with send_message(reply_to=\"r\") to follow up.\n\nok"
+}

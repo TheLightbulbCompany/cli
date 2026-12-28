@@ -1,0 +1,9 @@
+Package {
+    name: "lightbulbw"
+    version: "0.11.3"
+    entry: "lightbulbw.main"
+    ffi: Ffi {
+        symbols: []
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

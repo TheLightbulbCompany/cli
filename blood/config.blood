@@ -1,0 +1,223 @@
+/// Where state lives, the environment, and `config.toml`. Port of `src/paths.rs` and `src/config.rs`.
+namespace lightbulb
+
+/// The environment as it was at the start, and the two folders all else hangs from. Tasks cannot
+/// read the environment, so the main task reads it once and hands this on.
+pub struct Vars {
+    all: Map<str, str>
+    /// `$HOME` (`%USERPROFILE%` on Windows, where names of variables ignore case), else the account's home folder.
+    home: str
+    /// The state folder.
+    dir: str
+}
+
+pub fn Vars.load() -> Vars needs { Cli } fails { Failed } {
+    let all: Map<str, str> = Map.new()
+    // What only a test sets: a release does not see it.
+    let tests = ["LIGHTBULB_CONNECT_PEERS", "LIGHTBULB_CONNECT_DIALOG", "LIGHTBULB_CONNECT_HOOK_CALLER", "LIGHTBULB_CONNECT_CLAUDE_HOME", "LIGHTBULB_CONNECT_NO_LAUNCHCTL", "LIGHTBULB_CONNECT_SESSION",
+        "LIGHTBULB_RELEASE_KEY", "LIGHTBULB_RELEASE_BASE", "LIGHTBULB_ALLOW_UNSIGNED"]
+    for kv in std.sys.Env.vars() { if DEBUG || !(kv.0.starts_with("LIGHTBULB_CONNECT_DEBUG_") || tests.any({ t => t == kv.0 })) { all.insert(var_name(kv.0), kv.1.clone()) } }
+    let h = all.lookup(HOME_VAR) ?? ""
+    let home = if h != "" { h } else { passwd_home() ?? "" }
+    let dir = all.lookup("LIGHTBULB_CONNECT_HOME") ?? native("$home/.lightbulb/connect")
+    if dir == native("/.lightbulb/connect") { fail Failed { why: "no home directory" } }
+    Vars { all, home: native(home), dir: native(dir) }
+}
+/// The variable that names the home folder.
+pub const HOME_VAR: str = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+priv fn var_name(k: str) -> str { if std.os.target() is .Windows { k.upper() } else { k.clone() } }
+
+pub fn Vars.get(v: Vars, k: str) -> Option<str> { v.all.lookup(k) }
+/// `k` when it is set to something.
+pub fn Vars.some(v: Vars, k: str) -> Option<str> {
+    let x = v.all.lookup(k)
+    if x == .Some("") { .None } else { x }
+}
+pub fn Vars.has(v: Vars, k: str) -> bool { v.all.contains(k) }
+pub fn Vars.sock(v: Vars) -> str { "${v.dir}/sock" }
+
+/// Makes the state folder, private.
+pub fn Vars.ready(v: Vars) needs { std.sys.Fs, Os, Win } fails { Failed } {
+    private_dir(v.dir) catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "cannot create ${v.dir}: ${io_text(kind)}" },
+    }
+}
+
+/// `~` and `~/x` in the home folder.
+pub fn Vars.expand(v: Vars, p: str) -> str {
+    if v.home == "" { return p.clone() }
+    if p == "~" { return v.home.clone() }
+    if std.os.target() is .Windows && (p.starts_with("~/") || p.starts_with("~\\")) { return "${v.home}\\${std.text.trim_bytes(native(p)[1..], { c => c == '\\' })}" }
+    if p.starts_with("~/") { "${v.home}/${std.text.trim_bytes(p[1..], { c => c == '/' })}" } else { p.clone() }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Text, Bool, Int, OptText, Paths }
+
+const KEYS: [(str, Kind); 16] = [
+    ("computer", Kind.Text), ("share_paths", Kind.Bool), ("lan", Kind.Bool), ("relay", Kind.OptText),
+    ("folders_off", Kind.Paths), ("auto_update", Kind.Bool), ("memory_team", Kind.Bool),
+    ("capture_turns", Kind.Bool), ("capture_turns_days", Kind.Int), ("memory_model", Kind.Bool),
+    ("network_workers", Kind.Bool), ("workers_offer", Kind.Text), ("workers_folder", Kind.Text),
+    ("workers_max", Kind.Int), ("workers_max_deadline_s", Kind.Int), ("jobs_published_after", Kind.Int),
+]
+
+priv fn kind_of(key: str) -> Option<Kind> {
+    for k in KEYS { if k.0 == key { return .Some(k.1) } }
+    .None
+}
+
+/// Why `lightbulb config` cannot set `key`; `None` when it can.
+pub fn unsettable(key: str) -> Option<str> {
+    let k = kind_of(key)
+    if k is .None { return .Some("No setting $key.") }
+    if k == .Some(.Bool) || k == .Some(.Int) { return .None }
+    let other = match key {
+        "relay" => "relay <url>",
+        "folders_off" => "folder <path> off",
+        "workers_offer" => "workers on --offer <harnesses>",
+        "workers_folder" => "workers on --folder <path>",
+        _ => "your config.toml",
+    }
+    .Some("Set that with $other.")
+}
+
+pub struct Config {
+    computer: str
+    share_paths: bool = false
+    lan: bool = true
+    relay: Option<str> = .None
+    folders_off: Vec<str> = []
+    auto_update: bool = true
+    memory_team: bool = true
+    memory_sync: bool = true
+    capture_turns: bool = true
+    capture_turns_days: i64 = 90
+    memory_model: bool = false
+    network_workers: bool = false
+    workers_offer: str = ""
+    workers_folder: str = "~/lightbulb-work"
+    workers_max: i64 = 3
+    workers_max_deadline_s: i64 = 14400
+    jobs_published_after: i64 = 0
+}
+
+pub const CONFIG_FILE: str = "config.toml"
+
+priv fn config_text(v: Vars) -> str needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.read_text("${v.dir}/$CONFIG_FILE") catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return "" }
+            fail Failed { why: io_text(kind) }
+        }
+        std.Malformed { .. } => fail Failed { why: "stream did not contain valid UTF-8" },
+    }
+}
+
+priv fn wrong(k: str) -> Failed { Failed { why: "$CONFIG_FILE: $k has the wrong type" } }
+
+priv fn from_text(v: Vars, text: str) -> Config needs { Os, Win } fails { Failed } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail Failed { why: "$CONFIG_FILE: TOML parse error at line $line, column $col: $msg" },
+    }
+    let c = Config { computer: hostname() }
+    let toml.Value.Table { entries } = doc else { return c }
+    for e in entries {
+        let k = e.key.clone()
+        let kind: Kind = if k == "memory_sync" { .Bool } else {
+            // A setting from a newer version is left alone.
+            match kind_of(k) { .Some(x) => x, .None => continue }
+        }
+        match kind {
+            .Bool => {
+                let toml.Value.Bool { v: b } = e.value else { fail wrong(k) }
+                match k {
+                    "share_paths" => c.share_paths = b,
+                    "lan" => c.lan = b,
+                    "auto_update" => c.auto_update = b,
+                    "memory_team" => c.memory_team = b,
+                    "memory_sync" => c.memory_sync = b,
+                    "capture_turns" => c.capture_turns = b,
+                    "memory_model" => c.memory_model = b,
+                    _ => c.network_workers = b,
+                }
+            }
+            .Int => {
+                let toml.Value.Int { v: n } = e.value else { fail wrong(k) }
+                match k {
+                    "capture_turns_days" => c.capture_turns_days = n,
+                    "workers_max" => c.workers_max = n,
+                    "workers_max_deadline_s" => c.workers_max_deadline_s = n,
+                    _ => c.jobs_published_after = n,
+                }
+            }
+            .Text | .OptText => {
+                let toml.Value.Str { v: s } = e.value else { fail wrong(k) }
+                match k {
+                    "computer" => c.computer = s.clone(),
+                    "relay" => c.relay = .Some(s.clone()),
+                    "workers_offer" => c.workers_offer = s.clone(),
+                    _ => c.workers_folder = s.clone(),
+                }
+            }
+            .Paths => {
+                let toml.Value.Array { items } = e.value else { fail wrong(k) }
+                c.folders_off = []
+                for i in items {
+                    let toml.Value.Str { v: s } = i else { fail wrong(k) }
+                    c.folders_off.push(v.expand(s))
+                }
+            }
+        }
+    }
+    c
+}
+
+pub fn Config.load(v: Vars) -> Config needs { std.sys.Fs, Os, Win } fails { Failed } { from_text(v, config_text(v)?)? }
+
+/// Sets `key`, keeping the file's comments and order; `value` is TOML for anything but text.
+pub fn Config.set(v: Vars, key: str, value: str) needs { World } fails { Failed } {
+    let kind = kind_of(key) ?? fail Failed { why: "$CONFIG_FILE: no setting $key" }
+    let old = config_text(v)?
+    let is_text = kind == .Text || kind == .OptText
+    let new = try {
+        if is_text { toml.set_string_with(old, key, value, .V1_0)? } else { toml.set_value_with(old, key, value, .V1_0)? }
+    } catch {
+        _ => fail Failed { why: "$CONFIG_FILE: $key has the wrong type" },
+    }
+    let _ = from_text(v, new)?
+    write_file("${v.dir}/$CONFIG_FILE", new)?
+}
+
+/// Replaces `path` whole: written beside it, then renamed over it, with the mode it had.
+/// A link is followed, so the file it names changes and the link stays.
+pub fn write_file(path: str, text: str) needs { World } fails { Failed } {
+    let real = resolved(path)
+    try {
+        let tmp = "$real.lightbulb-${my_pid()}"
+        write_mode(tmp, text, mode_of(real) ?? 384)?
+        errdefer { let _ = remove_file(tmp) }
+        rename_file(tmp, real)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "$path: ${io_text(kind)}" },
+    }
+}
+
+pub fn test_vars(dir: str) -> Vars { Vars { all: Map.new(), home: "/home/u", dir: dir.clone() } }
+
+test "settings are read, checked and set in place" {
+    provide { Cli } {
+        let t = std.test.TempDir.with_prefix("lb")?
+        defer std.test.TempDir.close_quiet(move t)
+        let v = test_vars(t.path())
+        assert Config.load(v)?.workers_max == 3 && v.expand("~/a") == "/home/u/a"
+        write_private("${v.dir}/config.toml", "# mine\nlan = false # no\nfuture = 1\nfolders_off = [\"~/x\"]\n")?
+        Config.set(v, "relay", "https://r")?
+        Config.set(v, "workers_max", "5")?
+        let c = Config.load(v)?
+        assert !c.lan && c.relay == .Some("https://r") && c.workers_max == 5 && c.folders_off[0] == "/home/u/x"
+        assert (read_opt("${v.dir}/config.toml") ?? "").starts_with("# mine\nlan = false # no\n")
+        let bad = try Config.set(v, "lan", "maybe")
+        assert bad.is_err() && unsettable("lan") is .None && unsettable("x") == .Some("No setting x.")
+    }
+}

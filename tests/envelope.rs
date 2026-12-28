@@ -15,7 +15,7 @@ use common::{
     endpoint, err, identity, out, pair, peers, person, remote, seed_pair, sees, session, ulid,
     until,
 };
-use common::{Env, Peer, EXE};
+use common::{Env, Peer, bin_exe};
 
 fn wait_state(e: &Env, from: &str, rid: &str, want: &str) {
     until(10, &format!("{rid} reads {want}"), || {
@@ -706,7 +706,7 @@ async fn leave_reaches_a_peer_or_warns_after_5s() {
     seed_pair(&d, &e);
     e.daemon(false, "", &[]);
     let t = Instant::now();
-    let o = e.detached(&[EXE, "leave"], "y\n");
+    let o = e.detached(&[bin_exe(), "leave"], "y\n");
     assert!(o.status.success(), "{}", err(&o));
     assert!(t.elapsed() >= Duration::from_secs(5));
     assert!(

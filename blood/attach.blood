@@ -1,0 +1,434 @@
+/// Files a person sends to a Spark: kept in `files/` under their hash, fetched by the teammate's
+/// computer, copied to where Spark asks. Port of `src/files.rs` and the waiting half of `src/spark.rs`.
+namespace lightbulb
+
+const MAX_FILES: u64 = 10
+const MAX_FILE_BYTES: u64 = 104_857_600
+const MAX_STORE_BYTES: u64 = 2_147_483_648
+const CHUNK: u64 = 65_536
+const MISMATCH: str = "hash mismatch"
+/// A teammate's message whose files are not all here: stored, and in no mailbox.
+const UNRELEASED: str = "NOT EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) AND EXISTS (SELECT 1 FROM receipts r WHERE r.from_key = m.from_key AND r.request_id = m.request_id AND r.state = 'stored')"
+
+pub struct FileRef { sha: str, size: u64, name: str }
+
+priv fn is_sha(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+/// A name that is one file's, not hidden, and reads as what it is.
+priv fn file_name_ok(n: str) -> bool {
+    if n.len() == 0 || n.len() > 255 || n.contains("/") || n.starts_with(".") { return false }
+    for c in n.chars() {
+        let x = c
+        if x < 32 || (x >= 127 && x < 160) || x == 0x61C || x == 0x200B || x == 0x200E || x == 0x200F || (x >= 0x202A && x <= 0x202E) || x == 0x2060 || (x >= 0x2066 && x <= 0x2069) || x == 0xFEFF { return false }
+    }
+    true
+}
+/// `sha256:size:name`, as a message carries a file.
+pub fn file_ref(s: str) -> Option<FileRef> {
+    let a = split_once(s, ":") ?? return .None
+    let b = split_once(a.1, ":") ?? return .None
+    let size = parse_n(b.0) ?? return .None
+    if !is_sha(a.0) || !file_name_ok(b.1) { return .None }
+    .Some(FileRef { sha: a.0.clone(), size, name: b.1.clone() })
+}
+pub fn FileRef.wire(f: FileRef) -> str { "${f.sha}:${f.size}:${f.name}" }
+priv fn refs_of(files: Vec<str>) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    for f in files { if file_ref(f) is .Some(r) { out.push(r) } }
+    out
+}
+/// The files a message may carry: to a Spark, with a request or its answer.
+pub fn checked_files(files: Vec<str>, to: str, kind: str) -> Option<Vec<FileRef>> {
+    if files.is_empty() { return .Some([]) }
+    if !is_spark(to) || !(kind == "assign" || kind == "result") || files.len() > MAX_FILES { return .None }
+    let out = refs_of(files)
+    if out.len() == files.len() && out.all({ f => f.size <= MAX_FILE_BYTES }) { .Some(out) } else { .None }
+}
+
+priv fn store_dir(d: Daemon) -> str { "${d.v.dir}/files" }
+priv fn size_at(path: str) -> Option<u64> needs { World } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if s.kind is .File { .Some(s.len) } else { .None }
+}
+pub fn has_file(d: Daemon, f: FileRef) -> bool needs { World } { size_at("${store_dir(d)}/${f.sha}") == .Some(f.size) }
+priv fn part_of(d: Daemon, sha: str, short: str) -> str { "${store_dir(d)}/$sha.$short.part" }
+
+/// An open file to read that is a plain one.
+priv fn open_plain(path: str) -> (std.os.Fd, u64) needs { World } fails { Failed } {
+    // Never through a link, and a pipe is not waited for.
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail Failed { why: "it cannot be read" } }
+    let s = try std.sys.Fs.stat_fd(fd)
+    if s is .Ok(x) && (x.kind is .File) { return (move fd, x.len) }
+    std.sys.Fs.close_quiet(move fd)
+    fail Failed { why: "not a file" }
+}
+priv fn read_chunk(fd: std.os.Fd, at: u64, max: u64) -> std.bytes.Bytes needs { World } fails { Failed } {
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, max, mut b) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    b
+}
+priv fn put_chunk(fd: std.os.Fd, b: std.bytes.Bytes) needs { World } fails { Failed } {
+    std.sys.Fs.write_all(fd, b.view_range(0, b.len())) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+/// Copies the file at `path` into the store.
+priv fn stage(d: Daemon, path: str, named: Option<str>) -> FileRef needs { World } fails { Failed } {
+    let name = if named is .Some(n) { n.clone() } else { file_name(path) }
+    if !file_name_ok(name) { fail Failed { why: "bad file name" } }
+    if (size_at(path) ?? MAX_FILE_BYTES + 1) > MAX_FILE_BYTES { fail Failed { why: "not a regular file within the size cap" } }
+    let (src, whole) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move src)
+    private_dir(store_dir(d)) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let tmp = "${store_dir(d)}/${ulid()}.tmp"
+    let got = try {
+        let out = open_mode(tmp, O_EXCL, 384) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+        defer std.sys.Fs.close_quiet(move out)
+        let hash = std.crypto.Sha256.new()
+        let size: u64 = 0
+        loop {
+            let b = read_chunk(src, size, CHUNK)?
+            if b.len() == 0 { break }
+            size += b.len()
+            if size > MAX_FILE_BYTES { fail Failed { why: "file over the size cap" } }
+            hash.update(b.view_range(0, b.len()))
+            put_chunk(out, b)?
+        }
+        // A file OneDrive still had to fetch is never sent cut.
+        if std.os.target() is .Windows && size < whole { fail Failed { why: "only a part of the file could be read; open it once, then send it" } }
+        FileRef { sha: std.enc.hex_str(hash.finish()), size, name: name.clone() }
+    }
+    match got {
+        .Ok(f) => {
+            rename_file(tmp, "${store_dir(d)}/${f.sha}") catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+            f
+        }
+        .Err(e) => {
+            let _ = remove_file(tmp)
+            fail Failed { why: e.why }
+        }
+    }
+}
+
+/// The files of a `send`, staged; `None` when they cannot go where the message goes.
+pub fn staged_files(d: Daemon, b: std.json.Value) -> Option<Vec<str>> needs { World } fails { Nope } {
+    let f = get(b, "files")
+    if f.is_null() { return .Some([]) }
+    if !f.is_array() { fail nope("bad_request") }
+    if f.len() == 0 { return .Some([]) }
+    for x in items(f) { if field(x, "path") is .None || !(get(x, "name").is_null() || get(x, "name").is_str()) { fail nope("bad_request") } }
+    let kind = field(b, "kind") ?? "message"
+    let to_spark = if field(b, "to") is .Some(t) { is_spark(qualify(d.identity.short, t) ?? "x/spark") } else { true }
+    if f.len() > MAX_FILES || !(kind == "assign" || kind == "result") || !to_spark { return .None }
+    let out: Vec<str> = []
+    for x in items(f) {
+        let r = stage(d, text_of(x, "path"), field(x, "name")) catch {
+            Failed { why } => {
+                let more: Vec<(str, std.json.Value)> = [("reason", js("bad_file")), ("file", js(text_of(x, "path")))]
+                if std.os.target() is .Windows { more.push(("why", js(why))) }
+                fail Nope { code: "bad_request", more: obj(move more) }
+            }
+        }
+        out.push(r.wire())
+    }
+    .Some(out)
+}
+/// Whether each of `files` is still in the store.
+pub fn has_all(d: Daemon, files: Vec<str>) -> bool needs { World } { refs_of(files).all { f => has_file(d, f) } }
+
+/// Whether `n` more bytes fit in the store.
+priv fn has_room(d: Daemon, n: u64) -> bool needs { World } {
+    let used = n
+    for e in std.sys.Fs.list(store_dir(d)) catch { std.sys.IoError { .. } => return n <= MAX_STORE_BYTES } { used += size_at("${store_dir(d)}/${e.name}") ?? 0 }
+    used <= MAX_STORE_BYTES
+}
+/// Whether what member `short` has here, with `new`, stays within half of the store.
+pub fn may_take(d: Daemon, s: State, short: str, new: Vec<FileRef>) -> bool needs { World } fails { Failed } {
+    let sum: u64 = 0
+    for f in new { sum += f.size }
+    if !has_room(d, sum) { return false }
+    let held: Map<str, u64> = Map.new()
+    for f in new { held.insert(f.sha.clone(), std.num.max(f.size, held.lookup(f.sha) ?? 0)) }
+    let r = s.store.db.query("SELECT f.value AS wire, ($UNRELEASED) AS waits FROM messages m, json_each(m.files) f WHERE m.origin = ?1 AND (m.sent_at > ?2 OR ($UNRELEASED) OR EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id))", [t("net:$short"), .Int(now() - HOLD_S)])?
+    for i in 0..r.len() {
+        let .Some(f) = file_ref(r.text(i, "wire")) else { continue }
+        let n = if r.int(i, "waits") != 0 { f.size } else { (size_at("${store_dir(d)}/${f.sha}") ?? 0) + (size_at(part_of(d, f.sha, short)) ?? 0) }
+        held.insert(f.sha.clone(), std.num.max(n, held.lookup(f.sha) ?? 0))
+    }
+    let total: u64 = 0
+    for n in held.values() { total += n }
+    total <= MAX_STORE_BYTES / 2
+}
+
+/// Serves member `peer`'s file streams, one at a time, until its connection ends.
+pub fn serve_files(d: Daemon, conn: i64, peer: str) needs { World } {
+    loop {
+        let fd = stream_of(conn, false, true, 0) catch { Failed { .. } => break }
+        // A stream that fails is the peer's to open again.
+        let _ = try serve_file(d, fd, peer)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+/// Served when a message sent to the peer names the file.
+priv fn serve_file(d: Daemon, fd: std.os.Fd, peer: str) needs { World } fails { Failed } {
+    let rx = rx_of(fd)?
+    let got = try rx.next(fd, .Some(10_000_000_000))
+    rx.close()
+    let ask = frame_of(got?) ?? jnull()
+    if text_of(ask, "t") != "file_get" { return }
+    let (sha, at) = (text_of(ask, "sha256"), (int_of(ask, "offset") ?? 0).to_u64())
+    let mine = is_sha(sha) && d.state.with { mut s =>
+        let .Some(m) = s.roster.member(peer) else { return false }
+        s.store.db.any("SELECT 1 FROM messages m, json_each(m.files) f WHERE COALESCE(m.origin, 'local') = 'local' AND m.to_key LIKE ?1 AND substr(f.value, 1, 65) = ?2 AND m.sent_at > ?3", [t("${m.short}/%"), t("$sha:"), .Int(now() - HOLD_S)])?
+    }
+    let size: Option<u64> = if mine { size_at("${store_dir(d)}/$sha") } else { Option.None }
+    let n = size ?? 0
+    if size is .None || at > n {
+        send_frame(fd, "{\"refused\":\"not_found\",\"size\":0,\"t\":\"file_head\"}")?
+        return
+    }
+    let (src, _) = open_plain("${store_dir(d)}/$sha")?
+    defer std.sys.Fs.close_quiet(move src)
+    send_frame(fd, "{\"size\":$n,\"t\":\"file_head\"}")?
+    while at < n {
+        let b = read_chunk(src, at, std.num.min(CHUNK, n - at))?
+        if b.len() == 0 { return }
+        at += b.len()
+        send_raw(fd, b.view_of())?
+    }
+}
+
+/// Fetches `f` from member `key`, going on from what an earlier try left.
+priv fn fetch_file(d: Daemon, key: str, f: FileRef) needs { World } fails { Failed } {
+    if has_file(d, f) { return }
+    let conn = link_of(d, key) ?? fail Failed { why: "not connected" }
+    private_dir(store_dir(d)) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let part = part_of(d, f.sha, short_name(key))
+    let at = size_at(part) ?? 0
+    if at > f.size {
+        let _ = remove_file(part)
+        at = 0
+    }
+    if !has_room(d, f.size - at) { fail Failed { why: "no room" } }
+    let fd = stream_of(conn, true, false, 30_000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = rx_of(fd)?
+    let got = try {
+        send_frame(fd, "{\"offset\":$at,\"sha256\":\"${f.sha}\",\"t\":\"file_get\"}")?
+        let _ = try std.sys.Net.shutdown_write(fd)
+        let head = frame_of(rx.next(fd, .Some(30_000_000_000))?) ?? jnull()
+        if text_of(head, "t") != "file_head" || field(head, "refused") is .Some(_) { fail Failed { why: "refused" } }
+        if int_of(head, "size") != .Some(f.size.to_i64()) { fail Failed { why: "another size" } }
+        // Appended to: O_NOFOLLOW, as the store is only ours but the name is known.
+        let out = open_mode(part, O_APPEND | 256, 384) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+        defer std.sys.Fs.close_quiet(move out)
+        while at < f.size {
+            // What is past its size is not read.
+            let b = rx.some(fd, 30_000_000_000, f.size - at)?
+            if b.len() == 0 { fail Failed { why: "the stream ended early" } }
+            put_chunk(out, b)?
+            at += b.len()
+        }
+    }
+    rx.close()
+    if got is .Err(e) { fail Failed { why: e.why } }
+    let (src, n) = open_plain(part)?
+    defer std.sys.Fs.close_quiet(move src)
+    let hash = std.crypto.Sha256.new()
+    let read: u64 = 0
+    while read < n {
+        let b = read_chunk(src, read, CHUNK)?
+        if b.len() == 0 { break }
+        read += b.len()
+        hash.update(b.view_range(0, b.len()))
+    }
+    if std.enc.hex_str(hash.finish()) != f.sha {
+        let _ = remove_file(part)
+        fail Failed { why: MISMATCH }
+    }
+    rename_file(part, "${store_dir(d)}/${f.sha}") catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+/// Puts a message for Spark in its mailbox, at once or when its files have come.
+pub fn release_mail(d: Daemon, id: str) needs { World } {
+    let r = try place(d, id, false)
+    if r is .Err(e) { log("spark: release $id: ${e.why}") } else if r is .Ok(x) && x is .Some(_) { spawn(d, .Fetch(id.clone())) }
+}
+/// Those that were waiting when the service last stopped.
+pub fn resume_mail(d: Daemon) needs { World } {
+    let ids: Vec<str> = d.state.with { mut s =>
+        let r = try s.store.db.query("SELECT m.id AS id FROM messages m WHERE m.to_key = ?1 AND $UNRELEASED ORDER BY m.rowid", [t("${d.identity.short}/$SPARK")])
+        if r is .Ok(x) { x.column_of("id") } else { [] }
+    }
+    for id in ids { release_mail(d, id) }
+}
+
+/// One try; the message when it goes on waiting for its files. With `last`, or after a day, a request
+/// is given up and an answer goes without them.
+priv fn place(d: Daemon, id: str, last: bool) -> Option<Message> needs { World } fails { Failed } {
+    let none: Option<Message> = .None
+    let (wait, to) = d.state.with { mut s =>
+        let .Some(m) = s.store.message(id)? else { return (none, "") }
+        if !s.store.db.any("SELECT 1 FROM messages m WHERE m.id = ?1 AND $UNRELEASED", [t(id)])? { return (none, "") }
+        let cancelled = s.store.db.any("SELECT 1 FROM messages WHERE kind = 'cancel' AND reply_to = ?1", [t(id)])?
+        let missing = (m.origin ?? "").starts_with("net:") && !has_all(d, m.files)
+        let over = last || m.sent_at <= now() - HOLD_S
+        if cancelled || (missing && over && m.kind != "result") {
+            let _ = s.store.advance(m.from_key, m.request_id, "expired", .None, .None, now())?
+            poke(d)
+            return (none, "")
+        }
+        if missing && !over { return (.Some(m), "") }
+        s.store.put_mailbox(m.to_key, m.id, m.sent_at, std.i64.MAX)?
+        (none, m.to_key.clone())
+    }
+    if to != "" { stored(d, to) }
+    wait
+}
+
+/// Fetches a waiting message's files, again every 30 s, until it is placed or given up.
+pub fn fetch_mail(d: Daemon, id: str) needs { World } {
+    let bad: Vec<str> = []
+    let said = ""
+    loop {
+        try {
+            let m = place(d, id, false)? ?? return
+            let until: i64 = std.i64.MAX
+            if m.kind == "result" {
+                let ask = d.state.with { mut s => if m.reply_to is .Some(r) { s.store.message(r)? } else { Option.None } }
+                until = std.num.max(if ask is .Some(a) { int_of(a.meta, "deadline_at") ?? 0 } else { 0 }, m.sent_at + 300)
+            }
+            let from = d.state.with { mut s => s.roster.by_short(member_of(m.from_key)) }
+            for f in refs_of(m.files) {
+                while bad.filter({ b => b == f.sha }).len() < 3 {
+                    // Not when it was cancelled meanwhile.
+                    let _ = place(d, id, false)? ?? return
+                    let r: Result<(), Failed> = if from is .Some(x) { try fetch_file(d, x.key, f) } else { .Err(Failed { why: "its sender is no member" }) }
+                    let .Err(e) = r else { break }
+                    let why = "files: ${f.sha} of $id: ${e.why}"
+                    if why != said { log(why) }
+                    said = why
+                    if e.why != MISMATCH { break }
+                    bad.push(f.sha.clone())
+                }
+            }
+            let spoiled = refs_of(m.files).any { f => bad.filter({ b => b == f.sha }).len() >= 3 }
+            let rest = refs_of(m.files).all { f => has_file(d, f) || bad.filter({ b => b == f.sha }).len() >= 3 }
+            let _ = place(d, id, now() >= until || (spoiled && (m.kind != "result" || rest)))? ?? return
+        } catch { Failed { why } => log("spark: release $id: $why") }
+        // ponytail: one task for each message that waits; a queue if hundreds ever do.
+        for _ in 0..300 {
+            if d.is_stopping() { return }
+            sleep_ms(100)
+        }
+    }
+}
+
+/// `m`'s files as `inbox` shows them, copied into `to` when it is given; whether all were.
+pub fn deliver_files(d: Daemon, m: Message, to: Option<str>) -> (std.json.Value, bool) needs { World } {
+    let all = to is .Some(_)
+    let out: Vec<std.json.Value> = []
+    for f in refs_of(m.files) {
+        let at: Option<str> = .None
+        if has_file(d, f) {
+            at = .Some(native("${store_dir(d)}/${f.sha}"))
+            if to is .Some(dir) {
+                match try copy_out("${store_dir(d)}/${f.sha}", dir, f.name) {
+                    .Ok(p) => at = .Some(p),
+                    .Err(e) => {
+                        log("files: deliver ${f.sha} of ${m.id}: ${e.why}")
+                        all = false
+                    }
+                }
+            }
+        } else { all = false }
+        out.push(obj([("sha256", js(f.sha)), ("name", js(f.name)), ("size", jn(f.size.to_i64())), ("path", jo(at))]))
+    }
+    (jlist(out), all)
+}
+priv fn hex_of(n: u64) -> str { if n < 16 { "0123456789abcdef"[n..n + 1].clone() } else { "${hex_of(n >> 4)}${hex_of(n & 15)}" } }
+/// As a browser does, so the system asks before it runs.
+priv fn mark_downloaded(path: str) -> bool needs { World } {
+    if std.os.target() is .Windows { return (try write_private("$path:Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n")).is_ok() }
+    let mark = "0081;${hex_of(now().to_u64())};Lightbulb;"
+    Os.setxattr(c_str(path), c_str("com.apple.quarantine"), mark, mark.len(), 0, 0) == 0
+}
+/// A name's length as the disk counts it.
+priv fn name_len(s: str) -> u64 { if std.os.target() is .Windows { units16(s) } else { s.len() } }
+/// Copies `from` to a new file in `dir`: `name`, or `name (2)`, `(3)`... while taken.
+priv fn copy_out(from: str, dir: str, wire: str) -> str needs { World } fails { Failed } {
+    let name = if std.os.target() is .Windows { local_name(wire) } else { wire.clone() }
+    let dot = name.rfind(".") catch { _ => 0 }
+    let has_ext = dot > 0 && name.len() - dot <= 33
+    let (stem, ext) = if has_ext { (name[..dot].clone(), name[dot..].clone()) } else { (name.clone(), "") }
+    let (src, size) = open_plain(from)?
+    defer std.sys.Fs.close_quiet(move src)
+    for n in 1..10_000 {
+        let tail = if n == 1 { ext.clone() } else { " ($n)$ext" }
+        let s = stem.clone()
+        while name_len(s) + name_len(tail) > 255 { s = take_chars(s, char_count(s) - 1) }
+        let dest = "$dir$SEP$s$tail"
+        let out = open_mode(dest, O_EXCL, 384) catch {
+            std.sys.IoError { kind, .. } => {
+                // Windows says access denied, not that it exists, where the name is a folder's.
+                if (kind is .Exists) || (std.os.target() is .Windows && is_there(dest)) { continue }
+                fail Failed { why: "$dest cannot be written" }
+            }
+        }
+        // Marked before its first byte, so a copy cut off is marked too.
+        if !mark_downloaded(dest) { log("files: $dest is not marked as downloaded") }
+        let done = try {
+            let at: u64 = 0
+            while at < size {
+                let b = read_chunk(src, at, CHUNK)?
+                if b.len() == 0 { break }
+                put_chunk(out, b)?
+                at += b.len()
+            }
+        }
+        std.sys.Fs.close_quiet(move out)
+        if done is .Err(e) {
+            let _ = remove_file(dest)
+            fail Failed { why: e.why }
+        }
+        return dest
+    }
+    fail Failed { why: "no free name" }
+}
+/// Drops the stored copies of `m`'s files that no other message needs.
+pub fn drop_copies(d: Daemon, s: State, m: Message) needs { World } fails { Failed } {
+    for f in refs_of(m.files) {
+        let used = s.store.db.any("SELECT 1 FROM messages m WHERE m.id != ?1 AND m.files LIKE ?2 AND (EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) OR (m.origin LIKE 'net:%' AND $UNRELEASED) OR (COALESCE(m.origin, 'local') = 'local' AND m.sent_at > ?3))", [t(m.id), t("%\"${f.sha}:%"), .Int(now() - HOLD_S)])?
+        if !used { let _ = remove_file("${store_dir(d)}/${f.sha}") }
+    }
+}
+/// Drops files over an hour old that no message needs.
+pub fn sweep_files(d: Daemon) needs { World } {
+    let all = std.sys.Fs.list(store_dir(d)) catch { std.sys.IoError { .. } => return }
+    for e in all {
+        let path = "${store_dir(d)}/${e.name}"
+        let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if s.modified.ns / 1_000_000_000 + 3_600 >= now() { continue }
+        let sha = if split_once(e.name, ".") is .Some(p) { p.0.clone() } else { e.name.clone() }
+        let used = is_sha(sha) && d.state.with { mut st =>
+            let r = try st.store.db.any("SELECT 1 FROM messages m WHERE m.files LIKE ?1 AND (m.sent_at > ?2 OR EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = m.id) OR $UNRELEASED)", [t("%\"$sha:%"), .Int(now() - HOLD_S)])
+            r.unwrap_or(true)
+        }
+        if !used { let _ = remove_file(path) }
+    }
+}
+
+test "a file's reference and name are checked" {
+    let sha = "ab".repeat(32)
+    assert file_ref("$sha:12:a: b.txt") is .Some(f) && f.size == 12 && f.name == "a: b.txt"
+    for bad in ["$sha:x:a", "$sha:1:", "$sha:1:../a", "$sha:1:.env", "$sha:1:a\u{202E}b", "${sha}0:1:a", "AB${sha[2..]}:1:a"] { assert file_ref(bad) is .None }
+    assert checked_files(["$sha:12:a"], "x/claude:1", "assign") is .None
+    assert checked_files(["$sha:12:a"], "x/spark", "message") is .None
+    assert checked_files(["$sha:104857601:a"], "x/spark", "assign") is .None
+    assert checked_files(["$sha:12:a"], "x/spark", "assign") is .Some(_)
+}

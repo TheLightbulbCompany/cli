@@ -1,0 +1,99 @@
+/// The `workers.*` operations: the list, one worker, stopping, and who may start one here.
+/// Port of `op` in `src/workers.rs`.
+namespace lightbulb
+
+/// What `member` may do on this computer `me`: "always", "ask" or "refused". Its latest standing
+/// record decides, else this computer's own key may and any other must ask.
+pub fn Store.policy_for(s: Store, me: str, member: str) -> str needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT scope FROM approvals WHERE hold_id IS NULL AND resource IS NULL AND scope IN ('always', 'refused', 'revoked') AND json_extract(record, '$$.member') = ?1 ORDER BY rowid DESC LIMIT 1", [t(member)])?
+    let scope = if r.len() == 0 { if member == me { "always" } else { "ask" } } else { r.text(0, "scope") }
+    if scope == "revoked" { "ask" } else { scope }
+}
+
+/// Records `scope` (`always`, `refused` or `revoked`) for `member`, signed by this computer.
+pub fn Store.set_policy(s: Store, me: Identity, member: str, scope: str, by: str, at: i64) needs { World } fails { Failed } {
+    let verdict = match scope { "always" => "allow", "refused" => "decline", _ => "revoke" }
+    let nonce = ulid()
+    let record = me.signed(obj([("member", js(member)), ("scope", js(scope)), ("by", js(by)), ("decided_at", jn(at)), ("nonce", js(nonce))])).encode()
+    let _ = s.db.run("INSERT INTO approvals (hold_id, verdict, scope, \"by\", nonce, decided_at, record) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6)",
+        [t(verdict), t(scope), t(by), t(nonce), .Int(at), t(record)])?
+}
+
+priv fn worker_rows(d: Daemon) -> Vec<std.json.Value> needs { World } fails { Failed } {
+    d.state.with { mut s =>
+        let store = s.store
+        let out: Vec<std.json.Value> = []
+        for w in store.workers(false)? {
+            let m = store.message(w.assignment)?
+            let named = store.db.query("SELECT handle FROM sessions WHERE key = ?1", [t(w.session)])?
+            let handle = if named.len() == 0 { "" } else { named.text(0, "handle") }
+            let result = store.db.query("SELECT body, COALESCE(json_extract(meta, '$$.status'), 'done') AS status FROM messages WHERE kind = 'result' AND reply_to = ?1 ORDER BY rowid ASC LIMIT 1", [t(w.assignment)])?
+            let done = result.len() > 0
+            let p = split_once(w.session, ":")
+            out.push(obj([("handle", js(if handle == "" { w.assignment } else { handle })),
+                ("asker", if m is .Some(x) { js(label(s.roster, d.identity.short, x.from_key, .None)) } else { jnull() }),
+                ("provider", js(w.provider)), ("folder", js(w.folder)), ("started_at", jn(w.started_at)), ("ended_at", jon(w.ended_at)), ("state", js(w.state)),
+                ("assignment", js(w.assignment)), ("result_status", if done { js(result.text(0, "status")) } else { jnull() }), ("result", if done { js(result.text(0, "body")) } else { jnull() }),
+                ("conversation", if p is .Some(q) { js(q.1) } else { jnull() }), ("worker", jn(w.id))]))
+        }
+        out
+    }
+}
+
+pub fn workers_op(d: Daemon, who: Caller, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    must_be_person(d, who)?
+    if op == "workers.policy" { return policy_op(d, b)? }
+    let rows = worker_rows(d)?
+    if op == "workers.list" { return obj([("workers", jlist(move rows))]) }
+    if op == "workers.off" {
+        let up = d.state.with { mut s => [h.id for h in s.store.held("h.state = ?1", t("open"))? if h.kind == "worker"] }
+        decline_holds(d, up, "no_worker", "local", .None)?
+        let by = named_here(d, "local")
+        for w in d.state.with({ mut s => s.store.workers(true)? }) { let _ = try stop_worker(d, w.id, "stopped", by) }
+        return obj([])
+    }
+    let want = text_of(b, "worker")
+    let hit = [r.clone() for r in rows if text_of(r, "handle") == want || text_of(r, "assignment") == want]
+    if hit.is_empty() { fail nope("not_found") }
+    let w = hit[hit.len() - 1].clone()
+    if op == "workers.show" { return w }
+    if op != "workers.stop" { fail nope("bad_request") }
+    if !get(w, "ended_at").is_null() { fail refusal("not_running") }
+    stop_worker(d, int_of(w, "worker") ?? 0, "stopped", named_here(d, "local"))?
+    obj([])
+}
+
+priv fn policy_op(d: Daemon, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let me = d.identity.short
+    d.state.with { mut s =>
+        let store = s.store
+        if field(b, "action") is .Some(action) {
+            let want = text_of(b, "member")
+            let scope = match action { "allow" => "always", "refuse" => "refused", "revoke" => "revoked", _ => fail nope("bad_request") }
+            let hit = [m.short.clone() for m in s.roster.members if (want == "self" && m.short == me) || m.short == want || member_name(m).lower() == want.lower()]
+            if hit.len() != 1 { fail refusal(if hit.is_empty() { "no_such_member" } else { "ambiguous_member" }) }
+            let by = if s.roster.by_short(me) is .Some(m) { member_name(m) } else { "local" }
+            store.set_policy(d.identity, hit[0], scope, by, now())?
+        }
+        let rows: Vec<std.json.Value> = []
+        for m in s.roster.members {
+            rows.push(obj([("name", js(member_name(m))), ("short", js(m.short)), ("self", jb(m.short == me)), ("policy", js(store.policy_for(me, m.short)?))]))
+        }
+        obj([("members", jlist(move rows))])
+    }
+}
+
+test "the latest record decides who may start a worker" {
+    provide { Cli } {
+        let dir = std.test.TempDir.with_prefix("lb-policy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let me = load_identity(dir.path())?
+        let s = Store.open("${dir.path()}/state.db")?
+        defer s.db.close()
+        assert s.policy_for("me", "me")? == "always" && s.policy_for("me", "bob")? == "ask"
+        s.set_policy(me, "bob", "refused", "me", 1)?
+        assert s.policy_for("me", "bob")? == "refused"
+        s.set_policy(me, "bob", "revoked", "me", 2)?
+        assert s.policy_for("me", "bob")? == "ask"
+    }
+}

@@ -1,0 +1,113 @@
+/// The repository and branch of a folder, from its `.git`. Port of `src/mcp.rs` (`git_in`, `repo_key`).
+namespace lightbulb
+
+const GIT_FILE_MAX: u64 = 65536
+
+pub struct Git {
+    repo: Option<str> = .None
+    branch: Option<str> = .None
+}
+
+/// A plain file's text, at most 64 KB of it; never waits on a pipe.
+pub fn read_capped(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return .None }
+        let text = std.bytes.Bytes.new()
+        while text.len() < GIT_FILE_MAX && std.sys.Fs.read_some(fd, mut text)? > 0 {}
+        if text.len() > GIT_FILE_MAX { text.truncate(GIT_FILE_MAX) }
+        .Some(text.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+/// `owner/name` of an origin address, lowercase, or the bare name. Never a whole local path:
+/// teammates see it.
+priv fn repo_key(raw: str) -> Option<str> { repo_key_as(raw, std.os.target() is .Windows) }
+priv fn repo_key_as(raw: str, windows: bool) -> Option<str> {
+    let url = raw.trim().lower()
+    // As git keeps a path in its config: `C:\\dev\\api`, in quotes when it has a `;` or `#`.
+    if windows { url = slashed(url.replace("\"", "").replace("\\\\", "\\")) }
+    let path = url.clone()
+    if url.contains("://") {
+        let rest = (url.split_once("://") catch { NotFound { .. } => return .None }).after
+        path = (rest.split_once("/") catch { NotFound { .. } => return .None }).after
+    } else if url.contains(":") {
+        let p = url.split_once(":") catch { NotFound { .. } => return .None }
+        if !p.before.contains("/") { path = p.after.clone() }
+    }
+    let parts = path.split("/")
+    // The drive of `file:///C:/api` is no folder, nor is the `?` of `\\?\C:\api`.
+    parts.retain { s => !s.is_empty() && !(windows && (s.ends_with(":") || s == "?")) }
+    let n = parts.len()
+    if n == 0 { return .None }
+    let last = parts[n - 1].clone()
+    let name = if last.ends_with(".git") { last[..last.len() - 4].clone() } else { last.clone() }
+    if name.is_empty() { return .None }
+    if n == 1 { .Some(name) } else { .Some("${parts[n - 2]}/$name") }
+}
+
+priv fn origin_of(config: str) -> Option<str> {
+    let origin = false
+    let repo: Option<str> = .None
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            origin = line == "[remote \"origin\"]"
+        } else if origin && line.starts_with("url") {
+            if after(line[3..].trim(), "=") is .Some(url) { repo = repo_key(url) }
+        }
+    }
+    repo
+}
+
+pub fn git(cwd: str) -> Git needs { std.sys.Fs } {
+    let root = cwd.clone()
+    let dir = ""
+    loop {
+        let dot = std.path.join_in(std.path.host_flavor(), root, ".git")
+        let kind = try follow(dot)
+        if kind is .Ok(st) {
+            if st.kind is .Dir {
+                dir = dot
+            } else if st.kind is .File {
+                let .Some(text) = read_capped(dot) else { return Git {} }
+                let .Some(to) = after(text.trim(), "gitdir:") else { return Git {} }
+                dir = std.path.join_in(std.path.host_flavor(), root, to.trim())
+            } else {
+                return Git {}
+            }
+            break
+        }
+        let up = parent_of(root)
+        if up == "" || up == root { return Git {} }
+        root = up
+    }
+    let branch: Option<str> = if read_capped("$dir/HEAD") is .Some(h) { after(h.trim(), "ref: refs/heads/") } else { .None }
+    let common = if read_capped("$dir/commondir") is .Some(c) { std.path.join_in(std.path.host_flavor(), dir, c.trim()) } else { dir.clone() }
+    let config = read_capped("$common/config") ?? ""
+    Git { repo: origin_of(config), branch }
+}
+
+test "the repo key carries the owner and never a host or a whole path" {
+    assert repo_key("git@github.com:Acme/Api.git") == .Some("acme/api")
+    assert repo_key("https://user@host:8443/acme/api") == .Some("acme/api")
+    assert repo_key("ssh://git@host/api.git") == .Some("api")
+    assert repo_key("/Users/me/secret/dev/api") == .Some("dev/api")
+    assert repo_key("https://host") is .None
+    for x in ["C:\\\\Users\\\\me\\\\dev\\\\api", "\"C:\\\\dev\\\\api\"", "C:/dev/api", "\\\\\\\\?\\\\C:\\\\dev\\\\api", "file:///C:/dev/api.git", "https://h/dev/api"] { assert repo_key_as(x, true) == .Some("dev/api") }
+    assert repo_key_as("file:///C:/api", true) == .Some("api") && repo_key_as("C:\\\\api", true) == .Some("api")
+    assert repo_key("https://host/.git") is .None
+}
+
+test "origin is the one read" {
+    let c = "[remote \"up\"]\n\turl = git@h:a/b\n[remote \"origin\"]\n\turl = git@h:c/d.git\n[branch \"m\"]\n\turl = x/y\n"
+    assert origin_of(c) == .Some("c/d")
+}

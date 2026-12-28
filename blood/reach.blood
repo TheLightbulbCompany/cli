@@ -1,0 +1,210 @@
+/// Where a teammate's computer can be dialed: addresses it told us, kept in `addrs.json`, other
+/// services of this user on this computer, and the relays. Part of `src/net/mod.rs`, and `src/relay.rs`.
+namespace lightbulb
+
+const ADDRS: str = "addrs.json"
+const MAX_ADDRS: u64 = 8
+
+/// `v` as addresses of another computer: an IP with a port each, never this computer's own loopback or
+/// one that means many; none when one is wrong or there are too many.
+pub fn good_addrs(v: Vec<str>) -> Vec<str> {
+    if v.len() > MAX_ADDRS { return [] }
+    let out: Vec<str> = []
+    for a in v {
+        let at = std.sys.SocketAddr.parse(a) catch { std.Malformed { .. } => return [] }
+        if at.port() == 0 { return [] }
+        let v4: Vec<u8> = match at.ip() {
+            .V4(ip) => ip.octets().to_vec(),
+            .V6(ip) => if ip.hi == 0 && (ip.lo >> 32) == 0xffff { ip.octets()[12..].to_vec() } else {
+                if (ip.hi == 0 && ip.lo <= 1) || ip.octets()[0] == 255 { return [] }
+                []
+            }
+        }
+        let sum: u64 = 0
+        for b in v4 { sum += b.to_u64() }
+        if v4.len() == 4 && (sum == 0 || sum == 1020 || v4[0] == 127 || (v4[0] >= 224 && v4[0] < 240)) { return [] }
+        out.push(at.text())
+    }
+    out
+}
+
+/// This computer's own addresses, as a `hello` or an invite carries them.
+pub fn own_addrs(d: Daemon) -> Vec<str> needs { World } {
+    let all = addrs_at(d.net.ep.load(.Acquire))
+    all.truncate(MAX_ADDRS)
+    all
+}
+
+priv fn known(d: Daemon) -> std.json.Value needs { World } { parse_json(read_opt("${d.v.dir}/$ADDRS") ?? "") ?? obj([]) }
+
+/// Keeps where member `key` says it is; those no longer in the team are let go.
+pub fn learn(d: Daemon, key: str, told: Vec<str>) needs { World } {
+    let new = good_addrs(told)
+    if new.is_empty() { return }
+    d.state.with { mut s =>
+        let old = known(d)
+        if get(old, key).encode() == jstrs(new).encode() { return }
+        let kept = [(p.0.clone(), p.1.clone()) for p in pairs(old) if p.0 != key && s.roster.has(p.0)]
+        kept.push((key.clone(), jstrs(new)))
+        let _ = try write_private("${d.v.dir}/$ADDRS", obj(move kept).encode())
+        let _ = chmod("${d.v.dir}/$ADDRS", 384)
+    }
+}
+pub fn prune_known(d: Daemon, r: Roster) needs { World } {
+    let old = pairs(known(d))
+    let kept = [(p.0.clone(), p.1.clone()) for p in old if r.has(p.0)]
+    if kept.len() < old.len() { let _ = try write_private("${d.v.dir}/$ADDRS", obj(move kept).encode()) }
+}
+
+/// Where to dial member `key`: what a test says, this computer, then what it told us.
+pub fn addrs_of(d: Daemon, key: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for p in (d.v.some("LIGHTBULB_CONNECT_PEERS") ?? "").split(",") {
+        if split_once(p, "@") is .Some(x) && x.0 == key { out.push(x.1.clone()) }
+    }
+    if here(d) is .Some(dir) && published(dir, key) is .Some(a) { out.push(a) }
+    for a in good_addrs([x.as_str() ?? "" for x in list_of(known(d), key)]) { out.push(a.clone()) }
+    out
+}
+
+/// The folder where this user's services on this computer find each other, the Rust version's too;
+/// `None` when local discovery is off or the folder is not only this user's.
+pub fn here(d: Daemon) -> Option<str> needs { World } {
+    if !d.state.with({ mut s => s.config.lan }) { return .None }
+    if std.os.target() is .Windows {
+        let local = "${d.v.some("LOCALAPPDATA") ?? "${d.v.home}\\AppData\\Local"}\\Lightbulb\\local"
+        private_dir(local) catch { std.sys.IoError { .. } => return .None }
+        return .Some(local)
+    }
+    let dir = "/tmp/lightbulb-${Os.getuid()}"
+    std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => {} }
+    // `stat` does not follow a link; in a folder that is only another user's nothing can be read or put.
+    let st = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => return .None }
+    if (st.kind is .Dir) && (st.mode.to_u32() & 63) == 0 { .Some(dir) } else { .None }
+}
+/// The loopback address the service with `key` published, while it runs.
+pub fn published(dir: str, key: str) -> Option<str> needs { World } {
+    if key_bytes(key) is .None { return .None }
+    let p = split_once(read_opt("$dir/$key") ?? "", " ") ?? return .None
+    let pid = parse_n(p.1.trim()) ?? return .None
+    let port = parse_n(without_start(p.0, "127.0.0.1:") ?? "") ?? return .None
+    if port == 0 || port > 65_535 || !exists(pid.to_u32()) { return .None }
+    .Some("127.0.0.1:$port")
+}
+pub fn without_start(s: str, start: str) -> Option<str> { if s.starts_with(start) { .Some(s[start.len()..].clone()) } else { .None } }
+
+/// Publishes this service for others here.
+pub fn publish_here(d: Daemon) needs { World } {
+    let .Some(dir) = here(d) else { return }
+    let .Some(port) = d.state.with({ mut s => s.peers.port }) else { return }
+    let key = d.identity.key
+    let line = "127.0.0.1:$port ${my_pid()}"
+    if read_opt("$dir/$key") == .Some(line.clone()) { return }
+    try {
+        write_private("$dir/.$key.${my_pid()}.tmp", line)?
+        rename_file("$dir/.$key.${my_pid()}.tmp", "$dir/$key")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+pub fn withdraw_here(d: Daemon) needs { World } {
+    let .Some(dir) = here(d) else { return }
+    // Another service with this key may have come since.
+    if (read_opt("$dir/${d.identity.key}") ?? "").ends_with(" ${my_pid()}") { let _ = remove_file("$dir/${d.identity.key}") }
+}
+
+// ---- relays -------------------------------------------------------------------------------------
+
+/// `url` when it may be a relay, in the one way it is written; "" when not. https with a host and
+/// nothing about a user, a query or a fragment; plain http only in a debug build (the tests'): it
+/// would show who talks to whom on the path.
+pub fn relay_url(url: str) -> str {
+    let u = url.trim()
+    let p = split_once(u, "://") ?? return ""
+    let tls = p.0.lower() == "https"
+    if !tls && !(DEBUG && p.0.lower() == "http") { return "" }
+    let q = split_once(p.1, "/") ?? (p.1.clone(), "")
+    for c in u.chars() { if c <= ' ' || c == '@' || c == '?' || c == '#' || c == '\\' || c == '%' || c == ',' || c > '~' { return "" } }
+    let host = q.0.lower()
+    let port: u64 = if tls { 443 } else { 80 }
+    let cut = host.split("]")
+    let tail = cut[cut.len() - 1].clone()
+    if split_once(tail, ":") is .Some(x) {
+        if x.1 != "" {
+            port = parse_n(x.1) ?? return ""
+            if port > 65_535 || x.1.len() > 5 { return "" }
+        }
+        host = host[0..host.len() - x.1.len() - 1].clone()
+    }
+    let bare = host.replace("[", "").replace("]", "")
+    if bare == "" || (host.contains("[") || bare.contains(":")) && (host != "[$bare]" || (try std.sys.Ipv6Addr.parse(bare)).is_err()) { return "" }
+    "${if tls { "https" } else { "http" }}://$host${if port == (if tls { 443u64 } else { 80u64 }) { "" } else { ":$port" }}/${q.1}"
+}
+/// The relays in effect and where they are named: the setting's, else the team's, else the iroh project's.
+pub fn relays_of(d: Daemon, s: State) -> (Vec<str>, str) needs { World } {
+    if relay_url(s.config.relay ?? "") != "" { return ([relay_url(s.config.relay ?? "")], "config") }
+    if relay_url(s.roster.relay ?? "") != "" { return ([relay_url(s.roster.relay ?? "")], "team") }
+    if knob(d, "LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS") == .Some(1) { return ([], "none") }
+    (default_relays(), "default")
+}
+pub fn relays_now(d: Daemon) -> std.json.Value needs { World } {
+    let (urls, source) = d.state.with { mut s => relays_of(d, s) }
+    obj([("urls", jstrs(urls)), ("source", js(source))])
+}
+/// What a ticket says; nothing for the default, which the joiner has too.
+pub fn relay_hint(d: Daemon, s: State) -> str needs { World } {
+    let (urls, source) = relays_of(d, s)
+    if source == "default" || urls.is_empty() { "" } else { urls[0].clone() }
+}
+/// How this computer's endpoints are reached. Behind an HTTP proxy, which takes no UDP, only relays help.
+pub fn reach_flags(d: Daemon, urls: Vec<str>) -> u32 {
+    let proxied = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"].any({ k => (d.v.get(k) ?? "").trim() != "" })
+    if knob(d, "LIGHTBULB_CONNECT_DEBUG_RELAY_ONLY") == .Some(1) || (proxied && !urls.is_empty()) { RELAYS_ALONE } else { 0 }
+}
+/// Opens the endpoint teammates call.
+pub fn open_net(d: Daemon) needs { World } fails { Failed } {
+    let (urls, source, lan) = d.state.with { mut s =>
+        for v in [s.config.relay.clone() ?? "", s.roster.relay.clone() ?? ""] { if v.trim() != "" && relay_url(v) == "" { log("relay: ignored \"$v\" (not an https relay URL)") } }
+        let (urls, source) = relays_of(d, s)
+        (urls, source, s.config.lan)
+    }
+    log("relay: \"$source\" ${jstrs(urls).encode()}")
+    let ep = endpoint(d.identity, "$FOR_MEMBER,$FOR_JOIN", urls, reach_flags(d, urls) | (if lan { LAN } else { 0u32 }))?
+    d.net.ep.store(ep, .Release)
+    d.net.relays.with { mut r => r = urls.clone() }
+    d.state.with { mut s =>
+        s.peers.port = .Some(Iroh.port(ep).to_i64())
+        lan_start(mut s)
+    }
+}
+/// Brings the endpoint to the relays in effect.
+pub fn keep_relays(d: Daemon) needs { World } {
+    let (urls, source) = d.state.with { mut s => relays_of(d, s) }
+    let old: Vec<str> = d.net.relays.with { mut r => std.mem.replace(mut r, urls.clone()) }
+    if old == urls { return }
+    log("relay: \"$source\" ${jstrs(urls).encode()}")
+    let (add, remove) = ([u.clone() for u in urls if !old.contains(u)], [u.clone() for u in old if !urls.contains(u)])
+    Iroh.relays(d.net.ep.load(.Acquire), std.text.join(add, ","), std.text.join(remove, ","))
+}
+/// `none` without relays, `ok` while connected to one, else `unreachable`.
+pub fn relay_status(d: Daemon) -> str needs { World } {
+    if d.net.relays.with({ mut r => r.is_empty() }) { return "none" }
+    if Iroh.home_up(d.net.ep.load(.Acquire)) == 1 { "ok" } else { "unreachable" }
+}
+
+/// Connects to member `key` for `what`, at `at` and every relay at once, `hint` too.
+pub fn reach(d: Daemon, key: str, at: Vec<str>, hint: str, what: str, ms: u64) -> i64 needs { World } fails { Failed } {
+    let urls = d.net.relays.with { mut r => r.clone() }
+    if relay_url(hint) != "" { urls.push(relay_url(hint)) }
+    let conn = Iroh.dial(d.net.ep.load(.Acquire), key_bytes(key) ?? [], std.text.join(at, ","), std.text.join(urls, ","), what, ms)
+    if conn < 0 { fail Failed { why: "unreachable" } }
+    conn
+}
+
+test "a relay is an https address and nothing more" {
+    assert relay_url(" https://Relay.example ") == "https://relay.example/" && relay_url("https://r.example:443/x") == "https://r.example/x" && relay_url("https://[::1]:3340") == "https://[::1]:3340/"
+    for bad in ["", "relay.example", "ftp://r", "https://", "https://a@b", "https://a/?q", "https://a/#f", "https://a:99999", "https://a b", "https://a,https://b"] { assert relay_url(bad) == "" }
+}
+test "addresses that are no other computer's are not dialed" {
+    assert good_addrs(["192.168.1.4:900", "10.0.0.1:1", "[2001:db8::1]:5", "[fe80::1]:5", "[::ffff:10.0.0.1]:5"]).len() == 5
+    for bad in ["127.0.0.1:80", "0.0.0.0:80", "224.0.0.1:80", "255.255.255.255:80", "10.0.0.1:0", "example.com:80", "10.0.0.1", "[::1]:80", "[::]:80", "[ff02::1]:80", "[::ffff:127.0.0.1]:80", "[::ffff:255.255.255.255]:80"] { assert good_addrs([bad.clone()]).is_empty() }
+    assert good_addrs(["10.0.0.1:1" for _ in 0..9]).is_empty()
+}

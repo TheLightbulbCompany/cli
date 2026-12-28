@@ -1,0 +1,277 @@
+/// What only Windows does, third part: the scheduled task that keeps the background service running,
+/// this user's PATH, changing a program that runs, and what the firewall says. Port of
+/// `src/os/windows/{service,firewall}.rs` and of the last part of `proc.rs` there.
+namespace lightbulb
+
+/// The task as it was last given to Task Scheduler, which gives back only its own wording of it.
+priv fn definition(v: Vars) -> str { "${v.home}\\.lightbulb\\connect\\task.xml" }
+/// The starter beside `exe`: started by a task, `lightbulb.exe` itself would open a window.
+pub fn starter_of(exe: str) -> str { "${parent_of(exe)}\\lightbulbw.exe" }
+/// Everyone on the computer shares the names, so it holds this user's SID.
+priv fn task_name() -> str needs { Win } fails { Failed } { "Lightbulb ${user_sid()?}" }
+
+/// Whether the task and PATH may be touched: this account's own home, not one a test made.
+priv fn use_tasks(v: Vars) -> bool needs { World } { !v.has("LIGHTBULB_CONNECT_NO_LAUNCHCTL") && real_home(v) }
+
+/// The most one call of `schtasks` may take: when a person waits for it, and when a hook does, which
+/// its agent ends after 5 s.
+const TASK_NS: u64 = 15_000_000_000
+const HOOK_NS: u64 = 3_000_000_000
+/// An exit code is an HRESULT, of which std keeps the last 8 bits: no such file, access denied.
+const GONE_CODE: u8 = 2
+const DENIED_CODE: u8 = 5
+
+priv enum TaskSaid { Did(str), NoTask, Denied(str), Not(str) }
+
+/// `schtasks verb /TN <our task> more`.
+priv fn ask_tasks(ns: u64, verb: str, more: Vec<str>) -> TaskSaid needs { World } {
+    let name = task_name() catch { Failed { why } => return .Not(why) }
+    let args: Vec<str> = [verb.clone(), "/TN", name.clone()]
+    args.append_cloned(more)
+    let cmd = command(system_program("schtasks"), args.clone(), ns)
+    cmd.stderr = .Capture
+    let late = "schtasks did not finish within ${ns / 1_000_000_000} s"
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => return .Not(io_text(kind)) }
+    if o.timed_out { return .Not(late) }
+    if is_ok(o) { return .Did(o.stdout.clone()) }
+    // Its words are in this computer's language and its exit code is 1 for everything; asked again this
+    // way it exits with the number.
+    cmd.args.push("/HRESULT")
+    let again = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => return .Not(io_text(kind)) }
+    if again.timed_out { return .Not(late) }
+    match again.status {
+        .Code { code } => match code {
+            0 => .Did(again.stdout.clone()),
+            GONE_CODE => .NoTask,
+            DENIED_CODE => .Denied("A task made from an administrator terminal is in the way. Open PowerShell as administrator and run: schtasks /Delete /F /TN \"$name\""),
+            _ => .Not(std.text.trim(o.stderr)),
+        },
+        _ => .Not(std.text.trim(o.stderr)),
+    }
+}
+priv fn did(s: TaskSaid) fails { Failed } {
+    match s {
+        .Did(_) => {}
+        .NoTask => fail Failed { why: "there is no such task" },
+        .Denied(why) | .Not(why) => fail Failed { why: why.clone() },
+    }
+}
+
+/// The task's definition as the bytes `schtasks` reads: UTF-16 with its mark.
+priv fn task_bytes(exe: str) -> Vec<u8> needs { Win } fails { Failed } {
+    let units = wide(task_xml(starter_of(exe), user_sid()?))
+    let out: Vec<u8> = [0xFF, 0xFE]
+    for i in 0..units.len() - 1 {
+        out.push((units[i] & 255).to_u8())
+        out.push((units[i] >> 8).to_u8())
+    }
+    out
+}
+priv fn create_task(file: str) needs { World } fails { Failed } { did(ask_tasks(TASK_NS, "/Create", ["/F", "/XML", file.clone()]))? }
+
+/// Gives Task Scheduler the task that runs `exe`, and keeps the definition it took.
+priv fn write_task(v: Vars, exe: str) needs { World } fails { Failed } {
+    let starter = starter_of(exe)
+    if !is_file(starter) { fail Failed { why: "$starter is missing." } }
+    let file = definition(v)
+    let new = "${parent_of(file)}\\task.new"
+    try {
+        std.sys.Fs.make_dir_all(parent_of(file))?
+        std.sys.Fs.write(new, task_bytes(exe)?)?
+        if use_tasks(v) { create_task(new)? }
+        win_rename(new, file)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+        Failed { why } => fail Failed { why },
+    }
+}
+
+/// Whether the task was made (a person may have deleted it since).
+pub fn task_installed(v: Vars) -> bool needs { std.sys.Fs } { is_there(definition(v)) }
+/// Whether the last task made is the one that runs `exe`.
+pub fn task_current(v: Vars, exe: str) -> bool needs { std.sys.Fs, Win } {
+    let had = (try std.sys.Fs.read(definition(v))).ok()
+    had is .Some(_) && had == (try task_bytes(exe)).ok()
+}
+/// Makes the task again when it is gone or turned off. The service that runs now is left alone: the
+/// task's own waits for it to end.
+pub fn task_load(v: Vars) needs { World } {
+    if use_tasks(v) && !task_enabled(v) { create_task(definition(v)) catch { Failed { why } => warn("Background service: $why") } }
+}
+/// Makes the task that runs `exe daemon` and starts it, after stopping the service that runs now, so the
+/// one that answers after is `exe`'s. The task first: one that is refused fails before anything stops.
+pub fn task_install(v: Vars, exe: str) -> bool needs { World } fails { Failed } {
+    write_task(v, exe)?
+    end_task(v)
+    stop_daemon(v)?
+    if !use_tasks(v) {
+        say("Background service: Task Scheduler skipped (not this account's home folder)")
+        return true
+    }
+    did(ask_tasks(TASK_NS, "/Run", [])) catch { Failed { why } => {
+        say("Background service: could not start it ($why).")
+        return false
+    } }
+    say("Background service: running (starts at login).")
+    true
+}
+/// Ends the service the task runs. It is asked first: `/End` gives it no time to finish. After it,
+/// `/End` is for one that waited for the first to go, and would now be the old program.
+priv fn end_task(v: Vars) needs { World } {
+    if !use_tasks(v) { return }
+    let _ = try stop_daemon(v)
+    let _ = ask_tasks(TASK_NS, "/End", [])
+}
+/// Makes the task again when it changed, and stops and starts nothing.
+pub fn task_refresh(v: Vars, exe: str) needs { World } fails { Failed } { if !task_current(v, exe) { write_task(v, exe)? } }
+/// Asks Task Scheduler to start the task if it is not running; whether it agreed.
+pub fn task_kick(v: Vars) -> bool needs { World } { use_tasks(v) && ask_tasks(HOOK_NS, "/Run", []) is .Did(_) }
+
+/// Deletes the task; the service may still run. Nothing to delete is fine.
+pub fn task_uninstall(v: Vars) needs { World } fails { Failed } {
+    end_task(v)
+    if use_tasks(v) {
+        match ask_tasks(TASK_NS, "/Delete", ["/F"]) {
+            .Did(_) | .NoTask => {}
+            .Denied(why) => fail Failed { why },
+            .Not(why) => if !(ask_tasks(TASK_NS, "/Query", []) is .NoTask) { fail Failed { why } },
+        }
+    }
+    std.sys.Fs.remove(definition(v)) catch { std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail Failed { why: io_text(kind) } } }
+}
+/// Whether the task is there and nobody has turned it off.
+pub fn task_enabled(v: Vars) -> bool needs { World } {
+    if !use_tasks(v) { return true }
+    ask_tasks(TASK_NS, "/Query", ["/XML"]) is .Did(x) && !x.contains("<Enabled>false</Enabled>")
+}
+
+// ---- PATH ---------------------------------------------------------------------------------------
+
+const ENVIRONMENT: str = "Environment"
+
+/// Whether the folder `dir` is on this user's PATH, for programs started from now on.
+pub fn on_user_path(v: Vars, dir: str) -> bool needs { Win } {
+    let had = reg_text(ENVIRONMENT, "Path") catch { Failed { .. } => return false }
+    had is .Some(p) && path_has(p.0, p.1, dir, v.get("USERPROFILE") ?? "")
+}
+/// Puts the folder `dir` on this user's PATH and tells the programs that run, so a terminal opened next
+/// has it. Nothing for a home that is not this account's.
+pub fn add_to_user_path(v: Vars, dir: str) needs { World } fails { Failed } {
+    if !use_tasks(v) || !add_path_in(v, ENVIRONMENT, dir)? { return }
+    // HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
+    let _ = Win.tell_all(0xFFFF, 0x1A, 0, wide(ENVIRONMENT), 2, 1000, 0)
+}
+/// Adds `dir` at the end of `Path` in this user's registry key `key`, unless it is there; what is there
+/// keeps its type and every character.
+priv fn add_path_in(v: Vars, key: str, dir: str) -> bool needs { Win } fails { Failed } {
+    // Any error but "there is none" ends here: PATH is never written over unread. REG_EXPAND_SZ
+    let (kind, had) = reg_text(key, "Path")? ?? (2u32, "")
+    if path_has(kind, had, dir, v.get("USERPROFILE") ?? "") { return false }
+    let text = wide("$had${if had == "" || had.ends_with(";") { "" } else { ";" }}$dir")
+    let e = Win.reg_set(HKEY_CURRENT_USER, wide(key), wide("Path"), kind, text, (text.len() * 2).to_u32())
+    if e != 0 { fail win_why(e) }
+    true
+}
+
+// ---- changing a program that runs ---------------------------------------------------------------
+
+/// The copies `win_replace` left beside `dest`, oldest first.
+priv fn aside(dest: str) -> Vec<(u64, str)> needs { std.sys.Fs } {
+    let out: Vec<(u64, str)> = []
+    let start = "${file_name(dest)}.old-"
+    for e in std.sys.Fs.list(parent_of(dest)) catch { std.sys.IoError { .. } => return [] } {
+        if without_start(e.name, start) is .Some(n) && parse_n(n) is .Some(i) { out.push((i, "${parent_of(dest)}\\${e.name}")) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+/// Puts each new program (first) in the place of the old one (second), all or none. Windows lets a
+/// program that runs be renamed, not written over or deleted: the old one goes aside.
+pub fn win_replace(all: Vec<(str, str)>) needs { World } fails { Failed } {
+    let done: Vec<(str, str)> = []
+    for x in all {
+        let old = ""
+        let r = try {
+            if is_there(x.1) {
+                let had = aside(x.1)
+                old = "${x.1}.old-${if had.is_empty() { 1u64 } else { had[had.len() - 1].0 + 1 }}"
+                win_rename(x.1, old)?
+            }
+            done.push((x.1.clone(), old.clone()))
+            win_rename(x.0, x.1)?
+        }
+        if r is .Err(e) {
+            for i in 0..done.len() {
+                let d = done[done.len() - 1 - i]
+                if d.1 == "" { let _ = remove_file(d.0) } else { win_rename(d.1, d.0) catch { Failed { why } => warn("${d.0} was not put back: $why") } }
+            }
+            fail Failed { why: e.why.clone() }
+        }
+    }
+}
+/// Whether there is no program at `p`: no file, or one that a power cut left empty or blank. One that
+/// cannot be opened now (an antivirus holds it) counts as a program.
+priv fn no_program(p: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(p, .Read) catch { std.sys.IoError { kind, .. } => return kind is .NotFound }
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 2, mut b) catch { std.sys.IoError { .. } => return false }
+    !std.bytes.eq(b.view_of(), std.bytes.of_str("MZ"))
+}
+/// Removes what `win_replace` left beside `dest`, but for a copy that still runs. With no program at
+/// `dest`, as when the power went between its two renames, the newest good copy goes back first; while
+/// that fails, every copy stays.
+pub fn sweep_replaced(dest: str) needs { std.sys.Fs, Win } {
+    let old = aside(dest)
+    if no_program(dest) {
+        let back = false
+        for i in 0..old.len() {
+            let p = old[old.len() - 1 - i].1.clone()
+            if !no_program(p) {
+                back = (try win_rename(p, dest)).is_ok()
+                break
+            }
+        }
+        if !back { return }
+    }
+    for o in old { let _ = remove_file(o.1) }
+}
+/// Puts back a `dest` that a cut short `win_replace` left only aside. One between its two renames looks
+/// the same, so it is given 2 s to finish.
+pub fn restore_missing(dest: str) needs { World } {
+    if !no_program(dest) || aside(dest).is_empty() { return }
+    sleep_ms(2000)
+    if no_program(dest) && !aside(dest).is_empty() { sweep_replaced(dest) }
+}
+
+// ---- the firewall -------------------------------------------------------------------------------
+
+/// The rules as Windows stores them, the computer's own and a company's, in the same words whatever
+/// language it speaks: `v2.31|Action=Block|Active=TRUE|Dir=In|App=C:\a.exe|` (MS-GPFAS). No cmdlets:
+/// started beneath PowerShell 7, Windows PowerShell may not load them.
+const FIREWALL_SCRIPT: str = r#"$n = 0
+foreach ($p in 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy',
+    'SOFTWARE\Policies\Microsoft\WindowsFirewall') {
+  $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($p + '\FirewallRules')
+  if (-not $k) { continue }
+  foreach ($v in $k.GetValueNames()) {
+    $r = [string]$k.GetValue($v)
+    if ($r -match '\|Action=Block\|' -and $r -match '\|Active=TRUE\|' -and
+        $r -match '\|Dir=In\|' -and $r -match '\|App=([^|]+)\|' -and
+        [Environment]::ExpandEnvironmentVariables($Matches[1]) -eq $env:LIGHTBULB_FIREWALL_EXE) {
+      $n++
+    }
+  }
+}
+$n"#
+
+/// Whether an enabled rule blocks what comes in to `exe`, by what its own filter names. No rule, an
+/// error or no answer in 10 s: false.
+pub fn firewall_blocks(v: Vars, exe: str) -> bool needs { World } {
+    let c = command(powershell_exe(), ["-NoProfile", "-NonInteractive", "-Command", FIREWALL_SCRIPT], 10_000_000_000)
+    let env = ["${e.0}=${e.1}" for e in v.all.entries()]
+    env.push("LIGHTBULB_FIREWALL_EXE=$exe")
+    c.env = .Some(env)
+    let o = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return false }
+    is_ok(o) && (parse_n(std.text.trim(o.stdout)) ?? 0) > 0
+}

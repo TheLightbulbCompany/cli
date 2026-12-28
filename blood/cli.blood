@@ -1,0 +1,724 @@
+/// The commands a person types. Port of `src/cli.rs`; installing itself, `setup` and `doctor` are in
+/// `install.blood`.
+namespace lightbulb
+
+const RECENT: u64 = 10
+const DAY: i64 = 86_400
+
+/// The answer to `op` when it worked, else the failure in words.
+pub fn ask(mut c: Conn, op: str, body: std.json.Value) -> std.json.Value needs { World } fails { Failed } {
+    let r = c.call(op, body)?
+    if !is_true(r, "ok") { fail Failed { why: refused(r) } }
+    r
+}
+pub fn refused(r: std.json.Value) -> str {
+    match or_else(field(r, "reason"), field(r, "error")) ?? "failed" {
+        "not_member" => "This computer is not in the network.",
+        "not_a_person" => NOT_A_PERSON,
+        code => "Lightbulb could not do that (${code.replace("_", " ")}).",
+    }
+}
+/// Prints why an operation failed: the text of its reason or error in `texts`, else `refused`.
+priv fn refuse(r: std.json.Value, texts: Vec<(str, str)>) -> u8 needs { World } {
+    for code in [field(r, "reason"), field(r, "error")] {
+        let .Some(c) = code else { continue }
+        for t in texts { if t.0 == c { warn(t.1); return 1 } }
+    }
+    warn(refused(r))
+    1
+}
+
+priv fn cell_of(v: std.json.Value, k: str) -> Option<str> {
+    let t = one_cell(text_of(v, k))
+    if t == "" { .None } else { .Some(t) }
+}
+priv fn cell_at(v: std.json.Value, k: str) -> str { one_cell(text_of(v, k)) }
+priv fn first_cell(v: std.json.Value, keys: [str]) -> str {
+    for k in keys { if cell_of(v, k) is .Some(t) { return t.clone() } }
+    ""
+}
+
+/// Rows of equal length, in columns.
+pub fn table(rows: Vec<Vec<str>>) needs { World } {
+    if rows.is_empty() { return }
+    let widths = [0u64 for _ in rows[0]]
+    for r in rows { for i in 0..r.len() { if char_count(r[i]) > widths[i] { widths[i] = char_count(r[i]) } } }
+    for r in rows {
+        let line = std.bytes.Bytes.new()
+        for i in 0..r.len() {
+            if i > 0 { line.push_str("  ") }
+            line.push_str(r[i])
+            for _ in char_count(r[i])..widths[i] { line.push_byte(' ') }
+        }
+        say(std.text.trim_end(std.text.from_utf8_lossy(line)))
+    }
+}
+
+priv fn ago(secs: i64) -> str {
+    if secs < 60 { return "just now" }
+    if secs < 3600 { return "${secs / 60} min ago" }
+    if secs < DAY { return "${secs / 3600} h ago" }
+    "${secs / DAY} d ago"
+}
+priv fn since(at: Option<i64>) -> i64 needs { World } {
+    let n = now() - (at ?? 0)
+    if n < 0 { 0 } else { n }
+}
+
+/// A target as the service takes it: a handle becomes its session, `name/x` that teammate's `x`.
+priv fn address_of(mut c: Conn, addr: str) -> str needs { World } fails { Failed } {
+    let .Some(p) = split_once(addr, "/") else {
+        let r = c.call("sessions", obj([("handle", js(addr))]))?
+        let found = list_of(r, "sessions")
+        if !found.is_empty() && field(found[0], "key") is .Some(k) { return k.clone() }
+        if text_of(r, "error") == "not_found" { fail Failed { why: "No session \"$addr\" is open right now. Run lightbulb who to see the current ones." } }
+        return addr.clone()
+    }
+    let members = list_of(ask(mut c, "team.get", obj([]))?, "members")
+    if members.any({ m => text_of(m, "short") == p.0 }) { return addr.clone() }
+    let named = [m.clone() for m in members if text_of(m, "name").lower() == p.0.lower()]
+    if named.len() == 1 { return "${text_of(named[0], "short")}/${p.1}" }
+    if named.is_empty() {
+        let names = std.text.join([cell_at(m, "name") for m in members], ", ")
+        fail Failed { why: "No teammate called \"${one_cell(p.0)}\". Teammates: $names (see lightbulb team)." }
+    }
+    let ids = std.text.join(["${one_cell(p.0)} on ${cell_at(m, "computer")}: ${text_of(m, "short")}/${p.1}" for m in named], "; ")
+    fail Failed { why: "More than one teammate is called \"${one_cell(p.0)}\". Use one of: $ids" }
+}
+
+priv fn status_cell(s: std.json.Value) -> str needs { World } {
+    if bool_of(s, "online") == .Some(false) {
+        let seen = since(int_of(s, "seen_at"))
+        return "offline, last seen ${ago(seen)}${if seen > DAY { "" } else { ", messages queued" }}"
+    }
+    let here = get(s, "pid").is_number()
+    let job = get(s, "job")
+    let state = text_of(job, "state")
+    let status = match text_of(s, "status") {
+        "live" | "busy" => "busy",
+        "waiting" => {
+            let who = if here { "waiting for you" } else { "waiting" }
+            if cell_of(s, "waiting_for") is .Some(what) { "$who: $what" } else { who }
+        }
+        _ => if state == "done" || state == "failed" || state == "stopped" {
+            if here && cell_of(job, "id") is .Some(id) { "idle, $state, attach: claude attach $id" } else { "idle, $state" }
+        } else { "idle" },
+    }
+    let gets = match text_of(s, "tier") { "push" => "instantly", "next_step" => "at its next step", _ => "when it checks" }
+    "$status, gets messages $gets${if is_true(s, "hidden") { ", hidden from teammates" } else { "" }}"
+}
+
+pub fn cli_who(v: Vars, as_json: bool, all: bool) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let r = ask(mut c, if all { "directory" } else { "sessions" }, obj([]))?
+    let list = list_of(r, "sessions")
+    list.append_move(list_of(r, "ended"))
+    if as_json { say(jlist(move list).encode()); return 0 }
+    if list.is_empty() {
+        say("No sessions yet. Open Claude Code, Codex, Cursor, Grok or OpenCode and they appear here.")
+        return 0
+    }
+    let live = [s.clone() for s in list if text_of(s, "status") != "ended"]
+    let ended = [s.clone() for s in list if text_of(s, "status") == "ended"]
+    ended.sort_by { a, b => (int_of(b, "ended_at") ?? 0).cmp(int_of(a, "ended_at") ?? 0) }
+    if !live.is_empty() {
+        let rows: Vec<Vec<str>> = [columns(all, ["Name", "Person", "Computer", "Agent", "Folder", "Status", "Doing"])]
+        for s in live {
+            rows.push(columns(all, [first_cell(s, ["handle", "session_id", "key"]), cell_at(s, "person"), cell_at(s, "computer"), agent_name(first_cell(s, ["agent", "provider"])),
+                first_cell(s, ["cwd", "folder", "repo"]), status_cell(s), first_cell(s, ["doing", "title"])]))
+        }
+        table(rows)
+    }
+    if ended.is_empty() { return 0 }
+    say("\nRecent")
+    let rows: Vec<Vec<str>> = [columns(all, ["Title", "Person", "Computer", "Agent", "Folder", "Ended", "Resume"])]
+    for i in 0..ended.len() {
+        if i == RECENT { break }
+        let s = ended[i]
+        let folder = cell_of(s, "folder") ?? file_name(cell_at(s, "cwd"))
+        rows.push(columns(all, [cell_of(s, "title") ?? file_name(folder), cell_at(s, "person"), cell_at(s, "computer"), agent_name(first_cell(s, ["agent", "provider"])),
+            folder, ago(since(int_of(s, "ended_at"))), cell_at(s, "resume")]))
+    }
+    table(rows)
+    if ended.len() > RECENT { say("… ${ended.len() - RECENT} more: lightbulb who --json") }
+    0
+}
+/// Without the person and computer when only this computer is listed.
+priv fn columns(all: bool, row: [str]) -> Vec<str> { [row[i].clone() for i in 0..row.len() if all || (i != 1 && i != 2)] }
+
+/// Whether an agent runs this program, or it cannot be told that none does.
+priv fn session_identity(v: Vars) -> bool needs { Os, Win } {
+    v.has("LIGHTBULB_CONNECT_SESSION") || (try calling_agent(v, "")).is_ok() || !walked_to_a_person(v)
+}
+
+/// The session a process belongs to: the one row of its process, or the one of the thread its tool
+/// call names. "" for none, "ambiguous" for several. Port of `src/agents/source.rs`.
+pub fn resolve_source(p: Process, meta: std.json.Value, sessions: Vec<std.json.Value>) -> str {
+    let mine = [s.clone() for s in sessions if int_of(s, "pid") == .Some(p.pid.to_i64()) && int_of(s, "birth_micros") == .Some(p.birth_micros.to_i64())]
+    let thread = or_else(field(meta, "threadId"), or_else(field(meta, "sessionId"), field(meta, "conversationId")))
+    if field(meta, "ai.opencode/sessionID") is .Some(id) && mine.any({ s => text_of(s, "provider") == "opencode" }) {
+        let ours = [s.clone() for s in mine if text_of(s, "provider") == "opencode"]
+        let named = [s.clone() for s in ours if text_of(s, "conversation") == id]
+        mine = if !named.is_empty() { [named[0].clone()] } else if ours.len() == 1 { ours } else { [] }
+    } else if thread is .Some(t) && mine.any({ s => text_of(s, "provider") == "codex" }) {
+        mine = [s.clone() for s in mine if text_of(s, "conversation") == t]
+    }
+    if mine.is_empty() { "" } else if mine.len() == 1 { text_of(mine[0], "key") } else { "ambiguous" }
+}
+
+priv fn calling_session(v: Vars, mut c: Conn) -> Option<str> needs { World } {
+    let me = calling_agent(v, "") catch { _ => return .None }
+    let r = ask(mut c, "sessions", obj([("headless", jb(true))])) catch { _ => return .None }
+    let key = resolve_source(me, obj([]), list_of(r, "sessions"))
+    if key == "" || key == "ambiguous" { .None } else { .Some(key) }
+}
+
+pub fn cli_send(v: Vars, target: str, text: str, a: Args) -> u8 needs { World } fails { Failed } {
+    let group = target == "*" || target.ends_with("/*")
+    let given = or_else(a.option("from"), v.get("LIGHTBULB_CONNECT_SESSION"))
+    let identity = session_identity(v)
+    if group && (given is .Some(_) || identity) { fail Failed { why: "group sends are for people at a terminal" } }
+    let c = connect(v)?
+    defer c.close()
+    let short = c.member()?
+    let named: Option<str> = if given is .Some(f) { .Some(address_of(mut c, f)?) } else { .None }
+    let to = if group && target == "*" { target.clone() } else { address_of(mut c, target)? }
+    let from = "$short/terminal"
+    if identity {
+        let own = calling_session(v, mut c) ?? ""
+        if own == "" || (named is .Some(f) && f != own) { fail Failed { why: "send from an agent's shell must name --from <session_id>, your own session" } }
+        say("Sent as this ${agent_name(split_once(rest_of(own) ?? "", ":").map_or("", { move p => p.0 }))} session.")
+        from = own
+    } else if named is .Some(f) { from = f.clone() } else if !(Caller { pid: .Some(my_pid()) }).is_person(v) {
+        say("Sent as $short/agent. Replies: lightbulb listen --as agent")
+        from = "$short/agent"
+    }
+    let rid = a.option("request-id") ?? ulid()
+    let targets: Vec<(str, str, str)> = []
+    if group {
+        let prefix = to[0..to.len() - 1]
+        for s in list_of(ask(mut c, if target == "*" { "sessions" } else { "directory" }, obj([]))?, "sessions") {
+            if is_true(s, "hidden") || text_of(s, "status") == "ended" { continue }
+            let .Some(key) = or_else(field(s, "key"), field(s, "session_id")) else { continue }
+            if target != "*" && !key.starts_with(prefix) { continue }
+            let handle = if text_of(s, "handle") == "" { agent_name(text_of(s, "agent")) } else { text_of(s, "handle") }
+            targets.push((key.clone(), handle, "$rid.${targets.len() + 1}"))
+        }
+    } else { targets.push((to.clone(), "", rid)) }
+    if targets.is_empty() { fail Failed { why: "No live session matches." } }
+    let code: u8 = 0
+    for t in targets {
+        let r = get(ask(mut c, "send", obj([("from", js(from)), ("to", js(t.0)), ("text", js(text)), ("request_id", js(t.2)),
+            ("reply_to", jo(a.option("reply-to"))), ("wait", jb(true))]))?, "receipt")
+        if text_of(r, "state") == "refused" { code = 1 }
+        let line = receipt_note(r, .Some(ForPerson { to: .Some(t.0.clone()), rid: t.2.clone(), kind: .Some("message"), check: true })) ?? ""
+        say(if group { "$line (${one_cell(t.1)})" } else { line })
+    }
+    code
+}
+
+pub fn cli_listen(v: Vars, name: str, once: bool) -> u8 needs { World } fails { Failed } {
+    if !valid_name(name) { fail Failed { why: "--as takes [A-Za-z0-9._-], 1 to 64 characters" } }
+    let backoff: u64 = 1
+    loop {
+        listen_on(v, name, once) catch { Failed { why } => {
+            warn("listen: $why; retrying in $backoff s")
+            sleep_ms(backoff * 1000)
+            backoff = if backoff > 4 { 10 } else { backoff * 2 }
+            continue
+        } }
+        return 0
+    }
+}
+priv fn listen_on(v: Vars, name: str, once: bool) needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let key = "${c.member()?}/$name"
+    c.wait_ms = 90_000
+    loop {
+        let messages = list_of(ask(mut c, "inbox", obj([("key", js(key)), ("wait_secs", jn(60))]))?, "messages")
+        for m in messages {
+            say("From ${cell_at(m, "label")}: ${std.text.join([one_cell(l) for l in text_of(m, "text").split("\n")], "\n  ")}")
+            say("Reply: lightbulb send ${cell_at(m, "from")} \"…\" --reply-to ${cell_at(m, "request_id")}")
+        }
+        if once && !messages.is_empty() { return }
+    }
+}
+
+pub fn cli_receipt(v: Vars, rid: str, from: Option<str>, as_json: bool) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let key = if from is .Some(f) { address_of(mut c, f)? } else { "${c.member()?}/terminal" }
+    let r = c.call("receipt", obj([("from", js(key)), ("request_id", js(rid))]))?
+    if !is_true(r, "ok") {
+        if text_of(r, "error") != "not_found" { fail Failed { why: refused(r) } }
+        fail Failed { why: "No message ${one_cell(rid)} was sent from ${if from is .Some(f) { one_cell(f) } else { "this terminal" }}." }
+    }
+    let it = get(r, "receipt")
+    say(if as_json { it.encode() } else { receipt_note(it, .Some(ForPerson { to: .None, rid: rid.clone(), kind: field(r, "kind"), check: false })) ?? "" })
+    0
+}
+
+/// How `folders_off` holds a folder: resolved, and lowercase, as macOS ignores case.
+priv fn folder_key(path: str) -> str needs { std.sys.Fs } { without_end(resolved_folder(path), SEP).lower() }
+
+pub fn cli_folder(v: Vars, path: str, on: bool) -> u8 needs { Cli } fails { Failed } {
+    let full = v.expand(path)
+    if !is_absolute(full) {
+        let here = real_path(".") catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+        full = "$here$SEP$full"
+    }
+    if !on && !is_dir(full) { warn("There is no folder at $path."); return 1 }
+    let p = folder_key(full)
+    let had = Config.load(v)?.folders_off
+    let off = [o.clone() for o in had if folder_key(o) != p]
+    if on && off.len() == had.len() { warn("$path was not hidden"); return 1 }
+    // With the slash the Rust version writes.
+    if !on { off.push("$p$SEP") }
+    let c = connect(v)?
+    defer c.close()
+    require_person(v)?
+    Config.set(v, "folders_off", jstrs(off).encode())?
+    let r = c.call("reload", obj([]))?
+    if !is_true(r, "ok") {
+        warn("Saved to config.toml, but the background service did not reload: ${field(r, "error") ?? "failed"}")
+        return 1
+    }
+    say("Sessions in $path are ${if on { "shown to" } else { "hidden from" }} your teammates.")
+    0
+}
+
+pub fn cli_memory(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let what = a.command["memory ".len()..]
+    let body = match what {
+        "list" => obj([("scope", if a.has("team") { js("team") } else if a.has("me") { js("me") } else { jnull() }), ("repo", jo(a.option("repo")))]),
+        "show" | "forget" | "share" => obj([("entry", js(a.words[0]))]),
+        "last" => obj([("session", jo(calling_session(v, mut c)))]),
+        "team" => obj([("on", jb(a.words[0] == "on"))]),
+        _ => obj([]),
+    }
+    let r = c.call("memory.$what", body)?
+    if text_of(r, "error") == "replaced" {
+        warn("This entry was replaced; share the current one${if field(r, "current") is .Some(n) { ": $n" } else { "" }}")
+        return 1
+    }
+    if !is_true(r, "ok") {
+        return refuse(r, [("not_found", "No entry starts with that id. `lightbulb memory list` shows them."),
+            ("team_off", "Team memory is off on this computer. Turn it on with `lightbulb memory team on`."),
+            ("not_mine", "Only an entry of yours that is not shared yet can be shared.")])
+    }
+    match what {
+        "list" => {
+            let facts = list_of(r, "facts")
+            if facts.is_empty() { say("Nothing is remembered yet."); return 0 }
+            let rows: Vec<Vec<str>> = [["Id", "Scope", "By", "Status", "Subject", "Value"]]
+            for f in facts { rows.push([take_chars(cell_at(f, "id"), 8), cell_at(f, "scope"), cell_at(f, "author"), cell_at(f, "status"), cell_at(f, "subject"), cell_at(f, "value")]) }
+            table(rows)
+        }
+        "show" => {
+            let f = get(r, "fact")
+            let src = get(r, "source")
+            say("${cell_at(f, "subject")}: ${cell_at(f, "value")}")
+            say("Id      ${cell_at(f, "id")}")
+            say("Scope   ${cell_at(f, "scope")} (${cell_at(f, "kind")}, ${cell_at(f, "status")})")
+            say("By      ${cell_at(f, "author")} on ${day(int_of(f, "when") ?? 0)}")
+            say("From    ${cell_at(src, "harness")} in ${if field(src, "repo") is .Some(p) { one_cell(p) } else { "no repository" }}")
+            if field(src, "shared_from") is .Some(from) { say("Shared  from your entry ${one_cell(from)}") }
+            for h in list_of(f, "history") { say("Was     ${cell_at(h, "value")} (${day(int_of(h, "when") ?? 0)})") }
+        }
+        "forget" => say("Forgotten. Every computer that comes online drops it."),
+        "share" => say("Shared with the team. Your own entry stays."),
+        "export" => if a.has("json") { say(std.json.encode_pretty(get(r, "entries"))) } else { for e in list_of(r, "entries") { say(e.encode()) } },
+        "last" => say(if text_of(r, "block") == "" { "No session has been handed a memory block yet." } else { text_of(r, "block") }),
+        _ => say("Team memory is ${a.words[0]} on this computer."),
+    }
+    0
+}
+
+pub fn cli_sessions(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let what = a.command["sessions ".len()..]
+    if what == "turns" {
+        if !a.words.is_empty() {
+            let r = c.call("sessions.turns", obj([("on", jb(a.words[0] == "on"))]))?
+            if !is_true(r, "ok") { return refuse(r, []) }
+        }
+        say(if Config.load(v)?.capture_turns {
+            "Your prompts and the agent's replies are kept on this computer only, never uploaded. Turn off: lightbulb sessions turns off"
+        } else { "Your prompts and the agent's replies are not kept. Turn on: lightbulb sessions turns on" })
+        return 0
+    }
+    let r = c.call("sessions.$what", if a.words.is_empty() { obj([]) } else { obj([("session", js(a.words[0]))]) })?
+    if !is_true(r, "ok") {
+        return refuse(r, [("not_found", "No session starts with that id. `lightbulb sessions list` shows them."), ("ambiguous", "More than one session starts with that id. Give more of it.")])
+    }
+    match what {
+        "list" => {
+            let all = list_of(r, "sessions")
+            if all.is_empty() { say("No sessions captured yet."); return 0 }
+            let rows: Vec<Vec<str>> = [["Id", "Agent", "Repo", "Started", "In", "Out"]]
+            for i in 0..all.len() {
+                let x = all[all.len() - 1 - i]
+                rows.push([cell_at(x, "id"), cell_at(x, "harness"), cell_at(x, "repo"), day(int_of(x, "started") ?? 0), count_of(x, "prompt_tokens"), count_of(x, "completion_tokens")])
+            }
+            table(rows)
+        }
+        "show" => {
+            let x = get(r, "session")
+            say("Session ${cell_at(x, "id")}")
+            say("Agent   ${cell_at(x, "harness")} on ${cell_at(x, "computer")}")
+            say("Repo    ${cell_at(x, "repo")} ${cell_at(x, "branch")}")
+            say("Started ${day(int_of(x, "started") ?? 0)}")
+            say("Tokens  in ${count_of(x, "prompt_tokens")} out ${count_of(x, "completion_tokens")}")
+            for t in list_of(r, "tool_calls") {
+                let seq = get(t, "seq").encode()
+                say("${" "[0..0]}${std.text.repeat(" ", if seq.len() < 4 { 4 - seq.len() } else { 0 })}$seq  ${one_cell(or_else(field(t, "summary"), field(t, "tool")) ?? "")}${if is_true(t, "ok") { "" } else { "  (failed)" }}")
+            }
+            for t in list_of(r, "turns") { say(take_chars(one_cell("${get(t, "seq").encode()} ${cell_at(t, "role")}: ${text_of(t, "text")}"), 200)) }
+        }
+        "forget" => say("Forgotten. The session, its tool calls and its turns are deleted."),
+        _ => say(std.json.encode_pretty(get(r, "sessions"))),
+    }
+    0
+}
+priv fn count_of(v: std.json.Value, k: str) -> str { if int_of(v, k) is .Some(n) { "$n" } else { "-" } }
+
+pub fn cli_config(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
+    if a.words.len() != 3 || a.words[0] != "set" { warn("Usage: lightbulb config set <key> <value>"); return 2 }
+    let (key, value) = (a.words[1].clone(), a.words[2].clone())
+    if unsettable(key) is .Some(why) { warn(why); return 2 }
+    let c = connect(v)?
+    defer c.close()
+    // Asked first: only a person passes.
+    let _ = ask(mut c, "workers.policy", obj([]))?
+    Config.set(v, key, value) catch { _ => {
+        warn("${js(value).encode()} is not a value $key takes.")
+        return 2
+    } }
+    let _ = ask(mut c, "reload", obj([]))?
+    say("$key = $value")
+    0
+}
+
+const INSTALL: str = "curl -fsSL https://thelightbulb.company/install.sh | sh -s --"
+
+pub fn cli_invite(v: Vars, mode: str) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    c.wait_ms = 660_000
+    let r = c.call("team.invite", obj([("mode", js(mode))]))?
+    if !is_true(r, "ok") { return refuse(r, [("not_a_person", "${refused(r)} Ask your person to run lightbulb invite themselves.")]) }
+    if mode == "once" { say("One-time invite, expires ${utc(int_of(r, "expires_at") ?? 0)}.") } else if is_true(r, "replaced") { say("Every earlier invite from this computer stopped working.") }
+    if field(r, "code") is .Some(code) {
+        say("New to Lightbulb? This installs it and joins:  $INSTALL join $code")
+        say("Already have it:  lightbulb join $code   (the code works for ${((int_of(r, "code_secs") ?? 600) + 59) / 60} minutes)")
+    }
+    say("Or send this link:  ${text_of(r, "link")}")
+    say("If the code doesn't work, send this line (or paste it on your other computer):")
+    say(text_of(r, "line"))
+    0
+}
+
+pub fn cli_join(v: Vars, link: str, given: Option<str>) -> u8 needs { World } fails { Failed } {
+    let name = given ?? user_name(v)
+    let c = connect(v)?
+    defer c.close()
+    c.wait_ms = 660_000
+    let r = ask(mut c, "team.join", if code_words(link) is .Some(code) { obj([("code", js(code)), ("name", js(name))]) } else { obj([("ticket", js(link)), ("name", js(name))]) })?
+    let team = text_of(r, "team")
+    let state = text_of(r, "state")
+    if state == "admitted" {
+        let me = ask(mut c, "identity.get", obj([]))?
+        say("Connected as $name (${text_of(me, "computer")}). Team \"$team\": ${int_of(r, "online") ?? 1} computers online.")
+        say("Your agents here can now see and message the team's agents. Try: lightbulb who --all")
+        return 0
+    }
+    warn(if state == "waiting" { "No one has answered yet. Run the same command again to keep asking." } else {
+        match text_of(r, "reason") {
+            "already_in_team" => "You are in \"$team\". Leave it first: lightbulb leave",
+            "name_taken" => "The name \"$name\" is already used in this network. Run the same command again with: --name $name-2",
+            "no_code" => "That code did not work. Check the words. Ask them to open their computer, or send the full line instead. A code works once.",
+            "unreachable" => "No one from this network is online right now. Ask them to open their laptop, then run the same command again. Your key is ready; nothing was lost.",
+            "needs_a_person" => "Lightbulb could not get an answer from your person on this computer. Ask your person to run lightbulb join in their own terminal.",
+            "person_said_no" => "Your person chose not to join this network.",
+            "declined" => "Your request to join was declined.",
+            "bad_name" => "That name has characters Lightbulb cannot show. Use letters, numbers, spaces and punctuation.",
+            "bad_ticket" => "This invite link does not work. Ask for a new one.",
+            "expired_ticket" => "This invite link has expired. Ask for a new one.",
+            other => "The team refused this computer (${if other == "" { "refused" } else { other.replace("_", " ") }}).",
+        }
+    })
+    1
+}
+
+pub fn cli_answer(v: Vars, hold: str, allow: bool, always: bool) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let r = c.call("hold.answer", obj([("hold", js(hold)), ("verdict", js(if allow { "allow" } else { "decline" })), ("scope", js(if always { "always" } else { "once" }))]))?
+    if !is_true(r, "ok") {
+        let was = if field(r, "answered_in") is .Some(w) {
+            match w { "dialog" => "$hold was already answered in the dialog.", "phone" => "$hold was already answered from your phone.", _ => "$hold was already answered at the command line." }
+        } else { "$hold was already answered or has expired." }
+        return refuse(r, [("not_open", was), ("not_found", "No prompt $hold.")])
+    }
+    let word = if allow { "Allowed" } else { "Declined" }
+    say(match text_of(r, "note") {
+        "busy" => "$word $hold, but this computer is at its workers_max; the asker was told busy.",
+        "no_worker" => "$word $hold, but this computer no longer offers that worker; the asker was told no_worker.",
+        _ => "$word $hold${if always { " (always)" } else { "" }}.",
+    })
+    0
+}
+
+pub fn cli_held(v: Vars) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let holds = list_of(ask(mut c, "holds", obj([("reshow", jb(true))]))?, "holds")
+    for h in holds {
+        let id = cell_at(h, "id")
+        let shown = cell_at(h, "shown")
+        say(if shown == "" { "$id  ${cell_at(h, "target_session")}  \"${cell_at(h, "preview")}\" — lightbulb approve $id" } else { "$id  ${cell_at(h, "kind")}  $shown  — lightbulb approve $id" })
+    }
+    if holds.is_empty() { say("Nothing is waiting for your answer.") }
+    0
+}
+
+pub fn cli_workers(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
+    let w = a.words
+    let c = connect(v)?
+    defer c.close()
+    let verb = if w.is_empty() { "" } else { w[0].clone() }
+    if verb == "" {
+        let rows: Vec<Vec<str>> = [["Name", "Asker", "Harness", "Folder", "Started", "State"]]
+        for x in list_of(ask(mut c, "workers.list", obj([]))?, "workers") {
+            rows.push([cell_at(x, "handle"), cell_at(x, "asker"), cell_at(x, "provider"), cell_at(x, "folder"), take_chars(utc(int_of(x, "started_at") ?? 0), 16), cell_at(x, "state")])
+        }
+        if rows.len() == 1 { say("No workers have run here. Turn them on with: lightbulb workers on") } else { table(rows) }
+        return 0
+    }
+    if verb == "show" && w.len() == 2 { return worker_show(mut c, w[1])? }
+    if verb == "stop" && w.len() == 2 {
+        let r = c.call("workers.stop", obj([("worker", js(w[1]))]))?
+        if !is_true(r, "ok") { return refuse(r, [("not_found", "No worker ${w[1]}."), ("not_running", "${w[1]} is not running.")]) }
+        say("Stopping ${w[1]}.")
+        return 0
+    }
+    if verb == "on" { return workers_on(v, mut c, w)? }
+    if verb == "off" && w.len() == 1 {
+        let _ = ask(mut c, "workers.off", obj([]))?
+        Config.set(v, "workers_offer", "")?
+        let _ = ask(mut c, "reload", obj([]))?
+        say("Workers are off; the running ones were stopped.")
+        return 0
+    }
+    if verb == "policy" && w.len() == 1 {
+        for m in list_of(ask(mut c, "workers.policy", obj([]))?, "members") { say("${if is_true(m, "self") { "self" } else { cell_at(m, "name") }}  ${cell_at(m, "policy")}") }
+        return 0
+    }
+    if verb == "policy" && w.len() == 3 && (w[1] == "allow" || w[1] == "refuse" || w[1] == "revoke" || w[1] == "ask") {
+        let action = if w[1] == "ask" { "revoke" } else { w[1].clone() }
+        let r = c.call("workers.policy", obj([("action", js(action)), ("member", js(w[2]))]))?
+        if !is_true(r, "ok") {
+            return refuse(r, [("no_such_member", "No teammate ${w[2]}."), ("ambiguous_member", "More than one teammate is called ${w[2]}; use their address.")])
+        }
+        say("${w[2]}: $action.")
+        return 0
+    }
+    if verb == "clean" && w.len() == 1 { return workers_clean(v, mut c)? }
+    warn("Usage: lightbulb workers [show <name> | stop <name> | on | off | policy | clean]")
+    2
+}
+priv fn worker_show(mut c: Conn, handle: str) -> u8 needs { World } fails { Failed } {
+    let x = c.call("workers.show", obj([("worker", js(handle))]))?
+    if !is_true(x, "ok") { return refuse(x, [("not_found", "No worker $handle.")]) }
+    say("${cell_at(x, "handle")} for ${cell_at(x, "asker")}: ${cell_at(x, "state")}")
+    say("Folder: ${cell_at(x, "folder")}")
+    if field(x, "result") is .Some(body) {
+        say("Result (${cell_at(x, "result_status")}):")
+        for l in body.lines() { say(plain(l, NO_MAX)) }
+    } else { say("No result yet.") }
+    if field(x, "conversation") is .Some(id) {
+        if std.os.target() is .Windows { say("Resume it: ${resume(cell_at(x, "provider"), id, cell_at(x, "folder")) ?? ""}") } else { say("Resume it: cd ${cell_at(x, "folder")} && ${resume(cell_at(x, "provider"), id, "") ?? ""}") }
+    }
+    0
+}
+priv fn workers_on(v: Vars, mut c: Conn, w: Vec<str>) -> u8 needs { World } fails { Failed } {
+    let given: Map<str, str> = Map.new()
+    let i: u64 = 1
+    while i < w.len() {
+        let known = w[i] == "--offer" || w[i] == "--folder" || (w[i] == "--max" && i + 1 < w.len() && parse_n(w[i + 1]) is .Some(_))
+        if !known || i + 1 == w.len() { warn("Usage: lightbulb workers on [--offer claude,codex] [--folder <path>] [--max <n>]"); return 2 }
+        given.insert(w[i].clone(), w[i + 1].clone())
+        i += 2
+    }
+    if given.lookup("--max") is .Some(m) && parse_n(m) == .Some(0) { warn("max must be at least 1"); return 2 }
+    if given.lookup("--offer") is .Some(o) {
+        for one in o.split(",") {
+            let h = std.text.trim(one)
+            if !is_provider(h) { warn("${js(h).encode()} is not a harness I know; use one of claude, codex, cursor, grok, opencode."); return 2 }
+        }
+    }
+    let _ = ask(mut c, "workers.policy", obj([]))?
+    let cfg = Config.load(v)?
+    if !cfg.network_workers {
+        warn("Network workers are off on this computer. Turn them on with: lightbulb config set network_workers true")
+        return 1
+    }
+    let offer = given.lookup("--offer") ?? (if cfg.workers_offer == "" { "claude" } else { cfg.workers_offer.clone() })
+    let path = given.lookup("--folder") ?? cfg.workers_folder.clone()
+    let full = v.expand(path)
+    if folder_hidden(cfg.folders_off, full) {
+        warn("$path is under a folder you hid from your teammates (folder <path> off). Pick another.")
+        return 1
+    }
+    Config.set(v, "workers_offer", offer)?
+    Config.set(v, "workers_folder", path)?
+    if given.lookup("--max") is .Some(m) { Config.set(v, "workers_max", m)? }
+    let _ = ask(mut c, "reload", obj([]))?
+    say("This computer now starts $offer workers for teammates in $path. Each new asker waits for your Allow.")
+    0
+}
+/// Removes the folders of workers that ended over a week ago, only under the workers' own folder.
+priv fn workers_clean(v: Vars, mut c: Conn) -> u8 needs { World } fails { Failed } {
+    let base = v.expand(Config.load(v)?.workers_folder)
+    let removed = false
+    for x in list_of(ask(mut c, "workers.list", obj([]))?, "workers") {
+        let dir = text_of(x, "folder")
+        let .Some(end) = int_of(x, "ended_at") else { continue }
+        if end > now() - 7 * DAY || !dir.starts_with("$base/") || dir.contains("/..") { continue }
+        if (try std.sys.Fs.remove_tree(dir)).is_ok() {
+            say("Removed $dir")
+            removed = true
+        }
+    }
+    if !removed { say("Nothing to clean."); return 0 }
+    for e in std.sys.Fs.list(base) catch { _ => [] } {
+        if is_dir("$base/${e.name}/.git") { let _ = try std.sys.Process.run_status(command("git", ["-C", "$base/${e.name}", "worktree", "prune"], 0)) }
+    }
+    0
+}
+
+pub fn cli_team(v: Vars) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let me = c.member()?
+    let t = ask(mut c, "team.get", obj([]))?
+    let all = list_of(t, "members")
+    let gone = get(t, "removed")
+    if field(gone, "team") is .Some(name) && field(gone, "by") is .Some(by) && int_of(gone, "at") is .Some(at) {
+        say("You were removed from \"${one_cell(name)}\" by ${one_cell(by)} on ${utc(at)[0..10]}. This computer is on its own network again.")
+    }
+    let members = [m.clone() for m in all if text_of(m, "short") == me]
+    for m in all { if text_of(m, "short") != me { members.push(m.clone()) } }
+    say("Team \"${cell_at(t, "name")}\" — ${members.len()} computer${if members.len() == 1 { "" } else { "s" }}")
+    for m in members {
+        let name = cell_at(m, "name")
+        let line = if text_of(m, "short") == me { "  You ($name) · ${cell_at(m, "computer")} · ${cell_at(m, "role")}" } else { "  $name · ${cell_at(m, "computer")} · ${cell_at(m, "role")}" }
+        if bool_of(m, "online") == .Some(false) { line = "$line · offline" }
+        if field(m, "by") is .Some(_) { line = "$line · admitted by ${cell_at(m, "by")}" }
+        if [o.clone() for o in members if text_of(o, "name") == text_of(m, "name")].len() > 1 { line = "$line · address: ${cell_at(m, "short")}" }
+        say(line)
+    }
+    say("Invite someone: lightbulb invite")
+    0
+}
+
+pub fn cli_remove(v: Vars, name: str) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let r = c.call("team.remove", obj([("member", js(name))]))?
+    if !is_true(r, "ok") {
+        return refuse(r, [("not_found", "No member called $name."), ("founder", "$name started this team and cannot be removed. It can leave the team itself.")])
+    }
+    say("Removed ${field(r, "name") ?? name}. New connections and new messages from it are blocked. The old invite stopped working; send this line instead: ${text_of(r, "line")}")
+    0
+}
+
+/// Asks at the terminal; anything but yes is no.
+priv fn confirmed(question: str) -> bool needs { World } {
+    std.sys.Stdio.write_out(question) catch { _ => return false }
+    let typed = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(typed.view_range(0, typed.len()), '\n') is .None {
+        let n = std.sys.Stdio.read_in(mut typed) catch { _ => return false }
+        if n == 0 { break }
+    }
+    let t = std.text.trim(std.text.from_utf8_lossy(typed))
+    t == "y" || t == "Y" || t == "yes"
+}
+
+/// Leaves with a key that the team does not know: nobody can be told, so only this computer forgets.
+priv fn leave_unsigned(v: Vars) -> u8 needs { World } fails { Failed } {
+    let lock = open_mode("${v.dir}/daemon.lock", 0, 420) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    defer std.sys.Fs.close_quiet(move lock)
+    let tries: u64 = 0
+    while (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
+        if tries == 50 { fail Failed { why: "The background service holds the state folder. Stop it, then run leave again." } }
+        tries += 1
+        sleep_ms(100)
+    }
+    let store = Store.open("${v.dir}/state.db")?
+    let name = replay(store.entries()?).team_name
+    let locked = key_locked(v.dir)
+    if !confirmed("Leave \"$name\"? This computer's key ${if locked { "cannot be opened" } else { "changed" }}, so the team cannot be told. Messages already stored here stay. [y/N] ") { return 0 }
+    if locked { set_key_aside(v.dir)? }
+    store.refuse_outbox("not_member", now())?
+    store.clear_roster()?
+    store.db.close()
+    say("Left \"$name\". This computer is on its own network again.")
+    0
+}
+pub fn cli_leave(v: Vars) -> u8 needs { World } fails { Failed } {
+    v.ready()?
+    if key_locked(v.dir) || key_mismatch(v.dir)? { return leave_unsigned(v)? }
+    let c = connect(v)?
+    defer c.close()
+    let me = c.member()?
+    let t = ask(mut c, "team.get", obj([]))?
+    let name = text_of(t, "name")
+    let members = list_of(t, "members")
+    if members.len() == 1 && text_of(members[0], "short") == me && !get(t, "removed").is_null() {
+        say("This computer is not in a team with anyone; it is on its own network already.")
+        return 0
+    }
+    if !confirmed("Leave \"$name\"? Your computer stops connecting. Messages already stored here stay. [y/N] ") { return 0 }
+    let r = c.call("team.leave", obj([]))?
+    if !is_true(r, "ok") { return refuse(r, []) }
+    say("Left \"$name\". This computer is on its own network again.")
+    if bool_of(r, "told") == .Some(false) { say("Could not tell the team; they will see you gone when you are removed.") }
+    0
+}
+
+pub fn cli_relay(v: Vars, set: Option<str>, local: bool) -> u8 needs { World } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    if set is .Some(url) {
+        let r = c.call("relay.set", obj([("url", js(url)), ("local", jb(local))]))?
+        if !is_true(r, "ok") { return refuse(r, [("bad_request", "Not an https relay URL: $url")]) }
+        let whom = if is_true(r, "team") { "this computer and the team" } else { "this computer" }
+        if url != "" {
+            // As a URL is written once parsed: its host ends in a slash.
+            let shown = std.text.trim(url)
+            say("Relay for $whom: $shown${if rest_of(between("$shown ", "://", " ")) is .None { "/" } else { "" }}")
+            return 0
+        }
+        let l = ask(mut c, "relay.get", obj([]))?
+        say(if text_of(l, "source") == "default" { "Relay cleared for $whom. Back to the default: the iroh project's public relays." } else { "Relay cleared for $whom." })
+        return 0
+    }
+    let l = ask(mut c, "relay.get", obj([]))?
+    let source = field(l, "source") ?? "none"
+    let urls = [one_cell(u.as_str() ?? "") for u in list_of(l, "urls")]
+    if source == "default" {
+        let hosts = [without_end(without_end(split_once(u, "://").map_or(u.clone(), { move p => p.1 }), "/"), ".") for u in urls]
+        say("default  the iroh project's public relays (${std.text.join(hosts, ", ")})")
+        say("Set your own: lightbulb relay <url>")
+        return 0
+    }
+    if urls.is_empty() { say("none (direct connections only)") }
+    for u in urls { say("$source  $u") }
+    0
+}

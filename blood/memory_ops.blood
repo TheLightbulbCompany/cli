@@ -1,0 +1,147 @@
+/// The `memory.*` socket operations, `docs/socket.md`. Port of the memory half of `src/daemon/ipc.rs`.
+namespace lightbulb
+
+/// Something was remembered or forgotten here: `memsync.blood` sends it on.
+pub fn memory_changed(d: Daemon) { poke(d) }
+
+pub fn Fact.json(f: Fact) -> std.json.Value {
+    obj([("id", js(f.id)), ("subject", js(f.subject)), ("value", js(f.value)), ("kind", js(f.kind)), ("scope", js(f.scope)), ("author", js(f.author)),
+        ("when", jn(f.when)), ("status", js(f.status)), ("history", jlist([obj([("id", js(h.id)), ("value", js(h.value)), ("when", jn(h.when))]) for h in f.history]))])
+}
+
+/// Member key -> the name shown for it.
+pub fn member_names(r: Roster) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for m in r.members { out.insert(m.key.clone(), m.name.clone()) }
+    out
+}
+
+pub fn memory_op(d: Daemon, who: Caller, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    match op {
+        "memory.remember" => memory_remember(d, b)?,
+        "memory.recall" => memory_recall(d, b)?,
+        "memory.team" => {
+            must_be_person(d, who)?
+            let on = bool_of(b, "on") ?? fail nope("bad_request")
+            Config.set(d.v, "memory_team", "$on")?
+            reload(d)?
+            obj([])
+        }
+        "memory.list" | "memory.show" | "memory.forget" | "memory.share" | "memory.last" | "memory.export" => {
+            if op == "memory.forget" || op == "memory.share" { must_be_person(d, who)? }
+            let done = d.state.with { mut s => memory_manage(d, mut s, op, b)? }
+            if op == "memory.forget" || op == "memory.share" { memory_changed(d) }
+            done
+        }
+        _ => fail nope("unknown_op"),
+    }
+}
+
+/// Stores a signed entry, with the harness and repo of `session` as its source. `neighbours` are the
+/// current facts on the subject from before this one.
+priv fn memory_remember(d: Daemon, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let subject = field(b, "subject") ?? fail nope("bad_request")
+    let fact = field(b, "fact") ?? fail nope("bad_request")
+    let kind = field(b, "kind") ?? fail nope("bad_request")
+    let scope = if get(b, "scope").is_null() { "me" } else { field(b, "scope") ?? fail nope("bad_request") }
+    let asked = get(b, "replaces")
+    if !is_kind(kind) || !is_scope(scope) || !(asked.is_null() || asked.is_array()) { fail nope("bad_request") }
+    let replaces: Vec<str> = []
+    for x in list_of(b, "replaces") { replaces.push(x.as_str() ?? fail nope("bad_request")) }
+    if words_of(subject).is_empty() { fail refusal("no_subject") }
+    if scope == "team" && !d.state.with({ mut s => s.config.memory_team }) { return obj([("stored", jb(false)), ("refused", js("team_off"))]) }
+    let session = field(b, "session")
+    let source = Source { harness: "unknown", session: session.clone() }
+    if session is .Some(k) && live_sessions(d)?.find({ x => x.key == k }) is .Some(x) {
+        source.harness = agent_name(x.provider)
+        source.repo = x.repo.clone()
+    }
+    let near = embed(d, subject)
+    let vec = embed(d, "$subject: $fact")
+    let op = MemOp.Remember(Remembered { subject: subject.clone(), fact, kind, scope, when: int_of(b, "when"), source, replaces })
+    let done: (Result<MemEntry, Failed>, Vec<Fact>) = d.state.with { mut s =>
+        let found: Result<Vec<Fact>, Failed> = try s.store.search(subject, near, 5)
+        let around = if found is .Ok(f) { f } else { [] }
+        around.retain { f => f.status != "replaced" }
+        (try s.store.remember(d.identity, op, vec, now()), around)
+    }
+    let neighbours = ("neighbours", jlist([f.json() for f in done.1]))
+    match done.0 {
+        .Ok(e) => {
+            memory_changed(d)
+            obj([("stored", jb(true)), ("entry_id", js(e.id)), neighbours])
+        }
+        .Err(e) => {
+            if !e.why.starts_with("secret:") && e.why != "too_long" { fail e.clone() }
+            obj([("stored", jb(false)), ("refused", js(e.why)), neighbours])
+        }
+    }
+}
+
+/// What matches `question` (all of it when empty, or only `repo`'s, team facts first), as the page an
+/// agent reads and as facts, and this computer's own turns that match a question. With `repo` and
+/// `session` (a session-start hook) the block is kept for `memory last`.
+priv fn memory_recall(d: Daemon, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let q = field(b, "question") ?? fail nope("bad_request")
+    let asked = !words_of(q).is_empty()
+    let budget: u64 = if asked { std.u64.MAX } else { 1_600 }
+    if int_of(b, "budget_chars") is .Some(n) && n >= 0 { budget = n.to_u64() }
+    let repo = field(b, "repo")
+    // From the file: `sessions turns off` also stops recall using the turns already stored.
+    let with_turns = asked && turns_on(d)
+    let near: Option<Vec<f32>> = if asked { embed(d, q) } else { .None }
+    d.state.with { mut s =>
+        let facts = if asked { s.store.search(q, near, 50)? } else { s.store.facts(.None, repo)? }
+        if !asked && repo is .Some(_) { facts.sort_by { x, y => y.scope.cmp(x.scope) } }
+        facts.retain { f => f.status != "replaced" }
+        let turns = if with_turns { s.store.search_turns(q, near, repo, 50)? } else { [] }
+        if asked { trim_evidence(mut facts, mut turns) }
+        let page = s.store.memory_page(facts, turns, member_names(s.roster), budget, if asked { std.u64.MAX } else { START_LINES_PER_SUBJECT })?
+        let block = memory_block(page)
+        if repo is .Some(_) && field(b, "session") is .Some(k) && block != "" && !asked { s.store.set_memory_last(k, block, now())? }
+        obj([("page", js(page)), ("block", js(block)), ("facts", jlist([f.json() for f in facts])), ("turns", jlist([h.json() for h in turns]))])
+    }
+}
+
+/// What a person manages memory with. `entry` is an entry's id or its first six or more digits;
+/// authors are member names where the roster knows them.
+priv fn memory_manage(d: Daemon, mut s: State, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let names = member_names(s.roster)
+    match op {
+        "memory.list" => {
+            let scope = field(b, "scope")
+            if scope is .Some(x) && !is_scope(x) { fail nope("bad_request") }
+            return obj([("facts", jlist([with(f.json(), "author", js(name_in(names, f.author))) for f in s.store.facts(scope, field(b, "repo"))?]))])
+        }
+        "memory.last" => return obj([("block", js(s.store.memory_last(field(b, "session"))? ?? ""))]),
+        "memory.export" => return obj([("entries", jlist([e.value() for e in s.store.memory_entries()?]))]),
+        _ => {}
+    }
+    if op == "memory.share" && !s.config.memory_team { fail nope("team_off") }
+    let e = s.store.memory_entry(field(b, "entry") ?? fail nope("bad_request"))? ?? fail nope("not_found")
+    if op == "memory.forget" {
+        let _ = s.store.remember(d.identity, .Forget(e.id.clone()), .None, now())?
+        return obj([])
+    }
+    let .Remember(r) = e.op else { fail nope(if op == "memory.show" { "not_found" } else { "not_mine" }) }
+    if op == "memory.show" {
+        let f = s.store.fact(e.id)? ?? fail nope("not_found")
+        return obj([("fact", with(f.json(), "author", js(name_in(names, f.author)))), ("source", r.source.json())])
+    }
+    if r.scope != "me" || e.author != d.identity.key { fail nope("not_mine") }
+    let f = s.store.fact(e.id)? ?? fail nope("not_found")
+    if f.status == "replaced" {
+        let newer = s.store.facts(.None, .None)?.find { x => x.history.any({ h => h.id == e.id }) }
+        fail Nope { code: "replaced", more: obj([("current", jo(if newer is .Some(x) { .Some(x.id.clone()) } else { .None }))]) }
+    }
+    for x in s.store.memory_entries()? { if x.op is .Remember(y) && y.source.shared_from == .Some(e.id.clone()) { fail nope("already_shared") } }
+    let copy = r.clone()
+    copy.scope = "team"
+    copy.when = .None
+    copy.replaces = []
+    copy.source.shared_from = .Some(e.id.clone())
+    // The same text has the same vector, so none is made under the lock.
+    let had = s.store.db.query("SELECT v FROM memory_vec WHERE id = ?1", [t(e.id)])?
+    let n = s.store.remember(d.identity, .Remember(copy), if had.len() > 0 { from_blob(had.blob(0, "v")) } else { .None }, now())?
+    obj([("entry_id", js(n.id))])
+}

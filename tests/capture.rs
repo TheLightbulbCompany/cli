@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{err, out, Env, EXE};
+use common::{err, out, Env, bin_exe};
 use lightbulb::capture;
 use lightbulb::os;
 use serde_json::{json, Value};
@@ -55,7 +55,7 @@ impl Env {
     fn claude_hook_env(&self, arg: &str, payload: Value, env: &[(&str, &str)]) -> Output {
         let me = os::process(std::process::id()).unwrap();
         let mut child = self
-            .base_cmd(Command::new(EXE))
+            .base_cmd(Command::new(bin_exe()))
             .args(["hook", "claude", arg])
             .envs(env.iter().copied())
             .env(
@@ -123,7 +123,7 @@ impl Env {
     }
 
     fn sessions(&self, args: &[&str]) -> Output {
-        let mut argv = vec![EXE, "sessions"];
+        let mut argv = vec![bin_exe(), "sessions"];
         argv.extend(args);
         self.detached(&argv, "")
     }
@@ -397,7 +397,7 @@ fn test_capture_write_failure_is_silent() {
         let cwd = e.folder("proj");
         let p = e.payload(event, &cwd, json!({"tool_name": "Bash"}));
         let mut child = e
-            .base_cmd(Command::new(EXE))
+            .base_cmd(Command::new(bin_exe()))
             .args(["hook", "claude", arg])
             .env("LIGHTBULB_CONNECT_HOME", &long)
             .env(

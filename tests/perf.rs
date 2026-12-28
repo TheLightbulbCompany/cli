@@ -147,7 +147,7 @@ fn twenty_computers_fifty_sessions() {
         sessions.push((x, key));
     }
     // `who --all` itself, once: the CLI shows what the directory op returned.
-    let o = envs[1].detached(&[common::EXE, "who", "--all"], "");
+    let o = envs[1].detached(&[common::bin_exe(), "who", "--all"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     let last = sessions.last().unwrap();
     let addr = &last.1;

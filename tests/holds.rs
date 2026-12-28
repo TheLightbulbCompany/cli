@@ -262,7 +262,7 @@ async fn a_permission_hold_expires_with_its_session_and_its_dialog_goes() {
     let key = register(&a, "claude", "c1", "/tmp/app");
     let mut events = Events::on(&a);
     let h = file(&a, &key, "ok?");
-    assert!(a.detached(&[common::EXE, "held"], "").status.success());
+    assert!(a.detached(&[common::bin_exe(), "held"], "").status.success());
     let (pid, argv) = the_dialog(dir.path());
     assert_eq!(argv[1], "Claude Code asks: \"ok?\"");
     a.ask(json!({"id": 1, "op": "end", "key": key}));
@@ -303,12 +303,12 @@ async fn a_dialog_that_gave_up_is_shown_again_by_held() {
     let key = register(&a, "claude", "c1", "/tmp/app");
     file(&a, &key, "ok?");
     let pids = || std::fs::read_to_string(dir.path().join("pids")).unwrap_or_default();
-    assert!(a.detached(&[common::EXE, "held"], "").status.success());
+    assert!(a.detached(&[common::bin_exe(), "held"], "").status.success());
     until(10, "the first dialog gives up", || {
         pids().lines().next().is_some_and(|p| gone(p.trim()))
     });
     std::thread::sleep(Duration::from_millis(500));
-    let o = a.detached(&[common::EXE, "held"], "");
+    let o = a.detached(&[common::bin_exe(), "held"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     until(10, "the dialog is shown again", || {
         pids().lines().count() == 2
@@ -317,7 +317,7 @@ async fn a_dialog_that_gave_up_is_shown_again_by_held() {
     let args = std::fs::read_to_string(dir.path().join(format!("args.{second}"))).unwrap();
     assert!(args.contains("Claude Code asks: \"ok?\""), "{args}");
     // On screen now: a second look shows nothing new.
-    let o = a.detached(&[common::EXE, "held"], "");
+    let o = a.detached(&[common::bin_exe(), "held"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(pids().lines().count(), 2);
@@ -633,7 +633,7 @@ async fn lightbulb_held_prints_the_dialog_text_and_the_kind() {
     a.daemon(false, "", &[]);
     let key = register(&a, "claude", "c1", "/tmp/app");
     file(&a, &key, "ok?");
-    let o = a.detached(&[common::EXE, "held"], "");
+    let o = a.detached(&[common::bin_exe(), "held"], "");
     assert_eq!(
         common::out(&o),
         "H1  permission  Claude Code asks: \"ok?\"  — lightbulb approve H1\n"
@@ -657,7 +657,7 @@ async fn approve_always_is_an_allow_with_scope_always() {
         "/nonexistent/claude".to_string(),
     );
     a.daemon(false, config, &[never]);
-    let o = a.detached(&[common::EXE, "approve", "H1", "--always"], "");
+    let o = a.detached(&[common::bin_exe(), "approve", "H1", "--always"], "");
     assert_eq!(
         common::out(&o),
         "Allowed H1 (always).\n",

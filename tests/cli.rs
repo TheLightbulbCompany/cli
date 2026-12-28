@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 mod common;
 
-use common::{err, out, Env, EXE};
+use common::{err, out, Env, bin_exe};
 
 impl Env {
     /// `lightbulb args` as a person at a terminal: detached (so no agent the tests run
@@ -20,11 +20,11 @@ impl Env {
             true => &[],
             false => &["/usr/bin/perl", "-e", "exit(system(@ARGV) >> 8)"],
         };
-        self.detached(&[under, &[EXE], args].concat(), "")
+        self.detached(&[under, &[bin_exe()], args].concat(), "")
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = self.base_cmd(Command::new(EXE));
+        let mut c = self.base_cmd(Command::new(bin_exe()));
         c.args(args)
             .env_remove("LIGHTBULB_CONNECT_SESSION")
             .env_remove("LIGHTBULB_CONNECT_HOOK_CALLER");
@@ -985,7 +985,7 @@ fn no_downgrade_leaves_the_model_choice_alone() {
         let file = e.state.path().join("config.toml");
         std::fs::write(&file, saved).unwrap();
         let canon = e.canon();
-        for exe in [Path::new(EXE), &canon] {
+        for exe in [Path::new(bin_exe()), &canon] {
             for args in [
                 &["setup", "--no-downgrade"][..],
                 &["setup", "--no-downgrade", "--no-model"],
@@ -1296,8 +1296,9 @@ fn the_daemon_starts_from_the_canonical_binary() {
         std::fs::write(
             &canonical,
             format!(
-                "#!/bin/sh\necho canonical >> '{}'\nexec '{EXE}' \"$@\"\n",
-                marker.display()
+                "#!/bin/sh\necho canonical >> '{}'\nexec '{}' \"$@\"\n",
+                marker.display(),
+                bin_exe()
             ),
         )
         .unwrap();
@@ -1305,8 +1306,8 @@ fn the_daemon_starts_from_the_canonical_binary() {
         std::fs::set_permissions(&canonical, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     #[cfg(windows)]
-    std::fs::copy(EXE, &canonical).unwrap();
-    let o = Command::new(EXE)
+    std::fs::copy(bin_exe(), &canonical).unwrap();
+    let o = Command::new(bin_exe())
         .arg("who")
         .env_remove("LIGHTBULB_CONNECT_HOME")
         .env("HOME", home.path())
@@ -2127,7 +2128,7 @@ fn no_downgrade_keeps_a_newer_installed_binary() {
     assert!(std::fs::read(&canon).unwrap() == before);
     // Without the flag, the copy is replaced as before.
     e.run(&["setup", "--no-model"]);
-    assert!(std::fs::read(&canon).unwrap() == std::fs::read(EXE).unwrap());
+    assert!(std::fs::read(&canon).unwrap() == std::fs::read(bin_exe()).unwrap());
 }
 
 /// `service start` from an agent is refused before anything is written.
@@ -2245,7 +2246,7 @@ fn a_failing_installed_binary_has_no_version() {
     let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(!out(&o).contains("Kept"), "{}", out(&o));
-    assert!(std::fs::read(&canon).unwrap() == std::fs::read(EXE).unwrap());
+    assert!(std::fs::read(&canon).unwrap() == std::fs::read(bin_exe()).unwrap());
 }
 
 /// One that does not answer in time may be a newer one on a slow first start: it is left as it
@@ -2346,7 +2347,7 @@ fn person_with_shim(e: &Env, path: &str, args: &[&str]) -> Output {
         "LIGHTBULB_CONNECT_NO_LAUNCHCTL",
         "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE=1",
         path,
-        common::EXE,
+        common::bin_exe(),
     ];
     argv.extend_from_slice(args);
     e.detached(&argv, "")
@@ -2435,5 +2436,5 @@ fn only_a_lightbulb_version_line_counts_as_the_installed_version() {
     let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(!out(&o).contains("Kept"), "{}", out(&o));
-    assert!(std::fs::read(&canon).unwrap() == std::fs::read(EXE).unwrap());
+    assert!(std::fs::read(&canon).unwrap() == std::fs::read(bin_exe()).unwrap());
 }

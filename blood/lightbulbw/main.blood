@@ -1,0 +1,67 @@
+/// Starts the background service on Windows with no window: `lightbulbw.exe <args>` runs
+/// `lightbulb.exe <args>` beside it, ends with its exit code, and takes it down when it is ended
+/// itself. Port of `src/bin/lightbulbw.rs`. Nothing on other systems.
+namespace lightbulbw
+
+bundle Start = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv }
+
+pub fn main() -> u8 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { Start } { run(std.os.args()) }
+}
+
+/// Where `x` is cut: the folder before its last `\`, and the name after.
+priv fn cut(x: str) -> (str, str) {
+    let name = std.path.file_name_in(.Windows, x) ?? x.clone()
+    (if x.len() > name.len() { x[0..x.len() - name.len() - 1].clone() } else { "" }, name)
+}
+
+/// The service's log, where there is a state folder.
+priv fn log_file() -> std.sys.Stream needs { Start } {
+    let set = std.sys.Env.var("LIGHTBULB_CONNECT_HOME") ?? ""
+    let home = std.sys.Env.var("USERPROFILE") ?? ""
+    let dir = if set != "" { set } else if home != "" { "$home\\.lightbulb\\connect" } else { return .Null }
+    if (try std.sys.Fs.stat(dir)).is_err() { return .Null }
+    .File { path: "$dir\\daemon.log", append: true }
+}
+
+/// Puts back a program that an update cut short left only aside (`lightbulb.exe.old-3`). One between its
+/// two renames looks the same, so it is given 2 s to finish.
+priv fn restore_missing(exe: str) needs { Start } {
+    if (try std.sys.Fs.stat(exe)).is_ok() { return }
+    std.sys.Clock.sleep(std.time.seconds(2))
+    if (try std.sys.Fs.stat(exe)).is_ok() { return }
+    let (dir, name) = cut(exe)
+    let best: u64 = 0
+    for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return } {
+        if let_number(e.name, "$name.old-") is .Some(n) && n > best { best = n }
+    }
+    if best > 0 { let _ = try std.sys.Fs.rename("$exe.old-$best", exe) }
+}
+priv fn let_number(s: str, start: str) -> Option<u64> { if s.starts_with(start) { (try std.text.parse_u64(s[start.len()..])).ok() } else { .None } }
+
+priv fn run(args: Vec<str>) -> u8 needs { Start } {
+    let log = log_file()
+    try {
+        let exe = "${cut(std.sys.Process.self_path()?).0}\\lightbulb.exe"
+        restore_missing(exe)
+        let c = std.sys.Command { program: exe, args: args.clone(), cwd: "", stdout: log.clone(), stderr: .MergeStdout, timeout_ns: 0 }
+        // Its job ends with this process, however that ends.
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+        match child.wait()? { .Code { code } => code, _ => 1 }
+    } catch { std.sys.IoError { kind, .. } => {
+        let why = if kind is .NotFound { "it is not there" } else if (kind is .Denied) || (kind is .NotPermitted) { "Windows refused it" } else { "Windows could not run it" }
+        // There is no window to say it in.
+        if log is .File { path, .. } {
+            let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return 1 }
+            let _ = try std.sys.Fs.write_all(fd, "lightbulbw: lightbulb.exe did not start: $why\n")
+            std.sys.Fs.close_quiet(move fd)
+        }
+        1
+    } }
+}
+
+test "a path is cut at its last backslash, and only our copies count" {
+    assert cut("C:\\a b\\lightbulbw.exe") == ("C:\\a b", "lightbulbw.exe")
+    assert let_number("lightbulb.exe.old-12", "lightbulb.exe.old-") == .Some(12) && let_number("lightbulb.exe.old-x", "lightbulb.exe.old-") is .None && let_number("a", "b") is .None
+}

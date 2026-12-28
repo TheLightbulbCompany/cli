@@ -1,3 +1,5 @@
+#[path = "common/serve.rs"]
+mod serve;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::os::proc::{exists as alive, lock_holder};
 use lightbulb::{daemon, paths};
@@ -5,6 +7,15 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 
 /// Long enough for a first start on a busy machine.
 const WAIT: Duration = Duration::from_secs(15);
@@ -31,7 +42,7 @@ async fn ipc_answers_ping_and_rejects_unknown_op() {
     let home = dir.path().to_path_buf();
     // No Claude sessions to discover: keep `status.sessions` off the real ~/.claude.
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", dir.path());
-    let daemon = tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    let daemon = tokio::spawn(async move { serve::run(&home).await.unwrap() });
     let (mut lines, mut w) = connect(dir.path()).await;
 
     assert_eq!(
@@ -95,7 +106,7 @@ async fn ipc_answers_ping_and_rejects_unknown_op() {
 #[tokio::test]
 async fn two_ensure_running_calls_leave_one_daemon() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = Path::new(env!("CARGO_BIN_EXE_lightbulb"));
+    let exe = Path::new(bin_exe());
     let calls: Vec<_> = (0..2)
         .map(|_| {
             let d = dir.path().to_path_buf();
@@ -126,7 +137,7 @@ async fn two_ensure_running_calls_leave_one_daemon() {
 #[tokio::test]
 async fn ensure_running_right_after_shutdown_starts_a_new_daemon() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = Path::new(env!("CARGO_BIN_EXE_lightbulb"));
+    let exe = Path::new(bin_exe());
     let d = dir.path().to_path_buf();
     tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT).unwrap())
         .await
@@ -167,7 +178,7 @@ fn a_direct_start_waits_as_long_as_its_caller_says() {
 #[tokio::test]
 async fn ensure_running_respawns_when_a_dying_daemon_holds_the_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = Path::new(env!("CARGO_BIN_EXE_lightbulb"));
+    let exe = Path::new(bin_exe());
     let lock = std::fs::File::create(dir.path().join("daemon.lock")).unwrap();
     lock.try_lock().unwrap();
     let d = dir.path().to_path_buf();
@@ -186,7 +197,7 @@ async fn ensure_running_respawns_when_a_dying_daemon_holds_the_lock() {
 async fn a_lock_loser_waits_and_takes_over() {
     let dir = tempfile::tempdir().unwrap();
     let start = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_lightbulb"))
+        std::process::Command::new(bin_exe())
             .arg("daemon")
             .env("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "1")
             .env(paths::HOME_ENV, dir.path())
@@ -238,7 +249,7 @@ async fn a_lock_loser_waits_and_takes_over() {
 #[tokio::test]
 async fn the_losers_callers_started_do_not_take_over() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = Path::new(env!("CARGO_BIN_EXE_lightbulb"));
+    let exe = Path::new(bin_exe());
     let calls = (0..4).map(|_| {
         let d = dir.path().to_path_buf();
         tokio::task::spawn_blocking(move || daemon::ensure_running_at(exe, &d, WAIT).unwrap())

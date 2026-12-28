@@ -1,0 +1,323 @@
+/// Every session here and at teammates, live and ended: Port of the session half of
+/// `src/daemon/ipc.rs`, the listing cache of `src/daemon/mod.rs` and the reading half of
+/// `src/presence.rs`; sending it to others is in `beacon.blood`.
+namespace lightbulb
+
+pub const MAX_ROWS: u64 = 100
+pub const WEEK: i64 = 604_800
+const JOBS_PER_READ: u64 = 200
+const SECOND: u64 = 1_000_000_000
+
+/// Whether a folder, or one above it, is switched off. macOS ignores case.
+pub fn folder_hidden(off: Vec<str>, cwd: str) -> bool {
+    let c = cwd.lower()
+    for o in off {
+        let x = without_end(o.lower(), SEP)
+        if c == x || c.starts_with("$x$SEP") { return true }
+    }
+    false
+}
+
+/// Whether a session a hook said waits still does, as far as Claude's listing knows.
+priv fn still_waits(waiting: Vec<(str, i64)>, c: ListingCache) -> bool {
+    for w in waiting {
+        if c.read_at <= w.1 { return true }
+        for l in c.rows.clone() ?? [] {
+            if l.conversation == w.0 && (l.status == .Some("waiting") || l.state == .Some("blocked")) { return true }
+        }
+    }
+    false
+}
+
+/// What Claude's listing last said; asks it again on another task when that is old.
+pub fn listing_now(d: Daemon) -> Option<Listing> needs { World } fails { Failed } {
+    // ponytail: as in a Rust debug build, tests turn it on; a release must drop the second half.
+    if d.claude_home != d.v.home || (DEBUG && !d.v.has("LIGHTBULB_CONNECT_DEBUG_LISTING")) { return .None }
+    let running = !pid_files(d.claude_home, "").is_empty()
+    let got = d.state.with { mut s =>
+        let waits = still_waits(s.store.waiting_rows()?, s.listing)
+        let began_ago = now() - s.listing.read_at
+        let age: u64 = if s.listing.at is .Some(at) { (std.sys.Clock.now() - at) / SECOND } else { std.u64.MAX }
+        let due = (s.listing.dirty && age >= 2) || age >= 60 || (running && age >= 30) || (waits && began_ago >= 5)
+        let start = due && !s.listing.refreshing
+        if start {
+            s.listing.refreshing = true
+            s.listing.dirty = false
+        }
+        let l: Option<Listing> = if s.listing.rows is .Some(rows) { .Some(Listing { rows: rows.clone(), at: s.listing.read_at }) } else { .None }
+        (start, l)
+    }
+    if got.0 { spawn(d, .Listing) }
+    got.1.clone()
+}
+
+pub fn refresh_listing(d: Daemon) needs { World } {
+    let began = now()
+    let exes = claude_programs(d.claude_home, d.v.get("PATH") ?? "")
+    let rows = read_listing(exes)
+    let first_failure = d.state.with { mut s =>
+        let failed = rows is .None
+        let first = failed && !exes.is_empty() && !s.listing.failing
+        s.listing.failing = failed && (s.listing.failing || first)
+        s.listing.rows = rows.clone()
+        s.listing.read_at = began
+        s.listing.at = .Some(std.sys.Clock.now())
+        s.listing.refreshing = false
+        first
+    }
+    if first_failure { log("claude agents: no answer from [${std.text.join([js(e).encode() for e in exes], ", ")}]; using the pid files") }
+}
+
+/// The sessions that run here, also those a script runs. Rows that no longer do are ended.
+pub fn live_sessions(d: Daemon) -> Vec<Session> needs { World } fails { Failed } {
+    let listing = listing_now(d)?
+    let (rows, marked, workers, off, failed) = d.state.with { mut s =>
+        let workers = [w.session.clone() for w in s.store.workers(true)?]
+        let rows = [SessionRow { headless: r.headless || workers.contains(r.key), ..r.clone() } for r in s.store.sessions()?]
+        (rows, s.store.hidden_keys()?, workers, s.off.clone(), s.push_failed.clone())
+    }
+    let all = all_live(rows, listing, d.claude_home, d.identity.short)
+    for i in 0..all.len() {
+        if workers.contains(all[i].key) { all[i].headless = false }
+        if all[i].tier == "push" && failed.contains(all[i].key) { all[i].tier = "next_step" }
+        all[i].hidden = marked.contains(all[i].key) || folder_hidden(off, all[i].cwd)
+    }
+    record_sessions(d, rows, mut all, listing, marked, off)?
+    all
+}
+
+/// Those a person sees: no scripts.
+pub fn listed_sessions(d: Daemon) -> Vec<Session> needs { World } fails { Failed } {
+    let live = live_sessions(d)?
+    live.retain { s => !s.headless }
+    live
+}
+
+/// Keeps the table true to what runs: new Claude sessions, titles, sessions and jobs that ended.
+priv fn record_sessions(d: Daemon, rows: Vec<SessionRow>, mut live: Vec<Session>, listing: Option<Listing>, marked: Vec<str>, off: Vec<str>) needs { World } fails { Failed } {
+    let home = d.claude_home
+    let at = now()
+    let me = d.identity.short
+    let gone: Vec<(SessionRow, str, i64, Option<str>)> = []
+    for r in rows {
+        if r.provider == "" || live.any({ s => s.key == r.key }) { continue }
+        let c = r.conversation.clone() ?? ""
+        let when = r.seen_at
+        let title: Option<str> = .None
+        if r.provider == "claude" {
+            title = title_of(home, r.cwd, c)
+            if last_written(home, r.cwd, c) is .Some(w) { when = if w < at { w } else { at } }
+        }
+        gone.push((r.clone(), ended_reason(r, listing), when, title))
+    }
+    let over: Vec<Listed> = []
+    if listing is .Some(l) {
+        for j in l.rows { if j.over() && j.pid is .None { over.push(j.clone()) } }
+        let fresh = d.state.with { mut s =>
+            if s.config.jobs_published_after == 0 {
+                s.config.jobs_published_after = at
+                Config.set(d.v, "jobs_published_after", "$at")?
+            }
+            let is_new = s.listing.recorded != s.listing.at
+            s.listing.recorded = s.listing.at
+            over.retain { j =>
+                let key = session_key(me, "claude", j.conversation)
+                !live.any({ x => x.key == key }) && !marked.contains(key) && !folder_hidden(off, j.cwd)
+            }
+            is_new
+        }
+        if !fresh { over.clear() }
+    }
+    let jobs: Vec<(str, Listed, i64, Option<str>)> = []
+    for j in over {
+        if jobs.len() == JOBS_PER_READ { break }
+        let key = session_key(me, "claude", j.conversation)
+        if d.state.with({ mut s => s.store.holds(key)? }) { continue }
+        let w = last_written(home, j.cwd, j.conversation) ?? j.started / 1000
+        let when = if w < at { w } else { at }
+        let title: Option<str> = .None
+        if when + WEEK >= at { title = or_else(title_of(home, j.cwd, j.conversation), j.name) }
+        jobs.push((key, j.clone(), when, title))
+    }
+    d.state.with { mut s =>
+        for i in 0..live.len() {
+            if live[i].provider != "claude" || live[i].hidden || s.store.holds(live[i].key)? { continue }
+            let x = live[i].clone()
+            s.store.put_session(SessionRow {
+                key: x.key.clone(), provider: x.provider, conversation: .Some(x.conversation), pid: .Some(x.pid.to_i64()), birth_micros: .Some(x.birth_micros.to_i64()),
+                cwd: x.cwd, title: x.title, status: if x.status == "live" { "live" } else { "idle" }, seen_at: at,
+            })?
+            live[i].handle = if s.store.session(x.key)? is .Some(r) { r.handle.clone() } else { .None }
+        }
+        for x in live {
+            if x.title is .Some(title) && rows.any({ r => r.key == x.key && r.title is .None }) { let _ = s.store.fill_title(x.key, title)? }
+        }
+        for g in gone {
+            // A hook may have changed it since.
+            if s.store.session(g.0.key)? is .Some(r) && r.seen_at == g.0.seen_at && r.pid == g.0.pid && r.status == g.0.status {
+                let _ = s.store.end_session(g.0.key, g.2, g.1, g.3)?
+            }
+        }
+        if jobs.len() > 0 {
+            let store = s.store
+            store.db.tx() { for j in jobs { let _ = store.put_ended_job(j.0, j.1.conversation, j.1.cwd, j.3, j.2)? } }?
+        }
+    }
+}
+
+priv fn ended_reason(r: SessionRow, listing: Option<Listing>) -> str needs { Os, Win } {
+    if r.provider == "claude" && listing is .Some(l) && l.rows.any({ j => j.over() && j.pid is .None && r.conversation == .Some(j.conversation.clone()) }) { return "job-done" }
+    if r.pid is .Some(p) && r.birth_micros is .Some(b) && is_alive(p.to_u32(), b.to_u64()) { "moved-on" } else { "process-exited" }
+}
+
+/// The sessions that ended this week, newest first, and whether each is hidden.
+pub fn ended_sessions(d: Daemon) -> Vec<(SessionRow, bool)> needs { World } fails { Failed } {
+    let since = now() - WEEK
+    let listing = listing_now(d)?
+    d.state.with { mut s =>
+        let keep = s.store.ended_job_keys()?
+        if listing is .Some(l) {
+            keep = []
+            for j in l.rows { if j.over() { keep.push(session_key(d.identity.short, "claude", j.conversation)) } }
+        }
+        let marked = s.store.hidden_keys()?
+        let out: Vec<(SessionRow, bool)> = []
+        for r in s.store.ended_since(since, keep)? {
+            if (r.ended_at ?? 0) >= since { out.push((r.clone(), marked.contains(r.key) || folder_hidden(s.off, r.cwd))) }
+        }
+        out
+    }
+}
+
+pub fn ended_json(r: SessionRow, hidden: bool) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = [("status", js("ended")), ("key", js(r.key)), ("provider", js(r.provider)), ("conversation", jo(r.conversation)), ("cwd", js(r.cwd)),
+        ("title", jo(r.title)), ("handle", jo(r.handle)), ("repo", jo(r.repo)), ("branch", jo(r.branch)), ("reason", jo(r.reason)), ("ended_at", jon(r.ended_at)),
+        ("resume", jo(resume_of(r)))]
+    if hidden { p.push(("hidden", jb(true))) }
+    obj(move p)
+}
+priv fn resume_of(r: SessionRow) -> Option<str> { if r.conversation is .Some(c) { resume(r.provider, c, r.cwd) } else { .None } }
+
+const TEXT_MAX: u64 = 256
+priv fn cut(s: str) -> str { take_chars(s, TEXT_MAX) }
+priv fn cut_opt(s: Option<str>) -> Option<str> { if s is .Some(x) { .Some(cut(x)) } else { .None } }
+priv fn folder_of(cwd: str, whole: bool) -> str { cut(if whole { cwd.clone() } else if cwd == "" { "" } else { file_name(cwd) }) }
+
+/// A session as a teammate's computer is told of it: no path unless `share_paths`.
+pub fn remote_json(s: Session, share_paths: bool) -> std.json.Value {
+    let waiting = s.status == "waiting"
+    let p: Vec<(str, std.json.Value)> = [("session_id", js(s.key)), ("agent", js(s.provider)), ("repo", jo(cut_opt(s.repo))), ("branch", jo(cut_opt(s.branch))),
+        ("folder", js(folder_of(s.cwd, share_paths))), ("status", js(if waiting || s.status == "live" { "busy" } else { "idle" })), ("doing", jo(cut_opt(s.doing))),
+        ("tier", js(s.tier)), ("title", jo(cut_opt(s.title)))]
+    if waiting { p.push(("waiting_for", js(waiting_word(s.waiting_for ?? "")))) }
+    obj(move p)
+}
+pub fn ended_remote(r: SessionRow, share_paths: bool) -> std.json.Value {
+    obj([("session_id", js(r.key)), ("agent", js(r.provider)), ("folder", js(folder_of(r.cwd, share_paths))), ("title", jo(cut_opt(r.title))), ("repo", jo(cut_opt(r.repo))),
+        ("branch", jo(cut_opt(r.branch))), ("ended_at", jn(r.ended_at ?? 0)), ("reason", js(r.reason ?? ""))])
+}
+
+/// The harnesses this computer starts workers of, when it does.
+pub fn worker_offers(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if !c.network_workers { return out }
+    for p in c.workers_offer.split(",") { if is_provider(p.trim()) { out.push(p.trim().clone()) } }
+    out
+}
+/// A row per harness this computer starts workers of, with the free slots.
+pub fn host_rows(d: Daemon) -> Vec<std.json.Value> needs { World } fails { Failed } {
+    d.state.with { mut s =>
+        let out: Vec<std.json.Value> = []
+        let offers = worker_offers(s.config)
+        if offers.is_empty() { return out }
+        let free = s.config.workers_max - s.store.workers(true)?.len().to_i64()
+        if free < 0 { free = 0 }
+        for h in offers {
+            out.push(obj([("session_id", js("${d.identity.short}/$h:new")), ("agent", js(h)), ("repo", jnull()), ("branch", jnull()), ("folder", js(folder_of(s.config.workers_folder, false))),
+                ("status", js(if free == 0 { "busy" } else { "idle" })), ("doing", jnull()), ("tier", js("pull")), ("title", js("")), ("free", jn(free))]))
+        }
+        out
+    }
+}
+
+/// Who a row belongs to.
+priv struct Owner { m: Member, verified: bool, online: bool, seen_at: Option<i64> }
+
+priv fn row_json(o: Owner, s: std.json.Value, cwd: str) -> std.json.Value {
+    let waiting: Option<str> = if text_of(s, "status") == "busy" { field(s, "waiting_for") } else { .None }
+    let p: Vec<(str, std.json.Value)> = [("session_id", get(s, "session_id")), ("person", js(o.m.name)), ("person_id", js(o.m.person_id)), ("person_verified", jb(o.verified)),
+        ("computer", js(o.m.computer)), ("agent", get(s, "agent")), ("folder", get(s, "folder")), ("cwd", js(cwd)), ("repo", get(s, "repo")), ("branch", get(s, "branch")),
+        ("status", if waiting is .Some(_) { js("waiting") } else { get(s, "status") }), ("doing", js(text_of(s, "doing"))), ("title", get(s, "title")), ("tier", get(s, "tier")), ("online", jb(o.online))]
+    if int_of(s, "free") is .Some(n) {
+        p.push(("free", jn(n)))
+        p.push(("kind", js("worker")))
+    }
+    if waiting is .Some(w) { p.push(("waiting_for", js(w))) }
+    if o.seen_at is .Some(at) { p.push(("seen_at", jn(at))) }
+    obj(move p)
+}
+
+/// Whether `q` is in anything a row says; "" is in all.
+priv fn hit(q: str, m: Member, s: std.json.Value, cwd: str, handle: Option<str>) -> bool {
+    if q == "" { return true }
+    let all = [text_of(s, "session_id"), m.name.clone(), m.computer.clone(), text_of(s, "agent"), text_of(s, "folder"), text_of(s, "repo"), text_of(s, "branch"),
+        text_of(s, "doing"), text_of(s, "title"), cwd.clone(), handle.clone() ?? ""]
+    all.any({ x => x.lower().contains(q) })
+}
+
+/// What ended reads as a row.
+priv fn ended_row(o: Owner, e: std.json.Value, cwd: str) -> std.json.Value {
+    with(with(with(row_json(o, with(with(e, "status", js("ended")), "tier", js("pull")), cwd), "ended_at", get(e, "ended_at")), "reason", get(e, "reason")), "doing", js(""))
+}
+
+/// The `directory` op: every session here and at teammates that `query` is in, live ones first.
+pub fn directory(d: Daemon, query: str) -> std.json.Value needs { World } fails { Failed } {
+    let q = query.lower()
+    let live = listed_sessions(d)?
+    let hosts = host_rows(d)?
+    let own_ended = ended_sessions(d)?
+    own_ended.retain { r => !live.any({ s => s.key == r.0.key }) }
+    let key = d.identity.key
+    let (own, others) = d.state.with { mut s =>
+        let at = now()
+        for i in 0..s.latest.len() {
+            let l = s.latest[i].clone()
+            if l.seen_at + WEEK < at && !s.peers.online.contains(l.member) { let _ = s.store.db.run("DELETE FROM peers_sessions WHERE member = ?1", [t(l.member)])? }
+        }
+        s.latest.retain { l => l.seen_at + WEEK >= at || s.peers.online.contains(l.member) }
+        let others: Vec<(Owner, Latest)> = []
+        for l in s.latest {
+            let .Some(m) = s.roster.member(l.member) else { continue }
+            let online = s.peers.online.contains(l.member)
+            others.push((Owner { m, verified: l.member == key, online, seen_at: if online { .None } else { .Some(l.seen_at) } }, l.clone()))
+        }
+        let own = s.roster.member(key) ?? Member { key: key.clone(), short: d.identity.short.clone(), name: user_name(d.v), computer: s.config.computer.clone(), person_id: key.clone(), founder: false, admitted_at: 0, by: .None }
+        (own, others)
+    }
+    let me = Owner { m: own, verified: true, online: true, seen_at: .None }
+    let out: Vec<std.json.Value> = []
+    for s in live {
+        let r = remote_json(s, false)
+        if !hit(q, me.m, r, s.cwd, s.handle) { continue }
+        let v = row_json(me, r, s.cwd)
+        if s.waiting_for is .None { v = without(v, "waiting_for") }
+        let local = s.json()
+        for f in ["handle", "hidden", "pid", "birth_micros", "kind", "entrypoint", "job"] { if local.get_view(f) is .Some(x) { v = with(v, f, x.to_owned()) } }
+        out.push(v)
+    }
+    for h in hosts { if hit(q, me.m, h, "", .None) { out.push(row_json(me, h, "")) } }
+    let over: Vec<std.json.Value> = []
+    for r in own_ended {
+        let e = ended_remote(r.0, false)
+        if !hit(q, me.m, e, r.0.cwd, r.0.handle) { continue }
+        let v = with(with(with(ended_row(me, e, r.0.cwd), "handle", jo(r.0.handle)), "resume", jo(resume_of(r.0))), "reason", jo(r.0.reason))
+        over.push(if r.1 { with(v, "hidden", jb(true)) } else { v })
+    }
+    let since = now() - WEEK
+    for x in others {
+        for r in x.1.sessions { if hit(q, x.0.m, r, "", .None) { out.push(row_json(x.0, r, "")) } }
+        for e in x.1.ended { if (int_of(e, "ended_at") ?? 0) >= since && hit(q, x.0.m, e, "", .None) { over.push(ended_row(x.0, e, "")) } }
+    }
+    out.append_move(move over)
+    obj([("sessions", jlist(move out))])
+}

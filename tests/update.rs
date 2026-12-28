@@ -10,7 +10,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const EXE: &str = env!("CARGO_BIN_EXE_lightbulb");
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 
 /// What is installed, and what a release holds.
 #[cfg(unix)]
@@ -128,7 +134,7 @@ fn update(env: &Env, dir: &Path, args: &[&str]) -> Output {
 
 /// `lightbulb update` from the release folder `dir`.
 fn update_cmd(env: &Env, dir: &Path) -> Command {
-    let mut c = env.base_cmd(Command::new(EXE));
+    let mut c = env.base_cmd(Command::new(bin_exe()));
     c.arg("update")
         .env("LIGHTBULB_ALLOW_UNSIGNED", "1")
         .env(

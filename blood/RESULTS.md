@@ -1,0 +1,109 @@
+# Lightbulb CLI in Blood: results
+
+2026-12-28, macOS 26.2 arm64, one Mac, Blood 0.0.25. An experiment: nothing was committed, pushed, released or installed.
+Program: `~/lab/blood-cli/bin/lightbulb-blood`. 14,700 lines of Blood, and 363 lines of Rust (`iroh-shim/`) that let Blood call iroh.
+Compared with Rust 0.11.3.
+
+**Blood and Rust computers now work together.** iroh stays a dependency, as in the Rust CLI; everything that was ours is in Blood. Blood's
+own transport and the bridge the tests needed for it are gone.
+
+## Every suite: 530 of 530
+
+The repo's own Rust tests, one final binary, no bridge. No assertion differs from the repo; the tests are changed only to start the program
+that `LIGHTBULB_TEST_BIN` names. "Real" leaves out tests that also pass with `/usr/bin/false` as the program, so prove nothing about Blood.
+
+| Suite | Blood | Real evidence | Note |
+| --- | --- | --- | --- |
+| sessions_ipc | 22/22 | 22 |  |
+| mail_ipc | 10/10 | 10 |  |
+| hooks | 43/43 | 42 |  |
+| daemon_ipc | 7/7 | 6 |  |
+| capture | 20/20 | 15 |  |
+| cli | 78/78 | 77 |  |
+| push_claude | 3/3 | 3 |  |
+| push_codex | 4/4 | 4 |  |
+| update | 8/8 | 8 |  |
+| socket_owner | 6/6 | 6 |  |
+| memory_tools | 13/13 | 13 |  |
+| memory_store | 24/24 | 0 | tests the Rust library only |
+| mcp_tools | 34/34 | 33 |  |
+| workers | 62/62 | 61 |  |
+| platform | 2/2 | 0 | reads the Rust source only |
+| directory | 12/12 | 12 |  |
+| memory_sync | 13/13 | 11 |  |
+| envelope | 21/21 | 21 |  |
+| holds | 18/18 | 9 |  |
+| join | 39/39 | 38 |  |
+| net_two | 19/19 | 19 | was 18: the test that accepts only iroh now passes |
+| files_net | 10/10 | 10 |  |
+| relay | 8/8 | 6 | was 2 |
+| spark | 24/24 | 24 |  |
+| team_cli | 14/14 | 14 |  |
+| code | 4/4 | 4 | was 0 |
+| dialog | 3/3 | 0 | tests the Rust library only |
+| envelope_sig | 7/7 | 7 |  |
+| pipe_node | 2/2 | 2 |  |
+| **Total** | **530/530** | **477** | before iroh: 519, 466 |
+
+- **mail_ipc**: a client that hung up just as mail came could lose it. A real bug: Rust looks again right before it takes the mail, Blood did
+  not. Fixed; the test passed 25 of 25 after.
+- **relay**: one test reaches the iroh project's public relays, as it does for Rust.
+- **Not run**: identity_ipc (tests the Rust library's Keychain code), embed_model, embed_model_load, perf, bench_ops, service, daemon_windows.
+- `blood test`: 52 of 52 in the shared folder, 7 of them from the Windows files another lane is writing there. `blood lint`, without those
+  files: no errors, 51 warnings, 47 pieces of advice.
+
+## Real programs together
+
+Two or three services in temp homes on this Mac. "Mixed" is the Rust debug build on one side and Blood on the other, both ways round.
+
+| Script | Blood and Blood | Mixed, both ways | What |
+| --- | --- | --- | --- |
+| `net-e2e.sh` | 31/31 | 31/31, 31/31 | join by code and by line, send, reply, receipts, a 9 MB file, memory sync, offline and back, removal, leaving |
+| `E2E_RELAY=1 net-e2e.sh` | 35/35 | 35/35, 35/35 | the same with no direct connection: iroh's own test relay carries everything, stops and comes back |
+| `v6-e2e.sh` | 3/3 | 3/3, 3/3 | they know one IPv6 address and nothing else |
+| `lan-e2e.sh` | 3/3 | 3/3, 3/3 | they forgot each other's addresses and meet by mDNS |
+| `worker-e2e.sh` | 10/10 | not run | a worker while the service stops, dies and comes back |
+
+`tips.py` compares what 104 mistyped command lines print: 103 are the same, "tip:" lines included. The other is `ask-person` (Windows'
+hidden dialog command) with words after it: both refuse it with exit 2, in different words.
+
+`final.sh` runs the suites again. `iroh-shim/build.sh` has to run before the first `blood build`; it needs the Rust compiler.
+
+## Size, speed, memory
+
+| | Rust 0.11.3 release | Rust, small build settings | Blood before, own transport | **Blood now, with iroh** |
+| --- | --- | --- | --- | --- |
+| Program | 30.5 MB | 12.7 MB | 4.2 MB | **6.8 MB** |
+| Same, gzip -9 | 10.8 MB | 6.1 MB | 2.2 MB | **3.9 MB** |
+| One hook run, middle of 150 | 6.4 ms | 6.3 ms | 3.9 ms | **5.1 ms** |
+| One hook run, 90th percentile | 7.6 ms | 7.4 ms | 4.9 ms | **5.5 ms** |
+| Peak memory of a hook run | 2.9 MB | 2.5 MB | 1.3 MB | **1.9 MB** |
+| `version`, middle of 150 | 5.2 ms | 5.2 ms | 2.8 ms | **4.3 ms** |
+| Idle service, memory footprint | 8.7 MB | not measured | 3.1 MB | **8.3 MB** |
+| Idle service, resident size | 26.3 MB | not measured | 5.2 MB | **18.2 MB** |
+
+- Only the last column was measured now. The others are from earlier today under another load, so small differences in time mean little.
+- 6.8 MB is Blood and the static library both built for size (`--opt z`). The release flavour (`release.sh`) is the same size.
+- Idle memory is now about the Rust program's: most of it is iroh.
+
+## The Keychain
+
+- `release.sh OUT` makes the build people would get: key in the login Keychain, https relays only, the full cost for a code's key, and none of
+  the settings that only tests use. **It was built and measured, never run**: it would write to the login Keychain.
+- The Keychain code was tested by `keychain-test.sh` against a keychain file made for it and deleted after: a new key, the same key at the next
+  start, an old key file that moves in once, and a different key file that is refused. The account's list of keychains was the same before and after.
+- A Keychain item trusts the signature of the program that made it. This build has no Developer ID signature, so macOS would ask before
+  it reads the key a released Rust program stored. Not tried.
+
+## Not there, or never tried
+
+- **Windows: built since, never run: `WINDOWS.md`.** **Linux** was not tried.
+- **Two separate computers, and two home networks.** Hole punching is iroh's own, as in the Rust CLI, but everything ran on one Mac.
+- A real Claude Code, Codex, Cursor, Grok or OpenCode as a worker: only the tests' stand-ins.
+- Real launchd, a real signed download, the memory model download, real approval dialogs, the automatic update from end to end.
+
+## Before any real use
+
+- Use `release.sh`. The default build listens to the tests' settings, one of which names the program a worker runs.
+- A review of the C interface in `iroh-shim/` and of the admission rules as ported. Blood itself is pre-alpha.
+- The linker warns that some objects of the static library are for macOS 26 while the program is linked for 15. It was only run on 26.2.

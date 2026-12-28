@@ -1,0 +1,30 @@
+name: blood-windows
+# Builds the Blood version on a real Windows machine. Nothing is released.
+on:
+  push:
+    branches: [prasiddha/blood-cli]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: blood
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          irm https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
+          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25
+          "$env:USERPROFILE\.blood\bin" >> $env:GITHUB_PATH
+      - name: Build
+        run: ./build-windows.ps1
+      - name: Tests
+        run: blood test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lightbulb-blood-windows
+          path: blood/out/*.exe

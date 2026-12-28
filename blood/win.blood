@@ -1,0 +1,613 @@
+/// What only Windows does, first part: the calls into Windows, its errors, this user, and files and
+/// folders that only this user can open. Port of `src/os/windows/{mod,files,secret}.rs`.
+///
+/// A struct that holds addresses is built by hand at its 64-bit offsets. An address is a `u64`; a
+/// call std also makes has std's shape (a pointer where std has one).
+namespace lightbulb
+
+@target(os: "windows")
+pub shareable extern service Win {
+    fn last_error() -> u32 = "GetLastError";
+    fn format_message(flags: u32, source: u64, code: u32, lang: u32, @ptr mut buf: [u16], n: u32, args: u64) -> u32 = "FormatMessageW";
+    fn close_handle(h: u64) -> i32 = "CloseHandle";
+    fn local_alloc(flags: u32, n: u64) -> u64 = "LocalAlloc";
+    fn local_free(p: u64) -> u64 = "LocalFree";
+    fn peek(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn poke(to: u64, @ptr from: [u8], n: u64) -> u64 = "memmove";
+    fn wide_len(s: u64) -> i32 = "lstrlenW";
+    fn acp() -> u32 = "GetACP";
+    fn sleep(ms: u32) = "Sleep";
+    // Files.
+    fn create_file(@ptr name: [u16], access: u32, share: u32, @ptr sa: Option<[u8]>, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn reopen_file(h: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile";
+    fn create_directory(@ptr name: [u16], @ptr sa: Option<[u8]>) -> i32 = "CreateDirectoryW";
+    fn file_type(h: u64) -> u32 = "GetFileType";
+    fn file_info(h: u64, @ptr mut info: [u8]) -> i32 = "GetFileInformationByHandle";
+    fn file_info_ex(h: u64, class: u32, @ptr mut buf: [u8], n: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn volume_info(h: u64, name: u64, name_n: u32, serial: u64, longest: u64, mut flags: u32, fs: u64, fs_n: u32) -> i32 = "GetVolumeInformationByHandleW";
+    fn full_path(@ptr path: [u16], n: u32, @ptr mut buf: [u16], @ptr part: Option<[u8]>) -> u32 = "GetFullPathNameW";
+    fn long_path(@ptr path: [u16], @ptr mut buf: [u16], n: u32) -> u32 = "GetLongPathNameW";
+    fn system_dir(@ptr mut buf: [u16], n: u32) -> u32 = "GetSystemDirectoryW";
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn read_file(h: Option<WinAt>, buf: Option<WinAt>, n: u32, read: Option<WinAt>, ov: Option<WinAt>) -> i32 = "ReadFile";
+    fn write_file(h: Option<WinAt>, buf: Option<WinAt>, n: u32, wrote: Option<WinAt>, ov: Option<WinAt>) -> i32 = "WriteFile";
+    // Who may open what.
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn token_info(token: u64, class: i32, info: u64, n: u32, mut len: u32) -> i32 = "GetTokenInformation";
+    fn set_token_info(token: u64, class: i32, info: u64, n: u32) -> i32 = "SetTokenInformation";
+    fn sid_to_text(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW";
+    fn parse_sddl(@ptr sddl: [u16], revision: u32, mut sd: u64, n: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn sd_owner(sd: u64, mut owner: u64, mut defaulted: i32) -> i32 = "GetSecurityDescriptorOwner";
+    fn sd_dacl(sd: u64, mut present: i32, mut acl: u64, mut defaulted: i32) -> i32 = "GetSecurityDescriptorDacl";
+    fn sd_control(sd: u64, mut control: u16, mut revision: u32) -> i32 = "GetSecurityDescriptorControl";
+    fn security_of(h: u64, kind: i32, what: u32, mut owner: u64, group: u64, mut acl: u64, sacl: u64, mut sd: u64) -> u32 = "GetSecurityInfo";
+    fn set_security(h: u64, kind: i32, what: u32, owner: u64, group: u64, acl: u64, sacl: u64) -> u32 = "SetSecurityInfo";
+    fn get_ace(acl: u64, i: u32, mut ace: u64) -> i32 = "GetAce";
+    fn profile_dir(token: u64, @ptr mut buf: [u16], mut n: u32) -> i32 = "GetUserProfileDirectoryW";
+    fn protect(from: u64, name: u64, entropy: u64, reserved: u64, prompt: u64, flags: u32, to: u64) -> i32 = "CryptProtectData";
+    fn unprotect(from: u64, name: u64, entropy: u64, reserved: u64, prompt: u64, flags: u32, to: u64) -> i32 = "CryptUnprotectData";
+    // Processes.
+    fn my_pid() -> u32 = "GetCurrentProcessId";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_id(h: u64) -> u32 = "GetProcessId";
+    fn exit_code(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn process_times(h: u64, mut born: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn image_name(h: u64, flags: u32, @ptr mut buf: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn package_family(h: u64, mut n: u32, @ptr mut buf: [u16]) -> u32 = "GetPackageFamilyName";
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn first_process(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW";
+    fn next_process(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW";
+    fn sessions_of(server: u64, zero: u32, version: u32, mut list: u64, mut n: u32) -> i32 = "WTSEnumerateProcessesW";
+    fn free_sessions(p: u64) = "WTSFreeMemory";
+    fn session_id(pid: u32, mut session: u32) -> i32 = "ProcessIdToSessionId";
+    fn computer_name(kind: u32, @ptr mut buf: [u16], mut n: u32) -> i32 = "GetComputerNameExW";
+    fn create_process(@ptr app: Option<[u16]>, @ptr line: Option<[u16]>, pa: Option<WinAt>, ta: Option<WinAt>, inherit: i32, flags: u32, @ptr env: Option<[u16]>, @ptr dir: Option<[u16]>, @ptr si: Option<[u8]>, @ptr mut pi: [u8]) -> i32 = "CreateProcessW";
+    fn terminate(h: Option<WinAt>, code: u32) -> i32 = "TerminateProcess";
+    fn wait_one(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    // The registry, this user's part.
+    fn reg_open(root: u64, @ptr key: [u16], options: u32, access: u32, mut out: u64) -> u32 = "RegOpenKeyExW";
+    fn reg_keys(key: u64, i: u32, @ptr mut name: [u16], mut n: u32, reserved: u64, class: u64, class_n: u64, wrote: u64) -> u32 = "RegEnumKeyExW";
+    fn reg_close(key: u64) -> u32 = "RegCloseKey";
+    fn reg_get(root: u64, @ptr key: [u16], @ptr value: [u16], flags: u32, mut kind: u32, @ptr mut data: [u16], mut n: u32) -> u32 = "RegGetValueW";
+    fn reg_set(root: u64, @ptr key: [u16], @ptr value: [u16], kind: u32, @ptr data: [u16], n: u32) -> u32 = "RegSetKeyValueW";
+    fn tell_all(window: u64, message: u32, w: u64, @ptr l: [u16], flags: u32, ms: u32, answer: u64) -> i64 = "SendMessageTimeoutW";
+    // Named pipes.
+    fn create_pipe(@ptr name: [u16], open: u32, mode: u32, most: u32, out_n: u32, in_n: u32, ms: u32, @ptr sa: Option<[u8]>) -> u64 = "CreateNamedPipeW";
+    fn connect_pipe(h: u64, ov: u64) -> i32 = "ConnectNamedPipe";
+    fn client_pid(h: u64, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId";
+    fn server_pid(h: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId";
+    fn create_event(@ptr sa: Option<[u8]>, manual: i32, on: i32, @ptr name: Option<[u16]>) -> u64 = "CreateEventW";
+    fn overlapped_result(h: u64, ov: Option<WinAt>, @ptr mut n: [u8], wait: i32) -> i32 = "GetOverlappedResult";
+    fn cancel_io(h: u64, ov: Option<WinAt>) -> i32 = "CancelIoEx";
+    fn completion_port(h: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort";
+    fn next_completions(port: u64, @ptr mut entries: [u8], n: u32, @ptr mut got: [u8], ms: u32, alert: i32) -> i32 = "GetQueuedCompletionStatusEx";
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2
+const ERROR_ACCESS_DENIED: u32 = 5
+const ERROR_SHARING_VIOLATION: u32 = 32
+const ERROR_INVALID_PARAMETER: u32 = 87
+const BAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// What `GetCurrentProcess` answers.
+const THIS_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+/// The computer's own account (the services that index, back up and scan files).
+const SYSTEM_SID: str = "S-1-5-18"
+const ADMINS_SID: str = "S-1-5-32-544"
+
+/// A buffer C still reads stays alive to where this is called.
+pub fn keep<T>(_v: T) {}
+
+/// An address where std has a pointer; `.None` is NULL.
+@derive(Copy)
+@repr(transparent)
+pub struct WinAt { priv addr: u64 }
+pub fn ptr_of(at: u64) -> Option<WinAt> { if at == 0 { .None } else { .Some(WinAt { addr: at }) } }
+
+/// The `n` lowest bytes of `x` at `at` of a struct built by hand.
+pub fn put(mut b: Vec<u8>, at: u64, x: u64, n: u64) {
+    let left = x
+    for i in 0..n {
+        b[at + i] = (left & 255).to_u8()
+        left = left >> 8
+    }
+}
+
+/// `s` in UTF-16 with its end.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+pub fn from_wide(b: Vec<u16>, n: u64) -> str { std.utf16.utf16_to_utf8_lossy(b.view_of()[0..n]) }
+
+/// The words Rust's `io::Error` prints for Windows' error `code`.
+pub fn win_text(code: u32) -> str needs { Win } {
+    let b: Vec<u16> = Vec.filled(1024, 0)
+    // FROM_SYSTEM | IGNORE_INSERTS
+    let n = Win.format_message(0x1200, 0, code, 0, mut b, 1024, 0)
+    if n == 0 { return "os error $code" }
+    "${std.text.trim(from_wide(b, n.to_u64()))} (os error $code)"
+}
+pub fn win_why(code: u32) -> Failed needs { Win } { Failed { why: win_text(code) } }
+
+/// Zeroed memory at an address that does not move; `Win.local_free` gives it back.
+pub fn win_alloc(n: u64) -> u64 needs { Win } fails { Failed } {
+    let p = Win.local_alloc(0x40, n)
+    if p == 0 { fail Failed { why: "out of memory" } }
+    p
+}
+pub fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Win } {
+    let b: Vec<u8> = Vec.filled(n, 0)
+    if at != 0 && n > 0 { let _ = Win.peek(mut b, at, n) }
+    b
+}
+pub fn poke_u64(at: u64, x: u64) needs { Win } {
+    let b: Vec<u8> = Vec.filled(8, 0)
+    put(mut b, 0, x, 8)
+    let _ = Win.poke(at, b, 8)
+}
+pub fn poke_u32(at: u64, x: u32) needs { Win } {
+    let b: Vec<u8> = Vec.filled(4, 0)
+    put(mut b, 0, x.to_u64(), 4)
+    let _ = Win.poke(at, b, 4)
+}
+pub fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
+/// The UTF-16 text that starts at `at`.
+pub fn wide_at(at: u64) -> str needs { Win } {
+    if at == 0 { return "" }
+    let n = Win.wide_len(at).to_u64()
+    let b = bytes_at(at, n * 2)
+    let w: Vec<u16> = []
+    for i in 0..n { w.push(b[2 * i].to_u16() | (b[2 * i + 1].to_u16() << 8)) }
+    from_wide(w, n)
+}
+
+/// `path` for a call: whole, and in the form that may be longer than 260 characters.
+pub fn wide_path(path: str) -> Vec<u16> needs { Win } fails { Failed } {
+    let from = wide(path)
+    let b: Vec<u16> = Vec.filled(32_768, 0)
+    let n = Win.full_path(from, 32_768, mut b, .None)
+    if n == 0 || n >= 32_768 { fail win_why(Win.last_error()) }
+    let p = from_wide(b, n.to_u64())
+    let long = if p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\") { p.clone() }
+        else if p.starts_with("\\\\") { "\\\\?\\UNC\\${p[2..]}" } else { "\\\\?\\$p" }
+    wide(long)
+}
+
+// ---- this user ----------------------------------------------------------------------------------
+
+/// This process's token, and a block that starts with the address of its user's SID (`TOKEN_USER`).
+priv fn token_user() -> (u64, u64) needs { Win } fails { Failed } {
+    let token: u64 = 0
+    // TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
+    if Win.open_token(THIS_PROCESS, 0x88, mut token) == 0 { fail win_why(Win.last_error()) }
+    let block = Win.local_alloc(0x40, 256)
+    let n: u32 = 0
+    if block == 0 || Win.token_info(token, 1, block, 256, mut n) == 0 {
+        let e = Win.last_error()
+        let _ = Win.close_handle(token)
+        let _ = Win.local_free(block)
+        fail win_why(e)
+    }
+    (token, block)
+}
+
+priv fn sid_text(sid: u64) -> str needs { Win } fails { Failed } {
+    let at: u64 = 0
+    if Win.sid_to_text(sid, mut at) == 0 { fail win_why(Win.last_error()) }
+    let s = wide_at(at)
+    let _ = Win.local_free(at)
+    s
+}
+
+/// This user's SID (`S-1-5-21-...`): the same in an administrator terminal.
+pub fn user_sid() -> str needs { Win } fails { Failed } {
+    let (token, block) = token_user()?
+    let sid = try sid_text(std.bytes.load_u64_le(bytes_at(block, 8), 0))
+    let _ = Win.close_handle(token)
+    let _ = Win.local_free(block)
+    sid?
+}
+
+/// What this process and the ones it starts create belongs to this user from here on. In an
+/// administrator terminal it would belong to the Administrators group. Refused: files there belong
+/// to the group, and the folder still gives this user all.
+priv fn own_what_we_create() needs { Win } {
+    let (token, block) = token_user() catch { _ => return }
+    // TokenOwner takes a TOKEN_OWNER: the address of a SID, as a TOKEN_USER starts.
+    let _ = Win.set_token_info(token, 4, block, 8)
+    let _ = Win.close_handle(token)
+    let _ = Win.local_free(block)
+}
+
+/// Whether this process runs as administrator while this user's programs usually do not.
+pub fn raised() -> bool needs { Win } {
+    let (token, block) = token_user() catch { _ => return false }
+    let n: u32 = 0
+    // TokenElevationType; 2 is TokenElevationTypeFull.
+    let full = Win.token_info(token, 18, block, 4, mut n) != 0 && std.bytes.load_u32_le(bytes_at(block, 4), 0) == 2
+    let _ = Win.close_handle(token)
+    let _ = Win.local_free(block)
+    full
+}
+
+/// The account's home folder, whatever the environment says.
+pub fn win_home() -> Option<str> needs { Win } {
+    let (token, block) = token_user() catch { _ => return .None }
+    let b: Vec<u16> = Vec.filled(32_768, 0)
+    let n: u32 = 32_768
+    let ok = Win.profile_dir(token, mut b, mut n)
+    let _ = Win.close_handle(token)
+    let _ = Win.local_free(block)
+    if ok == 0 { return .None }
+    let end: u64 = 0
+    while end < 32_768 && b[end] != 0 { end += 1 }
+    .Some(from_wide(b, end))
+}
+
+// ---- who may open a file ------------------------------------------------------------------------
+
+/// A descriptor Windows allocated, from its text.
+pub fn descriptor(sddl: str) -> u64 needs { Win } fails { Failed } {
+    let sd: u64 = 0
+    if Win.parse_sddl(wide(sddl), 1, mut sd, 0) == 0 { fail win_why(Win.last_error()) }
+    sd
+}
+/// SECURITY_ATTRIBUTES for a call that creates something.
+pub fn attributes(sd: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(24, 0)
+    put(mut b, 0, 24, 4)
+    put(mut b, 8, sd, 8)
+    b
+}
+/// Full control for this user and the computer's own account, nothing inherited, this user the
+/// owner; what is made inside a `folder` inherits it.
+pub fn private_sddl(me: str, folder: bool) -> str {
+    let i = if folder { "OICI" } else { "" }
+    "O:${me}D:P(A;$i;FA;;;$me)(A;$i;FA;;;SY)"
+}
+
+const READ_CONTROL: u32 = 0x2_0000
+const WRITE_DAC: u32 = 0x4_0000
+const WRITE_OWNER: u32 = 0x8_0000
+
+/// Opens `path` (a file or a folder) for `access` to the object itself; a link is followed unless
+/// `itself`. The error of a path that is not there is `code` 2 or 3.
+priv fn open_acl(path: str, access: u32, itself: bool) -> u64 needs { Win } fails { Failed } {
+    // BACKUP_SEMANTICS, OPEN_REPARSE_POINT
+    let h = Win.create_file(wide_path(path)?, access, 7, .None, 3, if itself { 0x220_0000 } else { 0x200_0000 }, 0)
+    if h == BAD_HANDLE { fail win_why(Win.last_error()) }
+    h
+}
+
+/// Whether the open `h` is a folder, and no link or junction to one.
+priv fn is_folder(h: u64) -> bool needs { Win } fails { Failed } {
+    let b: Vec<u8> = Vec.filled(8, 0)
+    if Win.file_info_ex(h, 9, mut b, 8) == 0 { fail win_why(Win.last_error()) }
+    let (attributes, tag) = (std.bytes.load_u32_le(b, 0), std.bytes.load_u32_le(b, 4))
+    // Only a tag that stands for another name makes a link; OneDrive's do not.
+    (attributes & 0x10) != 0 && !((attributes & 0x400) != 0 && (tag & 0x2000_0000) != 0)
+}
+
+/// Whether `h`, opened with READ_CONTROL, belongs to this user, and gives this user all and nobody
+/// else but the computer's own account anything. A folder must also pass that on to what is made
+/// inside it. With `whole` (a folder asked about for itself) it must take nothing from the folder it
+/// is in, and have the entry `make_private` adds last.
+priv fn only_ours(h: u64, whole: bool) -> bool needs { Win } fails { Failed } {
+    let me = user_sid()?
+    let folder = is_folder(h)?
+    let owner: u64 = 0
+    let acl: u64 = 0
+    let sd: u64 = 0
+    // SE_FILE_OBJECT; OWNER | DACL
+    let e = Win.security_of(h, 1, 5, mut owner, 0, mut acl, 0, mut sd)
+    if e != 0 { fail win_why(e) }
+    let r = try acl_ours(owner, acl, sd, me, folder, whole && folder)
+    let _ = Win.local_free(sd)
+    r?
+}
+priv fn acl_ours(owner: u64, acl: u64, sd: u64, me: str, folder: bool, whole: bool) -> bool needs { Win } fails { Failed } {
+    // No list lets everyone in.
+    if acl == 0 || owner == 0 || sid_text(owner)? != me { return false }
+    let control: u16 = 0
+    let revision: u32 = 0
+    if Win.sd_control(sd, mut control, mut revision) == 0 { fail win_why(Win.last_error()) }
+    // SE_DACL_PROTECTED
+    if whole && (control.to_u32() & 0x1000) == 0 { return false }
+    let mine = false
+    let systems = false
+    let count = std.bytes.load_u32_le(bytes_at(acl, 8), 4) & 0xFFFF
+    for i in 0..count {
+        let ace: u64 = 0
+        if Win.get_ace(acl, i, mut ace) == 0 { fail win_why(Win.last_error()) }
+        let head = bytes_at(ace, 8)
+        // 0 is "allow". Any other kind is not ours.
+        if head[0] != 0 { return false }
+        let mask = std.bytes.load_u32_le(head, 4)
+        let who = sid_text(ace + 8)?
+        if who != me && who != SYSTEM_SID { return false }
+        if who == SYSTEM_SID { systems = true }
+        // OBJECT_INHERIT 1, CONTAINER_INHERIT 2, INHERIT_ONLY 8
+        let flags = head[1] & 11
+        if who == me && (mask & 0x1F_01FF) == 0x1F_01FF && (if folder { flags == 3 } else { (flags & 8) == 0 }) { mine = true }
+    }
+    mine && (systems || !whole)
+}
+
+const NO_LISTS: str = "this disk cannot keep a file private to one user"
+
+/// An error when `h` belongs to an account that is neither this user nor the computer's: what it
+/// holds is not this user's, and an owner can always let itself back in.
+priv fn can_be_ours(h: u64) needs { Win } fails { Failed } {
+    let flags: u32 = 0
+    // FILE_PERSISTENT_ACLS. A disk that will not say counts as keeping lists: what is set is read back.
+    if Win.volume_info(h, 0, 0, 0, 0, mut flags, 0, 0) != 0 && (flags & 8) == 0 { fail Failed { why: NO_LISTS } }
+    let owner = sid_owner(h, 1)?
+    if owner != ADMINS_SID && owner != SYSTEM_SID && owner != user_sid()? {
+        fail Failed { why: "this belongs to another Windows account; move or delete it, then run this again" }
+    }
+}
+
+/// The SID that owns `h`: a file (`kind` 1) or a pipe (6, a kernel object).
+pub fn sid_owner(h: u64, kind: i32) -> str needs { Win } fails { Failed } {
+    let owner: u64 = 0
+    let acl: u64 = 0
+    let sd: u64 = 0
+    let e = Win.security_of(h, kind, 1, mut owner, 0, mut acl, 0, mut sd)
+    if e != 0 { fail win_why(e) }
+    let r = try sid_text(owner)
+    let _ = Win.local_free(sd)
+    if owner == 0 { return "" }
+    r?
+}
+
+/// Gives what `path` names the access list and owner of `sddl`. The list first: it gives this user
+/// the right to take the ownership.
+priv fn set_acl(path: str, itself: bool, sddl: str) needs { Win } fails { Failed } {
+    let sd = descriptor(sddl)?
+    defer Win.local_free(sd)
+    let owner: u64 = 0
+    let acl: u64 = 0
+    let there: i32 = 0
+    let given: i32 = 0
+    if Win.sd_owner(sd, mut owner, mut given) == 0 || Win.sd_dacl(sd, mut there, mut acl, mut given) == 0 { fail win_why(Win.last_error()) }
+    let h = open_acl(path, READ_CONTROL | WRITE_DAC, itself)?
+    // DACL | PROTECTED_DACL
+    let e = Win.set_security(h, 1, 0x8000_0004, 0, 0, acl, 0)
+    let _ = Win.close_handle(h)
+    if e != 0 { fail win_why(e) }
+    let o = open_acl(path, WRITE_OWNER, itself)?
+    let f = Win.set_security(o, 1, 1, owner, 0, 0, 0)
+    let _ = Win.close_handle(o)
+    if f != 0 { fail win_why(f) }
+}
+
+/// Makes what `path` names, not what is inside it, this user's only; whether it is a folder.
+priv fn narrow(path: str, itself: bool) -> bool needs { Win } fails { Failed } {
+    let h = open_acl(path, READ_CONTROL, itself)?
+    defer Win.close_handle(h)
+    let folder = is_folder(h)?
+    if !only_ours(h, false)? {
+        can_be_ours(h)?
+        set_acl(path, itself, private_sddl(user_sid()?, folder))?
+        if !only_ours(h, false)? { fail Failed { why: NO_LISTS } }
+    }
+    folder
+}
+
+/// Makes `path` (a folder or a file) this user's only. A folder that was open to others is closed
+/// first, and then everything inside it is made this user's only too: on Windows a file can be
+/// opened by its path whatever its folder allows. Until all of that worked the folder is not private
+/// (`win_is_private`), and the next call starts over.
+// ponytail: what another account already holds open stays open to it until it lets go.
+pub fn make_private(path: str) needs { Win, std.sys.Fs } fails { Failed } {
+    try {
+        let h = open_acl(path, READ_CONTROL, false)?
+        defer Win.close_handle(h)
+        if !is_folder(h)? {
+            let _ = narrow(path, false)?
+            return
+        }
+        if only_ours(h, true)? { return }
+        can_be_ours(h)?
+        let me = user_sid()?
+        // Without the computer's own account's entry: the mark of a folder not done yet.
+        set_acl(path, false, "O:${me}D:P(A;OICI;FA;;;$me)")?
+        narrow_inside(path)?
+        set_acl(path, false, private_sddl(me, true))?
+        if !only_ours(h, true)? { fail Failed { why: NO_LISTS } }
+    } catch { Failed { why } => fail Failed { why: if why.starts_with(path) { why } else { "$path: $why" } } }
+}
+
+/// `narrow` for everything inside `folder`, following no link. What is removed meanwhile is skipped.
+// ponytail: opens every file once, so a folder with a large checkout in it takes a while, only the
+// first time it is found open to others.
+priv fn narrow_inside(folder: str) needs { Win, std.sys.Fs } fails { Failed } {
+    let all = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, path } => if kind is .NotFound { return } else { fail Failed { why: "$path: ${io_text(kind)}" } } }
+    for e in all {
+        let path = "$folder\\${e.name}"
+        let inner = narrow(path, true) catch {
+            Failed { why } => if (try std.sys.Fs.stat(path)).is_ok() { fail Failed { why: "$path: $why" } } else { continue }
+        }
+        if inner { narrow_inside(path)? }
+    }
+}
+
+/// Whether `path` is this user's only, as `make_private` leaves it.
+pub fn win_is_private(path: str) -> bool needs { Win } {
+    let h = open_acl(path, READ_CONTROL, false) catch { _ => return false }
+    let r = try only_ours(h, true)
+    let _ = Win.close_handle(h)
+    r.unwrap_or(false)
+}
+
+/// Creates `path` (and its parents) for this user only; one that exists is narrowed.
+pub fn win_private_dir(path: str) needs { Win, std.sys.Fs } fails { Failed } {
+    own_what_we_create()
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while at != "" && !is_there(at) {
+        missing.push(at.clone())
+        at = parent_of(at)
+    }
+    let sddl = private_sddl(user_sid()?, true)
+    while (try missing.pop()) is .Ok(d) {
+        let name = wide_path(d)?
+        let sd = descriptor(sddl)?
+        let made = Win.create_directory(name, .Some(attributes(sd)))
+        let e = Win.last_error()
+        let _ = Win.local_free(sd)
+        if made == 0 && !is_dir(d) { fail Failed { why: "$d: ${win_text(e)}" } }
+    }
+    if !is_dir(path) { fail Failed { why: "$path: The directory name is invalid. (os error 267)" } }
+    make_private(path)?
+}
+
+/// Moves `from` over `to`, waiting up to 2 s for another program (an antivirus, an editor, a sync
+/// client) to let go of either.
+pub fn win_rename(from: str, to: str) needs { Win } fails { Failed } {
+    let (a, b) = (wide_path(from)?, wide_path(to)?)
+    for i in 0..41 {
+        // MOVEFILE_REPLACE_EXISTING
+        if Win.move_file(a, b, 1) != 0 { return }
+        let e = Win.last_error()
+        if (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED) || i == 40 { fail win_why(e) }
+        Win.sleep(50)
+    }
+}
+
+/// The volume and index of the file at `path`: another file there has another id. "" when it cannot
+/// be opened.
+pub fn win_file_id(path: str) -> str needs { Win } {
+    if !(std.os.target() is .Windows) { return "" }
+    let h = open_acl(path, 0, false) catch { _ => return "" }
+    let b: Vec<u8> = Vec.filled(52, 0)
+    let ok = Win.file_info(h, mut b)
+    let _ = Win.close_handle(h)
+    if ok == 0 { return "" }
+    "${std.bytes.load_u32_le(b, 28)}-${std.bytes.load_u32_le(b, 44)}-${std.bytes.load_u32_le(b, 48)}"
+}
+
+/// `path` without the `\\?\` that programs and people do not expect.
+pub fn without_verbatim(path: str) -> str {
+    if path.starts_with("\\\\?\\UNC\\") { return "\\\\${path[8..]}" }
+    if path.starts_with("\\\\?\\") && path.len() > 6 && path.byte(5) == ':' { return path[4..].clone() }
+    path.clone()
+}
+
+// ---- secrets ------------------------------------------------------------------------------------
+
+/// What sealed bytes start with: the way they were sealed.
+const SEAL_MARK: str = "LBK1"
+
+/// `from` as one of Windows' two calls answers it; what it put in memory is wiped and freed.
+priv fn dpapi(from: [u8], open: bool) -> Vec<u8> needs { Win } fails { Failed } {
+    let n = from.len()
+    // Two DATA_BLOBs (a size, then an address), and the bytes.
+    let at = win_alloc(32 + n)?
+    defer Win.local_free(at)
+    poke_u32(at, n.to_u32())
+    poke_u64(at + 8, at + 32)
+    let _ = Win.poke(at + 32, from, n)
+    // CRYPTPROTECT_UI_FORBIDDEN
+    let ok = if open { Win.unprotect(at, 0, 0, 0, 0, 1, at + 16) } else { Win.protect(at, 0, 0, 0, 0, 1, at + 16) }
+    let e = Win.last_error()
+    let _ = Win.poke(at + 32, zeros(n), n)
+    if ok == 0 { fail win_why(e) }
+    let out = bytes_at(at + 16, 16)
+    let (size, there) = (std.bytes.load_u32_le(out, 0).to_u64(), std.bytes.load_u64_le(out, 8))
+    let b = bytes_at(there, size)
+    let _ = Win.poke(there, zeros(size), size)
+    let _ = Win.local_free(there)
+    b
+}
+
+/// `b` as it is kept on disk: only this account, on this computer, opens it (`unseal`).
+pub fn seal(b: [u8]) -> Vec<u8> needs { Win } fails { Failed } {
+    let out = std.bytes.of_str(SEAL_MARK)
+    for x in dpapi(b, false)? { out.push(x) }
+    out
+}
+
+/// What `seal` was given. Bytes it did not make are an error, never taken as they are.
+pub fn unseal(b: [u8]) -> Vec<u8> needs { Win } fails { Failed } {
+    try {
+        if b.len() < 4 || !std.bytes.eq(b[0..4], std.bytes.of_str(SEAL_MARK)) { fail Failed { why: "not a sealed key" } }
+        dpapi(b[4..], true)?
+    } catch {
+        Failed { why } => fail Failed { why: "Windows could not open this computer's key. It opens only for the Windows account that made it. Run lightbulb leave, then join again with a new invite. ($why)" },
+    }
+}
+
+// ---- the registry -------------------------------------------------------------------------------
+
+/// The text `value` as it is stored in this user's registry key `key`: its type, and its text with
+/// names like `%USERPROFILE%` left as they are. `None`: there is none.
+pub fn reg_text(key: str, value: str) -> Option<(u32, str)> needs { Win } fails { Failed } {
+    let n: u32 = 1024
+    loop {
+        let b: Vec<u16> = Vec.filled(n.to_u64(), 0)
+        let kind: u32 = 0
+        let len = n * 2
+        // RT_REG_SZ | RT_REG_EXPAND_SZ | NOEXPAND
+        let e = Win.reg_get(HKEY_CURRENT_USER, wide(key), wide(value), 0x1000_0006, mut kind, mut b, mut len)
+        if e == ERROR_FILE_NOT_FOUND { return .None }
+        if e == 234 {
+            n = n * 2
+            continue
+        }
+        if e != 0 { fail win_why(e) }
+        let end = (len / 2).to_u64()
+        while end > 0 && b[end - 1] == 0 { end -= 1 }
+        return .Some((kind, from_wide(b, end)))
+    }
+}
+
+/// The names of the keys in this user's registry key `key`; none when it is not there.
+pub fn reg_names(key: str) -> Vec<str> needs { Win } fails { Failed } {
+    let h: u64 = 0
+    // KEY_READ
+    let e = Win.reg_open(HKEY_CURRENT_USER, wide(key), 0, 0x2_0019, mut h)
+    let out: Vec<str> = []
+    if e == ERROR_FILE_NOT_FOUND { return out }
+    if e != 0 { fail win_why(e) }
+    loop {
+        let b: Vec<u16> = Vec.filled(256, 0)
+        let n: u32 = 256
+        let r = Win.reg_keys(h, out.len().to_u32(), mut b, mut n, 0, 0, 0, 0)
+        if r != 0 {
+            let _ = Win.reg_close(h)
+            // ERROR_NO_MORE_ITEMS
+            if r != 259 { fail win_why(r) }
+            return out
+        }
+        out.push(from_wide(b, n.to_u64()))
+    }
+}
+
+test "a path loses only the form Windows adds" {
+    for x in [("\\\\?\\C:\\a", "C:\\a"), ("\\\\?\\UNC\\h\\s\\x", "\\\\h\\s\\x"), ("C:\\a", "C:\\a"), ("\\\\h\\s", "\\\\h\\s"), ("\\\\?\\Volume{1}\\a", "\\\\?\\Volume{1}\\a")] {
+        assert without_verbatim(x.0) == x.1
+    }
+    assert private_sddl("S-1", true) == "O:S-1D:P(A;OICI;FA;;;S-1)(A;OICI;FA;;;SY)" && private_sddl("S-1", false) == "O:S-1D:P(A;;FA;;;S-1)(A;;FA;;;SY)"
+}
+
+/// Runs only on Windows: `blood test` there.
+test "on Windows a folder made here is only this user's, and a sealed key opens again" {
+    if std.os.target() is .Windows {
+        provide { Cli } {
+            let t = std.test.TempDir.with_prefix("lb")?
+            defer std.test.TempDir.close_quiet(move t)
+            let d = "${t.path()}\\a\\b"
+            win_private_dir(d)?
+            assert win_is_private(d) && !win_is_private("${t.path()}\\none")
+            let open = "${t.path()}\\open"
+            std.sys.Fs.create_dir(open)?
+            write_private("$open\\f", "x")?
+            assert !win_is_private(open)
+            make_private(open)?
+            assert win_is_private(open) && win_is_private("$open\\f") && read_opt("$open\\f") == .Some("x")
+            let s = seal([1, 2, 3])?
+            assert std.bytes.eq(unseal(s)?, [1, 2, 3]) && !std.bytes.eq(s, [1, 2, 3])
+            assert (try unseal([1, 2, 3])).is_err()
+            assert user_sid()?.starts_with("S-1-5-")
+        }
+    }
+}

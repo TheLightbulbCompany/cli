@@ -1,0 +1,303 @@
+/// The socket operations, `docs/socket.md`. Port of `src/daemon/ipc.rs` and the local half of
+/// `src/daemon/net_ops.rs`.
+namespace lightbulb
+
+/// The program that asks, by its process.
+pub struct Caller { pid: Option<u32> }
+
+/// Whether nothing above it is an agent.
+pub fn Caller.is_person(c: Caller, v: Vars) -> bool needs { Os, Win } {
+    let .Some(pid) = c.pid else { return false }
+    for s in ancestors_from(v, pid) {
+        let .Ok(x) = s else { return false }
+        if x.agent { return false }
+    }
+    true
+}
+/// Whether process `p` runs it.
+priv fn Caller.is_under(c: Caller, v: Vars, p: (u32, u64)) -> bool needs { Os, Win } {
+    let .Some(pid) = c.pid else { return false }
+    for s in ancestors_from(v, pid) {
+        let .Ok(x) = s else { return false }
+        if x.p.pid == p.0 && x.p.birth_micros == p.1 { return true }
+    }
+    false
+}
+
+/// The `caller` a request names; refused when it is not one.
+pub fn claimed_of(b: std.json.Value) -> Option<(u32, u64)> fails { Nope } {
+    let c = get(b, "caller")
+    if c.is_null() { return .None }
+    let pid = int_of(c, "pid") ?? fail nope("bad_request")
+    let birth = int_of(c, "birth_micros") ?? fail nope("bad_request")
+    .Some((pid.to_u32(), birth.to_u64()))
+}
+
+priv fn process_of(r: Option<SessionRow>) -> Option<(u32, u64)> {
+    let .Some(s) = r else { return .None }
+    let .Some(pid) = s.pid else { return .None }
+    let .Some(b) = s.birth_micros else { return .None }
+    .Some((pid.to_u32(), b.to_u64()))
+}
+
+/// Whether `who` may read and send as `key`: the session's own agent, the person for theirs.
+pub fn owns(d: Daemon, who: Caller, claimed: Option<(u32, u64)>, key: str) -> bool needs { World } fails { Failed } {
+    if claimed is .Some(c) && !who.is_under(d.v, c) { return false }
+    let .Some(p) = split_once(key, "/") else { return false }
+    if p.0 != d.identity.short { return false }
+    if p.1 == "terminal" || p.1 == SPARK { return who.is_person(d.v) }
+    if valid_name(p.1) { return true }
+    let owner = process_of(d.state.with({ mut s => s.store.session(key)? }))
+    if owner is .None {
+        for s in scan_claude(d.claude_home, d.identity.short) { if s.key == key { owner = .Some((s.pid, s.birth_micros)) } }
+    }
+    let .Some(o) = owner else { return true }
+    !is_alive(o.0, o.1) || who.is_under(d.v, o)
+}
+pub fn must_own(d: Daemon, who: Caller, claimed: Option<(u32, u64)>, key: str) needs { World } fails { Nope, Failed } {
+    if !owns(d, who, claimed, key)? { fail refusal("not_owner") }
+}
+pub fn must_be_person(d: Daemon, who: Caller) needs { Os, Win } fails { Nope } { if !who.is_person(d.v) { fail refusal("not_a_person") } }
+priv fn key_in(b: std.json.Value) -> str fails { Nope } { field(b, "key") ?? fail nope("bad_request") }
+
+/// Every operation but `subscribe` and `inbox`, which need the connection.
+pub fn run_op(d: Daemon, who: Caller, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    match op {
+        "ping" => obj([]),
+        "status" => status_op(d)?,
+        "person" => obj([("person", jb(who.is_person(d.v)))]),
+        "shutdown" => {
+            must_be_person(d, who)?
+            stop(d)
+            obj([])
+        }
+        "register" => if get(b, "session").is_null() { register_app(d, who, b)? } else { register(d, who, b)? },
+        "sessions" => sessions_op(d, b)?,
+        "end" => end_op(d, who, b)?,
+        "send" => send_op(d, who, b)?,
+        "receipt" => receipt_op(d, b)?,
+        "inbox.peek" | "inbox.ack" => peek_or_ack(d, who, op, b)?,
+        "directory" => directory(d, text_of(b, "query"))?,
+        "mark_read" => {
+            let key = key_in(b)?
+            must_own(d, who, .None, key)?
+            d.state.with { mut s => s.store.mark_read_for(key, now())? }
+            poke(d)
+            obj([])
+        }
+        "unread" => {
+            let key = key_in(b)?
+            obj([("unread", jn(d.state.with { mut s => s.store.unread(key, now())? }))])
+        }
+        "assignments.guard" => assignments_guard(d, who, b)?,
+        "sessions.turns" => {
+            must_be_person(d, who)?
+            let on = bool_of(b, "on") ?? fail nope("bad_request")
+            Config.set(d.v, "capture_turns", "$on")?
+            obj([])
+        }
+        "identity.get" => d.state.with { mut s =>
+            let me = d.identity.key
+            obj([("member_key", js(me)), ("member_key_short", js(d.identity.short)), ("name", js(user_name(d.v))), ("computer", js(s.config.computer)),
+                ("person_id", js(s.roster.person_of(me))), ("solo", jb(s.roster.is_solo(me)))])
+        },
+        "reload" => {
+            must_be_person(d, who)?
+            reload(d)?
+            obj([])
+        }
+        "relay.get" => relays_now(d),
+        "relay.set" => relay_op(d, who, b)?,
+        "team.invite" => invite_op(d, who, b)?,
+        "team.invite_cancel" => invite_cancel(d, who, b)?,
+        "team.remove" => remove_op(d, who, b)?,
+        "team.join" => join_op(d, who, b)?,
+        "holds" | "hold.get" | "hold.answer" => holds_op(d, who, op, b)?,
+        "team.get" => team_get(d)?,
+        "team.leave" => {
+            must_be_person(d, who)?
+            leave_team(d)?
+        }
+        _ => if op.starts_with("capture.") || op.starts_with("sessions.") { capture_op(d, who, op, b)? } else if op.starts_with("memory.") { memory_op(d, who, op, b)? } else if op.starts_with("workers.") { workers_op(d, who, op, b)? } else { fail nope("unknown_op") },
+    }
+}
+
+priv fn status_op(d: Daemon) -> std.json.Value needs { World } fails { Failed } {
+    let n = listed_sessions(d)?.len()
+    let (direct, relay) = (direct_count(d), relay_status(d))
+    d.state.with { mut s =>
+        let lan = lan_status(mut s)
+        let p = s.peers
+        let old: Vec<str> = []
+        for o in p.outdated { if s.roster.member(o.0) is .Some(m) { old.push("${m.computer} needs an update (protocol ${o.1}, yours 1)") } }
+        let total = s.roster.members.len().to_i64() - (if s.roster.has(d.identity.key) { 1 } else { 0 })
+        obj([("version", js(VERSION)), ("protocol", jn(1)), ("api", jn(1)), ("member_key_short", js(d.identity.short)),
+            ("team", obj([("id", js(s.roster.team_id)), ("name", js(s.roster.team_name))])), ("sessions", jn(n.to_i64())),
+            ("peers", obj([("online", jn(p.online.len().to_i64())), ("direct", jn(direct)), ("total", jn(total))])),
+            ("relay", js(relay)), ("port", jon(p.port)), ("lan", js(lan)), ("needs_update", jstrs(old)), ("dropped", p.dropped.clone())])
+    }
+}
+
+priv fn sessions_op(d: Daemon, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    if field(b, "handle") is .Some(h) {
+        let at = h.rfind("-") catch { _ => fail nope("bad_request") }
+        if !is_provider(h[..at]) || parse_n(h[at + 1..]) is .None { fail nope("bad_request") }
+        for s in live_sessions(d)? { if s.handle == .Some(h.clone()) { return obj([("sessions", jlist([s.json()]))]) } }
+        fail nope("not_found")
+    }
+    let live = if is_true(b, "headless") { live_sessions(d)? } else { listed_sessions(d)? }
+    let ended: Vec<std.json.Value> = []
+    for r in ended_sessions(d)? {
+        if ended.len() == MAX_ROWS { break }
+        if !live.any({ s => s.key == r.0.key }) { ended.push(ended_json(r.0, r.1)) }
+    }
+    obj([("sessions", jlist([s.json() for s in live])), ("ended", jlist(move ended))])
+}
+
+/// A row for a mailbox with a name, or for the Spark app.
+pub fn name_row(key: str) -> SessionRow needs { std.sys.Clock } {
+    SessionRow { key: key.clone(), provider: "", conversation: .None, pid: .None, birth_micros: .None, cwd: "", title: .None, status: "idle", seen_at: now() }
+}
+
+priv fn register_app(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    if text_of(b, "app") != SPARK { fail nope("bad_request") }
+    must_be_person(d, who)?
+    let key = "${d.identity.short}/$SPARK"
+    d.state.with { mut s => s.store.put_session(name_row(key))? }
+    obj([("key", js(key))])
+}
+
+/// A field that is text or not there.
+priv fn text_or_none(v: std.json.Value, k: str) -> Option<str> fails { Nope } {
+    let x = get(v, k)
+    if !x.is_null() && !x.is_str() { fail nope("bad_request") }
+    field(v, k)
+}
+priv fn clamp(s: Option<str>) -> Option<str> {
+    let c = plain(s ?? "", 256)
+    if c == "" { .None } else { .Some(c) }
+}
+
+/// A hook says what its session is doing now.
+priv fn register(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let r = get(b, "session")
+    let provider = field(r, "provider") ?? fail nope("bad_request")
+    let conversation = field(r, "conversation") ?? fail nope("bad_request")
+    let pid = int_of(r, "pid") ?? fail nope("bad_request")
+    let birth = int_of(r, "birth_micros") ?? fail nope("bad_request")
+    let cwd = field(r, "cwd") ?? fail nope("bad_request")
+    if pid < 0 || pid > 4_294_967_295 || birth < 0 { fail nope("bad_request") }
+    let status = match text_or_none(r, "status")? ?? "idle" {
+        "idle" => "idle",
+        "busy" => "live",
+        "waiting" => "waiting",
+        _ => fail nope("bad_request"),
+    }
+    let waiting_for = text_or_none(r, "waiting_for")?
+    let title = text_or_none(r, "title")?
+    let executable = text_or_none(r, "executable")?
+    let repo = text_or_none(r, "repo")?
+    let branch = text_or_none(r, "branch")?
+    if char_count(waiting_for.clone() ?? "") > 64 || !is_provider(provider) || !is_word(conversation, 128) { fail nope("bad_request") }
+    let claimed = claimed_of(b)?
+    if claimed is .Some(c) && !who.is_under(d.v, c) { fail refusal("not_owner") }
+    let me = claimed ?? (pid.to_u32(), birth.to_u64())
+    let key = session_key(d.identity.short, provider, conversation)
+    let ignored = d.state.with { mut s =>
+        let hidden = folder_hidden(s.off, cwd)
+        let _ = s.store.set_hidden(key, hidden, now())?
+        if hidden { return true }
+        if process_of(s.store.session(key)?) is .Some(o) && is_alive(o.0, o.1) {
+            if o.0 != me.0 || o.1 != me.1 { fail refusal("owned_by_live_process") }
+            if !who.is_under(d.v, o) { fail refusal("not_owner") }
+        }
+        let old = s.store.any_session(key)?
+        let is_worker = if s.store.worker_by_session(key)? is .Some(w) { w.ended_at is .None } else { false }
+        let news = true
+        let new_title = title.clone()
+        let new_status = status.clone()
+        let place = (clamp(repo), clamp(branch))
+        if old is .Some(o) {
+            news = o.ended_at is .Some(_) || o.status != status || o.pid != .Some(pid)
+            if title is .None { new_title = o.title.clone() }
+            if r.get_view("repo") is .None && r.get_view("branch") is .None { place = (o.repo.clone(), o.branch.clone()) }
+            // Its host says how a worker is doing.
+            if is_worker && o.ended_at is .None {
+                new_title = o.title.clone()
+                new_status = o.status.clone()
+            }
+        }
+        s.store.put_session(SessionRow {
+            key: key.clone(), provider: provider.clone(), conversation: .Some(conversation.clone()), pid: .Some(pid), birth_micros: .Some(birth), cwd: cwd.clone(), title: new_title,
+            status: new_status.clone(), seen_at: now(), executable: executable.clone(), repo: place.0.clone(), branch: place.1.clone(),
+            waiting_for: if new_status == "waiting" { waiting_for.clone() } else { .None }, headless: is_true(r, "headless") && !is_worker,
+        })?
+        s.store.mark_read_for(key, now())?
+        if news { s.listing.dirty = true }
+        false
+    }
+    poke_presence(d)
+    if ignored { obj([("key", js(key)), ("ignored", jb(true))]) } else { obj([("key", js(key))]) }
+}
+
+priv fn end_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let key = key_in(b)?
+    let claimed = claimed_of(b)?
+    let reason = field(b, "reason") ?? "process-exited"
+    match reason { "process-exited" | "moved-on" | "job-done" | "session-end" => {}, _ => fail nope("bad_request") }
+    let row = d.state.with { mut s => s.store.session(key)? }
+    let gone = is_true(b, "if_gone") && (if process_of(row) is .Some(p) { !is_alive(p.0, p.1) } else { true })
+    if !gone && !owns(d, who, claimed, key)? { return obj([("ended", jb(false))]) }
+    let title: Option<str> = .None
+    if row is .Some(r) && r.provider == "claude" { title = title_of(d.claude_home, r.cwd, r.conversation.clone() ?? "") }
+    let ended = d.state.with { mut s =>
+        s.listing.dirty = true
+        s.store.end_session(key, now(), reason, title)?
+    }
+    if !ended { fail nope("not_found") }
+    poke_presence(d)
+    obj([("ended", jb(true))])
+}
+
+/// Tells an asker about to stop that its workers still run, once per batch.
+priv fn assignments_guard(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let key = key_in(b)?
+    let claimed = claimed_of(b)?
+    if !d.state.with({ mut s => s.config.network_workers }) { return obj([]) }
+    must_own(d, who, claimed, key)?
+    d.state.with { mut s =>
+        let (open, latest) = s.store.open_assignments(key, now())?
+        if open == 0 || latest <= s.store.stop_guard_at(key)? { return obj([]) }
+        s.store.set_stop_guard_at(key, now())?
+        obj([("block", js("$open assignment(s) still running: call check_inbox(wait_secs=600) to wait for results, or cancel_assignment the ones you no longer need."))])
+    }
+}
+
+/// Reads the settings again.
+pub fn reload(d: Daemon) needs { World } fails { Failed } {
+    let c = Config.load(d.v)?
+    d.state.with { mut s =>
+        s.off = c.folders_off.clone()
+        s.config = c
+    }
+}
+
+priv fn team_get(d: Daemon) -> std.json.Value needs { World } fails { Failed } {
+    let removed = parse_json(read_opt("${d.v.dir}/removed.json") ?? "") ?? jnull()
+    let me = d.identity.key
+    d.state.with { mut s =>
+        let r = s.roster
+        let links: Vec<str> = []
+        for l in r.links { if l.signer == me && l.expires_at > now() { links.push(l.ticket_id.clone()) } }
+        obj([("team_id", js(r.team_id)), ("name", js(r.team_name)), ("members", jlist([with(m.json(), "online", jb(m.key == me || s.peers.online.contains(m.key))) for m in r.members])),
+            ("live_invites", jstrs(links)), ("heads", jstrs(r.heads)), ("removed", removed.clone())])
+    }
+}
+
+/// Signs an entry of this computer's into the roster.
+pub fn write_entry(d: Daemon, mut s: State, kind: str, body: std.json.Value) -> Entry needs { World } fails { Failed } {
+    let e = signed_entry(d.identity, s.roster.heads.clone(), kind, body, now())
+    let _ = s.store.accept(e, now())?
+    install_roster(d, mut s, replay(s.store.entries()?))?
+    e
+}

@@ -1,0 +1,35 @@
+/// Whether this program may use the local network, where iroh looks for the team's other computers
+/// (mDNS). Part of `src/net/mod.rs`.
+namespace lightbulb
+
+/// What macOS says to each multicast of a program without its Local Network permission.
+const LAN_BLOCKED: str = if std.os.target() is .Windows { "net: this program was refused a send to the local network, so computers on it may not find this one. Other routes still work." } else { "net: macOS refuses this program the local network, so computers on it cannot find this one. Allow lightbulb in System Settings > Privacy & Security > Local Network." }
+
+/// "on", "blocked" (macOS refuses) or "no network". An mDNS head with no question: nobody answers it.
+priv fn lan_probe() -> str needs { World } {
+    let to = std.sys.SocketAddr.parse("224.0.0.251:5353") catch { _ => return "on" }
+    let fd = std.sys.Net.socket(.V4, .Datagram) catch { _ => return "on" }
+    let r = try std.sys.Net.send_to(fd, to, "\0\0\0\0\0\0\0\0\0\0\0\0")
+    std.sys.Net.close_quiet(move fd)
+    if std.os.target() is .Windows {
+        // Its firewall drops without a word, and a send may pass with no network: only that is told.
+        let all = (try std.sys.Net.local_addrs()).unwrap_or([])
+        return if all.any({ a => !a.text().starts_with("127.") && !a.text().starts_with("169.254.") && !a.text().starts_with("::1") }) { "on" } else { "no network" }
+    }
+    let .Err(e) = r else { return "on" }
+    if !(e.kind is .Other { code } && code == std.os.EHOSTUNREACH) { return "on" }
+    let all = (try std.sys.Net.local_addrs()).unwrap_or([])
+    if all.any({ a => !a.text().starts_with("127.") && !a.text().starts_with("169.254.") }) { "blocked" } else { "no network" }
+}
+/// Asked again until it is on, so an Allow shows at once.
+pub fn lan_status(mut s: State) -> str needs { World } {
+    if s.peers.lan == "off" || s.peers.lan == "on" { return s.peers.lan.clone() }
+    s.peers.lan = lan_probe()
+    s.peers.lan.clone()
+}
+/// At the start.
+pub fn lan_start(mut s: State) needs { World } {
+    if !s.config.lan { return }
+    s.peers.lan = ""
+    if lan_status(mut s) == "blocked" { log(LAN_BLOCKED) }
+}

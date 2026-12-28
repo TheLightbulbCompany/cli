@@ -6,7 +6,7 @@ mod common;
 
 use common::{
     addr, computer, dialog, err, identity, invite, members, out, peers, person, seed_pair, until,
-    Env, EXE,
+    Env, bin_exe,
 };
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, SecretKey};
@@ -233,7 +233,7 @@ fn link_replaced_on_removal_no_longer_joins() {
     seed_pair(&a, &b);
     a.daemon(false, "", &[dialog("Allow")]);
     let t = invite(&a, "reusable");
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", err(&o));
     // "send this line instead: lightbulb join '<ticket>' --name NAME" -> the ticket.
     let line = out(&o)
@@ -262,7 +262,7 @@ fn join_from_a_multi_member_network_is_refused() {
     let r = join(&b, &t, "bob2");
     refused(&r, "already_in_team");
     assert_eq!(r["team"], "acme");
-    let o = b.detached(&[EXE, "join", &t], "");
+    let o = b.detached(&[bin_exe(), "join", &t], "");
     assert!(!o.status.success());
     assert_eq!(
         err(&o),
@@ -307,7 +307,7 @@ fn bad_link_and_unreachable_texts() {
     );
     let r = join(&b, &t, "bob");
     refused(&r, "unreachable");
-    let o = b.detached(&[EXE, "join", &t, "--name", "bob"], "");
+    let o = b.detached(&[bin_exe(), "join", &t, "--name", "bob"], "");
     assert!(!o.status.success());
     assert_eq!(
         err(&o),
@@ -398,7 +398,7 @@ fn with_no_dialog_an_agent_is_refused_and_told_what_to_do() {
     let (a, b, t) = agent_joiner(&[dialog("")]);
     refused(&agent_join(&b, &t), admission::NEEDS_A_PERSON);
     let o = b
-        .base_cmd(std::process::Command::new(EXE))
+        .base_cmd(std::process::Command::new(bin_exe()))
         .args(["join", &t, "--name", "bob"])
         .output()
         .unwrap();
@@ -591,7 +591,7 @@ async fn an_unprintable_name_is_refused_as_bad_name() {
     }
     // The candidate's own CLI says it in a sentence, before any dial.
     b.daemon(false, "", &[peers(&[&a])]);
-    let o = b.detached(&[EXE, "join", &line, "--name", "car\u{202e}ol"], "");
+    let o = b.detached(&[bin_exe(), "join", &line, "--name", "car\u{202e}ol"], "");
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         err(&o),
@@ -667,7 +667,7 @@ fn an_open_link_join_never_says_asking() {
     a.daemon(false, &computer("mac"), &[]);
     let line = invite_open(&a);
     b.daemon(false, &computer("mbp"), &[peers(&[&a])]);
-    let o = b.detached(&[EXE, "join", &line, "--name", "bob"], "");
+    let o = b.detached(&[bin_exe(), "join", &line, "--name", "bob"], "");
     assert!(o.status.success(), "{}", err(&o));
     assert!(!out(&o).contains("Asking"), "{}", out(&o));
 }
@@ -676,7 +676,7 @@ fn an_open_link_join_never_says_asking() {
 fn joins_with(form: fn(&str) -> String) {
     let (a, b, bare) = pair("Decline", "open");
     assert!(ticket::decode(&bare).is_ok());
-    let o = b.detached(&[EXE, "join", &form(&bare), "--name", "bob"], "");
+    let o = b.detached(&[bin_exe(), "join", &form(&bare), "--name", "bob"], "");
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     converged(&a, &b, 2);
 }
@@ -715,7 +715,7 @@ fn invite_new_ends_every_earlier_invite_open_ones_too() {
 #[test]
 fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
     let (a, b, t) = pair("", "reusable");
-    let o = b.detached(&[EXE, "join", &t, "--name", "bob"], "");
+    let o = b.detached(&[bin_exe(), "join", &t, "--name", "bob"], "");
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o),
@@ -723,9 +723,9 @@ fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
          Your agents here can now see and message the team's agents. Try: lightbulb who --all\n"
     );
     converged(&a, &b, 2);
-    let o = a.detached(&[EXE, "held"], "");
+    let o = a.detached(&[bin_exe(), "held"], "");
     assert_eq!(out(&o), "Nothing is waiting for your answer.\n");
-    let o = a.detached(&[EXE, "approve", "J1"], "");
+    let o = a.detached(&[bin_exe(), "approve", "J1"], "");
     assert!(!o.status.success());
     assert_eq!(err(&o), "No prompt J1.\n");
 }

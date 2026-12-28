@@ -13,7 +13,7 @@ use std::process::Command;
 
 mod common;
 
-use common::{dialog, now_s, peers, person, seed_pair, session, until, Env, EXE};
+use common::{dialog, now_s, peers, person, seed_pair, session, until, Env, bin_exe};
 
 /// The fake harness `name`, as this system starts one: Windows runs no script as a program, so
 /// there it is the `.cmd` beside it.
@@ -421,7 +421,7 @@ fn row_3_allow_starts_a_worker_and_its_reply_is_the_result() {
         json!({"behavior": "allow", "updatedInput": {"command": "rm -rf x"}})
     );
     // The person's table and `show`.
-    let o = p.b.detached(&[EXE, "workers"], "");
+    let o = p.b.detached(&[bin_exe(), "workers"], "");
     let table = common::out(&o);
     let mut rows = table.lines();
     assert_eq!(
@@ -434,7 +434,7 @@ fn row_3_allow_starts_a_worker_and_its_reply_is_the_result() {
         "{table}"
     );
     assert!(row.contains(&w.folder.display().to_string()), "{table}");
-    let o = p.b.detached(&[EXE, "workers", "show", "claude-1"], "");
+    let o = p.b.detached(&[bin_exe(), "workers", "show", "claude-1"], "");
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
@@ -901,11 +901,11 @@ fn row_13_held_lists_both_worker_hold_kinds_and_an_agent_is_refused() {
     assert!(r["key"].is_string(), "{r}");
     p.assign("as1", "first", 300);
     p.wait_state("as1", "held");
-    let o = p.b.detached(&[EXE, "approve", "H1"], "");
+    let o = p.b.detached(&[bin_exe(), "approve", "H1"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     running(&p, 1);
     let held = || {
-        let o = p.b.detached(&[EXE, "held"], "");
+        let o = p.b.detached(&[bin_exe(), "held"], "");
         common::out(&o)
             .lines()
             .map(String::from)
@@ -943,7 +943,7 @@ fn row_13_held_lists_both_worker_hold_kinds_and_an_agent_is_refused() {
     // From an agent's shell, neither is answered.
     for h in ["H2", "H3"] {
         let o =
-            p.b.base_cmd(Command::new(EXE))
+            p.b.base_cmd(Command::new(bin_exe()))
                 .args(["approve", h])
                 .output()
                 .unwrap();
@@ -955,7 +955,7 @@ fn row_13_held_lists_both_worker_hold_kinds_and_an_agent_is_refused() {
         );
     }
     // A person's `approve --always` writes the policy.
-    let o = p.b.detached(&[EXE, "approve", "H3", "--always"], "");
+    let o = p.b.detached(&[bin_exe(), "approve", "H3", "--always"], "");
     assert_eq!(
         common::out(&o),
         "Allowed H3 (always).\n",
@@ -1178,10 +1178,10 @@ fn an_allow_at_the_cap_says_the_asker_was_told_busy() {
     p.assign("as1", "one", 300);
     p.assign("as2", "two", 300);
     p.wait_state("as2", "held");
-    let o = p.b.detached(&[EXE, "approve", "H1"], "");
+    let o = p.b.detached(&[bin_exe(), "approve", "H1"], "");
     assert_eq!(common::out(&o).trim(), "Allowed H1.", "{}", common::err(&o));
     running(&p, 1);
-    let o = p.b.detached(&[EXE, "approve", "H2"], "");
+    let o = p.b.detached(&[bin_exe(), "approve", "H2"], "");
     assert_eq!(
         common::out(&o).trim(),
         "Allowed H2, but this computer is at its workers_max; the asker was told busy.",
@@ -1208,7 +1208,7 @@ fn a_stale_start_hold_starts_nothing_once_network_workers_is_off() {
     p.wait_state("as2", "held");
     lightbulb::config::Config::set(p.b.state.path(), "network_workers", "false").unwrap();
     assert_eq!(p.b.ask(json!({"id": 1, "op": "reload"}))["ok"], true);
-    let o = p.b.detached(&[EXE, "approve", "H1"], "");
+    let o = p.b.detached(&[bin_exe(), "approve", "H1"], "");
     assert_eq!(
         common::out(&o).trim(),
         "Allowed H1, but this computer no longer offers that worker; the asker was told no_worker.",
@@ -1217,7 +1217,7 @@ fn a_stale_start_hold_starts_nothing_once_network_workers_is_off() {
     );
     p.wait_state("as1", "refused");
     assert_eq!(p.a.receipt(&p.asker(), "as1")["reason"], "no_worker");
-    let o = p.b.detached(&[EXE, "held"], "");
+    let o = p.b.detached(&[bin_exe(), "held"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     p.wait_state("as2", "refused");
     assert_eq!(p.a.receipt(&p.asker(), "as2")["reason"], "no_worker");
@@ -1301,7 +1301,7 @@ fn workers_clean_prunes_the_clones_worktree_entry() {
             by: None,
         })
         .unwrap();
-    let o = p.b.detached(&[EXE, "workers", "clean"], "");
+    let o = p.b.detached(&[bin_exe(), "workers", "clean"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     assert!(!dir.exists());
     let list = git(&clone, &["worktree", "list"]);
@@ -1326,7 +1326,7 @@ fn row_10_workers_off_stops_the_worker_and_unlists_the_host() {
     p.assign("as1", "careful", 300);
     p.dialog(1);
     let pid = running(&p, 1)[0].pid.unwrap();
-    let o = p.b.detached(&[EXE, "workers", "off"], "");
+    let o = p.b.detached(&[bin_exe(), "workers", "off"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     until(10, "the worker's process is gone", || gone(pid));
     until(10, "B's row reads stopped", || {
@@ -1348,7 +1348,7 @@ fn row_10_a_start_dialog_up_at_workers_off_is_withdrawn_and_allow_starts_nothing
     p.assign("as1", "maybe", 300);
     p.wait_state("as1", "held");
     let (dlg, ..) = p.dialog(1);
-    let o = p.b.detached(&[EXE, "workers", "off"], "");
+    let o = p.b.detached(&[bin_exe(), "workers", "off"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     until(10, "the dialog is withdrawn", || gone(dlg.parse().unwrap()));
     p.wait_state("as1", "refused");
@@ -1439,7 +1439,7 @@ fn codex_row_3_allow_starts_a_codex_worker_whose_turn_is_the_result() {
     let answer = read.iter().find(|l| l["id"] == 100).unwrap();
     assert_eq!(answer["result"], json!({"decision": "accept"}), "{answer}");
     // `show` names the way back into the thread.
-    let o = p.b.detached(&[EXE, "workers", "show", "codex-1"], "");
+    let o = p.b.detached(&[bin_exe(), "workers", "show", "codex-1"], "");
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
@@ -1646,7 +1646,7 @@ fn acp_row_3_allow(h: &'static str, name: &str, resume: &str) {
     );
     // `show` names the way back into the session.
     let o =
-        p.b.detached(&[EXE, "workers", "show", &format!("{h}-1")], "");
+        p.b.detached(&[bin_exe(), "workers", "show", &format!("{h}-1")], "");
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
@@ -2014,7 +2014,7 @@ fn opencode_row_3_allow_starts_a_worker_whose_turn_is_the_result() {
     );
     assert_eq!(served(&p, "/question/q0/reject").len(), 1);
     // `show` names the way back into the session.
-    let o = p.b.detached(&[EXE, "workers", "show", "opencode-1"], "");
+    let o = p.b.detached(&[bin_exe(), "workers", "show", "opencode-1"], "");
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(

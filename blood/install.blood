@@ -1,0 +1,497 @@
+/// Installing this program: the copy every hook runs, `setup`, `update`, the background service and
+/// `doctor`. Port of the second half of `src/cli.rs` and of the download in `src/embed_model.rs`.
+namespace lightbulb
+
+const RELEASES: str = "https://github.com/TheLightbulbCompany/cli/releases"
+/// This build's release asset; `install.ps1` picks the same one.
+priv fn asset() -> str {
+    if !(std.os.target() is .Windows) { return "lightbulb-macos-arm64.tar.gz" }
+    if std.os.host_cpu() is .Aarch64 { "lightbulb-windows-arm64.zip" } else { "lightbulb-windows-x86_64.zip" }
+}
+/// What a release holds: on Windows the starter too, first, as it is put in place first.
+priv fn programs() -> Vec<str> { if std.os.target() is .Windows { ["lightbulbw.exe", "lightbulb.exe"] } else { ["lightbulb"] } }
+/// The key (Ed25519) that signs the `.sha256` of each Windows release; its private half lives only on the
+/// signing Mac. macOS pins the program's own signature instead.
+const RELEASE_KEY: str = "5f56f67cef035900bfae7bca33e1ee5612dab82fb8d9ae3e317682d09a6a78df"
+const SETUP_VERSION: str = "setup-version"
+const SIGNED_BY: str = "=anchor apple generic and certificate leaf[subject.OU] = \"WZX4U3C22Y\""
+const PATH_LINE: str = "export PATH=\"$$HOME/.local/bin:$$PATH\""
+
+priv fn io_fail(e: std.sys.IoError) -> Failed { Failed { why: io_text(e.kind) } }
+
+/// Runs a program with this one's terminal; its exit code.
+pub fn run_here(program: str, args: Vec<str>) -> u8 needs { World } fails { Failed } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        match child.wait()? { .Code { code } => code, _ => 1 }
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: "$program: ${io_text(kind)}" } }
+}
+
+/// The version `exe --version` says; `None` when it is not this program or does not run. A copy that
+/// hangs is a failure, so that nothing is written over it.
+priv fn installed_version(exe: str) -> Option<str> needs { World } fails { Failed } {
+    let hung = "$exe did not answer --version in 15 s; left as it is. Try again."
+    let o = std.sys.Process.run_status(command(exe, ["--version"], 15_000_000_000)) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail Failed { why: hung } }
+            return .None
+        }
+    }
+    if o.timed_out { fail Failed { why: hung } }
+    if !is_ok(o) { return .None }
+    let w = o.stdout.split_whitespace()
+    if w.len() == 2 && w[0] == "lightbulb" && version_of(w[1]) is .Some(_) { .Some(w[1].clone()) } else { .None }
+}
+/// `v1.2.3` or `1.2.3` as one number that sorts as the version does.
+priv fn version_of(v: str) -> Option<u64> {
+    let p = (if v.starts_with("v") { v[1..].clone() } else { v.clone() }).split(".")
+    if p.len() != 3 { return .None }
+    let n: u64 = 0
+    for x in p {
+        let .Some(i) = parse_n(x) else { return .None }
+        if i > 99_999 { return .None }
+        n = n * 100_000 + i
+    }
+    .Some(n)
+}
+priv fn is_newer(a: str, b: str) -> bool { (version_of(a) ?? 0) > (version_of(b) ?? 0) }
+
+// The command's name.
+
+priv enum ShortLink { Ours, Other, File, Missing }
+/// Who has `~/.local/bin/lightbulb`; on Windows, whether the install folder is on PATH.
+priv fn short_link(v: Vars) -> ShortLink needs { World } {
+    let home = v.home
+    if std.os.target() is .Windows { return if on_user_path(v, parent_of(canonical_exe(home))) { .Ours } else { .Missing } }
+    let path = "$home/.local/bin/lightbulb"
+    if (try std.sys.Fs.read_link(path)).ok() is .Some(t) { return if t == canonical_exe(home) { .Ours } else { .Other } }
+    if (try std.sys.Fs.stat(path)).is_ok() { .File } else { .Missing }
+}
+
+/// Copies `exe` to the place every hook runs it from, and links `~/.local/bin/lightbulb` to it. What
+/// to tell the person about the command.
+priv fn install_alias(v: Vars, exe: str, person: bool) -> str needs { World } fails { Failed } {
+    let canon = canonical_exe(v.home)
+    if std.os.target() is .Windows { return win_install_programs(v, exe, canon)? }
+    try {
+        if exe != canon {
+            let new = std.sys.Fs.read(exe) catch { std.sys.IoError { kind, .. } => fail Failed { why: "$exe: ${io_text(kind)}" } }
+            if (try std.sys.Fs.read(canon)).ok() != .Some(new.clone()) {
+                std.sys.Fs.make_dir_all(parent_of(canon))?
+                // Renamed over the old one: a running copy keeps its file.
+                let _ = remove_file("$canon.tmp")
+                write_mode("$canon.tmp", new, 493)?
+                let _ = chmod("$canon.tmp", 493)
+                std.sys.Fs.rename("$canon.tmp", canon)?
+            }
+        }
+        match short_link(v) {
+            .File => return "~/.local/bin/lightbulb belongs to another program and was left alone; put ~/.lightbulb/connect/bin on your PATH to type lightbulb.",
+            .Ours => {}
+            _ => {
+                let short = "${v.home}/.local/bin/lightbulb"
+                std.sys.Fs.make_dir_all(parent_of(short))?
+                let _ = remove_file("$short.lightbulb-tmp")
+                std.sys.Fs.symlink(canon, "$short.lightbulb-tmp")?
+                std.sys.Fs.rename("$short.lightbulb-tmp", short)?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+        Failed { why } => fail Failed { why },
+    }
+    if (v.get("PATH") ?? "").split(":").any({ d => d == "${v.home}/.local/bin" }) { return "Command: lightbulb" }
+    let profile = match file_name(v.get("SHELL") ?? "") { "zsh" => ".zshrc", "bash" => ".bash_profile", _ => ".profile" }
+    if person && add_to_path("${v.home}/$profile") {
+        return "Command: lightbulb (added ~/.local/bin to your PATH in ~/$profile; open a new terminal, or run $canon now)"
+    }
+    "Command: lightbulb\nAdd this line to ~/$profile, then open a new terminal: $PATH_LINE"
+}
+/// The same on Windows: this program and the starter beside it. There is no link: the folder goes on the
+/// user's PATH, whoever runs it.
+priv fn win_install_programs(v: Vars, exe: str, canon: str) -> str needs { World } fails { Failed } {
+    let (from, bin) = (parent_of(exe), parent_of(canon))
+    for p in programs() { sweep_replaced("$bin\\$p") }
+    if exe != canon {
+        std.sys.Fs.make_dir_all(bin) catch { std.sys.IoError { kind, .. } => fail Failed { why: "$bin: ${io_text(kind)}" } }
+        let swaps: Vec<(str, str)> = []
+        defer { for p in programs() { let _ = remove_file("$bin\\$p.tmp") } }
+        for p in programs() {
+            // `exe` may have another name (a download's).
+            let (src, to) = (if p == "lightbulb.exe" { exe.clone() } else { "$from\\$p" }, "$bin\\$p")
+            let new = std.sys.Fs.read(src) catch { std.sys.IoError { kind, .. } => fail Failed { why: "$src: ${io_text(kind)}" } }
+            if (try std.sys.Fs.read(to)).ok() == .Some(new.clone()) { continue }
+            let tmp = "$to.tmp"
+            swaps.push((tmp.clone(), to))
+            try {
+                let fd = open_mode(tmp, O_TRUNC, 493)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, new)?
+                // On the disk before it has the program's name: a power cut must not leave that name on an
+                // empty file.
+                std.sys.Fs.sync(fd, .Stable)?
+            } catch { std.sys.IoError { kind, .. } => fail Failed { why: "$tmp: ${io_text(kind)}" } }
+        }
+        win_replace(swaps)?
+    }
+    let was = on_user_path(v, bin)
+    add_to_user_path(v, bin) catch { Failed { why } => return "Command: lightbulb\nCould not add $bin to your PATH ($why). Add it yourself, then open a new terminal." }
+    if was || !on_user_path(v, bin) { "Command: lightbulb" } else { "Command: lightbulb (added $bin to your PATH; open a new terminal to use it)" }
+}
+/// Adds the folder to the shell's profile, once; false for a profile that is a link.
+priv fn add_to_path(profile: str) -> bool needs { World } {
+    if (try std.sys.Fs.read_link(profile)).is_ok() { return false }
+    let had = read_opt(profile) ?? ""
+    if had.contains("# Added by Lightbulb") || had.contains(".local/bin") { return true }
+    let sep = if had == "" || had.ends_with("\n") { "" } else { "\n" }
+    (try append_private(profile, "$sep\n# Added by Lightbulb\n$PATH_LINE\n")).is_ok()
+}
+
+priv fn at_terminal(v: Vars) -> bool needs { World } { std.sys.Stdio.is_tty(1) || v.has("LIGHTBULB_CONNECT_DEBUG_TTY") }
+
+/// Installs this program as the copy that runs. True when a newer one there was kept instead.
+priv fn install_running(v: Vars, no_downgrade: bool) -> bool needs { World } fails { Failed } {
+    let canon = canonical_exe(v.home)
+    if no_downgrade && installed_version(canon)? is .Some(is) && is_newer(is, VERSION) {
+        say("Kept the installed lightbulb $is (newer than this $VERSION).")
+        say(install_alias(v, canon, at_terminal(v))?)
+        return true
+    }
+    say(install_alias(v, resolved(self_exe()?), at_terminal(v))?)
+    false
+}
+
+// The background service.
+
+priv fn running_version(v: Vars) -> Option<str> needs { World } {
+    let c = open_conn(v) catch { _ => return .None }
+    defer c.close()
+    let r = c.call("status", obj([])) catch { _ => return .None }
+    field(r, "version")
+}
+
+/// Makes the service that runs be version `want` of `exe`, started at login.
+priv fn ensure_service(v: Vars, exe: str, want: Option<str>) -> u8 needs { World } fails { Failed } {
+    let running = running_version(v)
+    if running is .None || running != want || !job_current(v, exe) {
+        let done = try install_job(v, exe)
+        if done is .Err(e) { warn("Background service: ${e.why}") }
+    } else { job_load(v) }
+    ensure_running_within(v, 15)?
+    let now = running_version(v)
+    if now == want { say("Background service: running."); return 0 }
+    warn("Background service: runs ${now ?? "nothing"}, installed is ${want ?? "unknown"}.")
+    1
+}
+priv fn install_job(v: Vars, exe: str) -> u8 needs { World } fails { Failed } {
+    require_person(v)?
+    if job_install(v, exe)? { 0 } else { 1 }
+}
+
+pub fn cli_service_start(v: Vars) -> u8 needs { World } fails { Failed } {
+    if !(Caller { pid: .Some(my_pid()) }).is_person(v) { fail Failed { why: NOT_A_PERSON } }
+    require_person(v)?
+    let canon = canonical_exe(v.home)
+    let want: Option<str> = if install_running(v, true)? { installed_version(canon)? } else { .Some(VERSION.clone()) }
+    ensure_service(v, canon, want)?
+}
+pub fn cli_daemon_install(v: Vars) -> u8 needs { World } fails { Failed } {
+    let _ = install_running(v, false)?
+    install_job(v, canonical_exe(v.home))?
+}
+pub fn cli_daemon_uninstall(v: Vars) -> u8 needs { World } fails { Failed } {
+    require_person(v)?
+    job_uninstall(v)?
+    stop_daemon(v)?
+    let shown = if v.home != "" && v.dir.starts_with("${v.home}$SEP") { "~${v.dir[v.home.len()..]}" } else { v.dir.clone() }
+    say("Lightbulb is off. Your settings and messages are kept in $shown.")
+    0
+}
+
+// Downloads.
+
+/// Downloads `url` to `path`.
+/// Windows' own `name`, by its full path, else the one on PATH.
+priv fn tool(name: str) -> str needs { World } { if std.os.target() is .Windows { system_program(name) } else { name.clone() } }
+priv fn curl(url: str, path: str, secs: u64) needs { World } fails { Failed } {
+    let o = std.sys.Process.run_status(command(tool("curl"), ["-q", "--connect-timeout", "30", "--max-time", "$secs", "-fsSL", "-o", path.clone(), url.clone()], 0)) catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "curl: ${io_text(kind)}" },
+    }
+    if !is_ok(o) { fail Failed { why: "Could not download $url; nothing changed." } }
+}
+
+/// The newest release's tag: from the page GitHub sends `latest` to, or a test's own file.
+priv fn latest_tag(base: Option<str>) -> str needs { World } fails { Failed } {
+    let url = if base is .Some(b) { "$b/latest" } else { "$RELEASES/latest" }
+    let how = if base is .Some(_) { "-fsSL" } else { "-fsSI" }
+    let o = std.sys.Process.run_status(command(tool("curl"), ["-q", "--connect-timeout", "30", "--max-time", "600", how, url.clone()], 0)) catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "curl: ${io_text(kind)}" },
+    }
+    if !is_ok(o) { fail Failed { why: "Could not download $url; nothing changed." } }
+    if base is .Some(_) { return std.text.trim(o.stdout) }
+    for l in o.stdout.lines() { if split_once(l, ":") is .Some(p) && p.0.lower() == "location" { return file_name(std.text.trim(p.1)) } }
+    fail Failed { why: "Could not learn the latest version; nothing changed." }
+}
+
+/// Downloads, checks and installs a release. False when its checksum does not match.
+priv fn install_release(v: Vars, base: str, tag: str) -> bool needs { World } fails { Failed } {
+    let dir = "${parent_of(canonical_exe(v.home))}/.update-${my_pid()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let sums = "$dir/${asset()}.sha256"
+    curl("$base/${asset()}.sha256", sums, 600)?
+    // Release builds for the Mac are signed by Apple's certificate; the key there is a test's.
+    let own_key: Option<str> = if DEBUG { v.get("LIGHTBULB_RELEASE_KEY") } else { .None }
+    let k = own_key ?? (if std.os.target() is .Windows { RELEASE_KEY.clone() } else { "" })
+    if k != "" {
+        curl("$base/${asset()}.sha256.sig", "$sums.sig", 600)?
+        let key = std.enc.hex_decode_vec(k) catch { _ => [] }
+        let good = key.len() == 32 && std.crypto.ed25519_verify_bytes(array32(key), bytes_of(sums), bytes_of("$sums.sig")) is .Valid
+        if !good { fail Failed { why: "The release is not signed by Lightbulb; nothing changed." } }
+    }
+    curl("$base/${asset()}", "$dir/${asset()}", 600)?
+    let want = (read_opt(sums) ?? "").split_whitespace()
+    if want.is_empty() || std.enc.hex_str(std.crypto.sha256(bytes_of("$dir/${asset()}"))) != want[0].lower() { return false }
+    let tar = command(tool("tar"), ["--no-same-owner", "-xzf", asset()], 0)
+    // Told what to unpack: nothing else in the archive is written.
+    for p in programs() { tar.args.push(p.clone()) }
+    tar.cwd = dir.clone()
+    let new = native("$dir/${file_name(canonical_exe("x"))}")
+    let unpacked = is_ok(std.sys.Process.run_status(tar) catch { _ => fail Failed { why: "tar did not run; nothing changed." } })
+    // Not through a link: `is_file` would follow one.
+    if !unpacked || programs().any({ p => !is_file("$dir/$p") || (try std.sys.Fs.read_link("$dir/$p")).is_ok() }) { fail Failed { why: "The $tag download holds no lightbulb binary; nothing changed." } }
+    // The signature names no version: an old signed archive under a newer tag is refused.
+    if std.os.target() is .Windows {
+        let is = installed_version(new)?
+        if is is .None || version_of(is ?? "") != version_of(tag) { fail Failed { why: "The $tag download holds lightbulb ${is ?? "no version"}; nothing changed." } }
+    } else if !v.has("LIGHTBULB_ALLOW_UNSIGNED") {
+        let ok = is_ok(std.sys.Process.run_status(command("codesign", ["--verify", "--strict", "-R", SIGNED_BY.clone(), new.clone()], 0)) catch { _ => fail Failed { why: "The download is not signed by Lightbulb; nothing changed." } })
+        if !ok { fail Failed { why: "The download is not signed by Lightbulb; nothing changed." } }
+    }
+    let _ = install_alias(v, new, false)?
+    true
+}
+priv fn bytes_of(path: str) -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read(path)).unwrap_or([]) }
+
+pub fn cli_update(v: Vars, version: Option<str>) -> u8 needs { World } fails { Failed } {
+    let own = v.get("LIGHTBULB_RELEASE_BASE")
+    let tag = version ?? latest_tag(own)?
+    let .Some(want) = version_of(tag) else { warn("Not a version: $tag. Use the form v0.2.2."); return 2 }
+    if is_newer("0.2.2", tag) { warn("Versions before 0.2.2 cannot be installed."); return 2 }
+    if version_of(VERSION) == .Some(want) { say("Already on $VERSION."); return 0 }
+    let bare = if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }
+    say("Updating $VERSION → $bare…")
+    if !install_release(v, own ?? "$RELEASES/download/v$bare", "v$bare")? { warn("Checksum mismatch; nothing changed."); return 1 }
+    run_here(canonical_exe(v.home), ["setup"])?
+}
+
+const MODEL_BASE: str = "https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23"
+const MODEL_FILES: [(str, str); 3] = [
+    ("config.json", "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553"),
+    ("tokenizer.json", "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50"),
+    ("model.safetensors", "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2"),
+]
+pub fn model_installed(v: Vars) -> bool needs { std.sys.Fs } { is_file("${v.dir}/model/model.safetensors") }
+
+/// Downloads the memory model into the state folder.
+priv fn install_model(v: Vars) needs { World } fails { Failed } {
+    if model_installed(v) { return }
+    let tmp = "${v.dir}/model.tmp-${my_pid()}"
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    std.sys.Fs.make_dir_all(tmp) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    for f in MODEL_FILES {
+        curl("${v.get("LIGHTBULB_CONNECT_DEBUG_MODEL_URL") ?? MODEL_BASE.clone()}/${f.0}", "$tmp/${f.0}", 120)?
+        if std.enc.hex_str(std.crypto.sha256(bytes_of("$tmp/${f.0}"))) != f.1 { fail Failed { why: "${f.0} did not match its checksum" } }
+    }
+    let _ = try std.sys.Fs.remove_tree("${v.dir}/model")
+    std.sys.Fs.rename(tmp, "${v.dir}/model") catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+// `setup` and `doctor`.
+
+pub fn cli_setup(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
+    let remove = a.has("remove")
+    let server = a.option("server-name") ?? DEFAULT_SERVER.clone()
+    if !valid_server_name(server) { fail Failed { why: "--server-name takes letters, digits, - and _." } }
+    if a.option("executable") is .Some(e) && !remove && !is_there(e) { fail Failed { why: "--executable $e does not exist." } }
+    let refresh = a.has("refresh")
+    let keep = a.has("no-downgrade")
+    let canon = canonical_exe(v.home)
+    if !remove && install_running(v, keep)? {
+        // The newer copy sets itself up.
+        let args: Vec<str> = ["setup"]
+        if a.option("executable") is .Some(e) { args.append_move(["--executable", e.clone()]) }
+        if a.option("server-name") is .Some(s) { args.append_move(["--server-name", s.clone()]) }
+        if a.has("verbose") { args.push("--verbose") }
+        if refresh { args.push("--refresh") }
+        args.push("--no-downgrade")
+        return run_here(canon, args)?
+    }
+    let exe = a.option("executable") ?? canon.clone()
+    if remove {
+        require_person(v)?
+        let _ = remove_file("${v.dir}/$SETUP_VERSION")
+    }
+    let agents = wire_agents(Ctx { home: v.home.clone(), exe: exe.clone(), server, remove, windows: std.os.target() is .Windows })
+    for r in agents {
+        if remove && r.wrote.is_empty() { continue }
+        say(if remove { "${agent_name(r.name)}: removed" } else { r.line() })
+        if a.has("verbose") { for f in r.wrote { say("  wrote $f") } }
+    }
+    if remove { return cli_daemon_uninstall(v)? }
+    v.ready()?
+    let model = false
+    if !keep {
+        if refresh { model = (Config.load(v) catch { _ => Config { computer: "" } }).memory_model } else {
+            model = !a.has("no-model")
+            Config.set(v, "memory_model", "$model") catch { Failed { why } => warn("setup: the model choice was not kept: $why") }
+        }
+    }
+    if model {
+        let got = try install_model(v)
+        if got is .Err(e) { say("Memory model not installed: ${e.why} Memory search is keyword-only.") } else {
+            let bytes: u64 = 0
+            for f in MODEL_FILES { if (try follow("${v.dir}/model/${f.0}")) is .Ok(s) { bytes += s.len } }
+            say("Memory model installed (${bytes / 1_000_000} MB)")
+        }
+    }
+    let _ = try write_mode("${v.dir}/$SETUP_VERSION", VERSION, 420)
+    if refresh {
+        // The service runs this one after an update: its job must not be taken from under it.
+        job_refresh(v, exe)?
+        say("Background service: left running (starts at login).")
+    } else {
+        let want: Option<str> = if exe == canon { .Some(VERSION.clone()) } else { installed_version(exe)? }
+        let code = ensure_service(v, exe, want)?
+        if code != 0 { return code }
+    }
+    let failed = false
+    for r in agents { if r.fix() is .Some(f) { warn(f); failed = true } }
+    if failed { return 1 }
+    say("\n${setup_summary([agent_name(r.name) for r in agents if r.connected()])}")
+    0
+}
+
+/// Whether the automatic update is on.
+pub fn auto_update_on(v: Vars) -> bool needs { World } {
+    (Config.load(v) catch { _ => return false }).auto_update && v.get("LIGHTBULB_NO_AUTO_UPDATE") != .Some("1")
+}
+
+pub fn cli_doctor(v: Vars) -> u8 needs { World } fails { Failed } {
+    let setup = "Run: lightbulb setup"
+    let rows: Vec<(str, str, str)> = [] // name, state, how to fix it
+    let up = false
+    let status = jnull()
+    let relays = jnull()
+    if (try open_conn(v)) is .Ok(c) {
+        if (try c.call("ping", obj([]))) is .Ok(r) && is_true(r, "ok") {
+            up = true
+            status = c.call("status", obj([])) catch { _ => jnull() }
+            relays = c.call("relay.get", obj([])) catch { _ => jnull() }
+        }
+        c.close()
+    }
+    let old = field(status, "version") ?? VERSION.clone()
+    if up && old != VERSION { rows.push(("Background service", "running $old, not $VERSION", setup.clone())) } else if up {
+        rows.push(("Background service", "running", ""))
+    } else {
+        let mismatch = key_mismatch(v.dir) catch { _ => false }
+        rows.push(("Background service", "not running", if mismatch { KEY_MISMATCH.clone() } else { setup.clone() }))
+    }
+    if up && !relays.is_null() {
+        let urls = list_of(relays, "urls")
+        let first = if urls.is_empty() { "" } else { one_cell(urls[0].as_str() ?? "") }
+        rows.push(("Relay", match field(relays, "source") ?? "none" { "default" => "default", "config" => "yours $first", "none" => "none", s => "$s $first" }, ""))
+    }
+    if std.os.target() is .Windows {
+        // Windows seals the key to the account: another account's copy cannot be opened.
+        let file = "${v.dir}/identity.key"
+        if (try std.sys.Fs.read(file)).ok() is .Some(k) {
+            let opened = try unseal(k)
+            rows.push(if opened is .Err(e) { ("Key", "cannot be opened", e.why.clone()) } else { ("Key", "opens", "") })
+        } else { rows.push(if is_there(file) { ("Key", "cannot be read", setup.clone()) } else { ("Key", "not made yet", "") }) }
+        let lan = text_of(status, "lan")
+        if up && lan != "" {
+            let blocked = lan != "off" && lan != "no network" && firewall_blocks(v, canonical_exe(v.home))
+            rows.push(("Local network", if blocked { "limited. $FIREWALL_BLOCKS" } else { lan }, ""))
+        }
+    } else if text_of(status, "lan") == "blocked" { rows.push(("Local network", "blocked by macOS", "Allow lightbulb in System Settings > Privacy & Security > Local Network")) }
+    let job = job_status(v)
+    if !job_installed(v) { rows.push(("Starts at login", "no", setup.clone())) } else if !job.enabled { rows.push(("Starts at login", "no (disabled)", setup.clone())) } else {
+        rows.push(("Starts at login", if job.loaded { "yes" } else { "yes (not loaded now; run lightbulb setup to load it)" }, ""))
+    }
+    if is_there(v.dir) {
+        let ok = is_private(v.dir) && (!is_there(v.sock()) || is_private(v.sock()))
+        rows.push(("State folder", if ok { "private" } else { "readable by others" }, if ok { "" } else if std.os.target() is .Windows { setup.clone() } else { "Run: chmod 700 ${v.dir}" }))
+    }
+    for a in AGENTS {
+        let r = AgentReport { name: a.0.clone(), state: wiring(v.home, a.0, a.1) }
+        rows.push((agent_name(a.0), r.short(), if r.state is .NotInstalled || r.connected() { "" } else { setup.clone() }))
+    }
+    if claude_programs(v.home, v.get("PATH") ?? "").is_empty() { rows.push(("Claude listing", "not found; using session files", "")) }
+    rows.push(match short_link(v) {
+        .Ours => ("Command name", "\"lightbulb\"", ""),
+        .File => ("Command name", "~/.local/bin/lightbulb is another program's; put ~/.lightbulb/connect/bin on your PATH", ""),
+        .Other => ("Command name", "\"lightbulb\" is a link to another program (run setup)", setup),
+        .Missing => ("Command name", "not installed", setup),
+    })
+    rows.push(("Memory model", if model_installed(v) { "installed" } else { "not installed (lightbulb setup downloads it; --no-model keeps it off)" }, ""))
+    rows.push(("Auto-update", if auto_update_on(v) { "on" } else { "off" }, ""))
+    for r in rows { say("${r.0}${std.text.repeat(" ", if r.0.len() < 20 { 20 - r.0.len() } else { 0 })} ${r.1}") }
+    for r in rows { if r.2 != "" { say(r.2); return 1 } }
+    say("All good.")
+    0
+}
+const FIREWALL_BLOCKS: str = "Windows Firewall blocks lightbulb.exe, so teammates on the same network may not be found or connect directly. Other routes still work. An administrator can allow lightbulb.exe in Windows Security."
+
+test "versions sort as numbers" {
+    assert is_newer("0.10.0", "v0.9.9") && !is_newer("0.2.2", "0.2.2") && version_of("1.2") is .None
+}
+
+const LAST_UPDATE: str = "auto-update.last"
+/// Whether the program that runs is the installed one, not a copy inside an app.
+priv fn is_canonical(v: Vars) -> bool needs { World } { !v.has("LIGHTBULB_CONNECT_HOME") && v.home != "" && resolved((try self_exe()).unwrap_or("")) == resolved(canonical_exe(v.home)) }
+
+/// Installs a newer release over the installed program, once each; whether it did.
+priv fn update_self(v: Vars) -> bool needs { World } fails { Failed } {
+    if !is_canonical(v) { return false }
+    let own = v.get("LIGHTBULB_RELEASE_BASE")
+    let tag = latest_tag(own)?
+    if !should_update(VERSION, tag, std.text.trim(read_opt("${v.dir}/$LAST_UPDATE") ?? "")) { return false }
+    let full = if tag.starts_with("v") { tag } else { "v$tag" }
+    if !install_release(v, own ?? "$RELEASES/download/$full", full)? { fail Failed { why: "checksum mismatch; nothing changed" } }
+    log("auto-update: installed $full; restarting")
+    let _ = try write_private("${v.dir}/$LAST_UPDATE", full)
+    true
+}
+/// Strictly newer, and not the one installed last time.
+pub fn should_update(current: str, latest: str, last: str) -> bool {
+    version_of(latest) is .Some(l) && is_newer(latest, current) && version_of(last) != .Some(l)
+}
+
+/// Looks for a newer release ten minutes after the start and then daily; called each minute. An
+/// installed one ends the service, and launchd starts the new program.
+pub fn auto_update(d: Daemon) needs { World } {
+    let (at, due) = (std.sync.wait_clock_ns(), d.update_at.load(.Acquire))
+    if at < due { return }
+    d.update_at.store(at + (if due == 0 { 600 } else { 86_400 }) * 1_000_000_000, .Release)
+    if due == 0 { refresh_setup(d.v); return }
+    // From the file each time: `update --auto off` reaches a running service.
+    if !auto_update_on(d.v) { return }
+    match try update_self(d.v) {
+        .Ok(done) => if done { stop(d) },
+        .Err(e) => log("auto-update: ${e.why}"),
+    }
+}
+/// After an update, the installed program's `setup` runs once, so the hooks follow it. The
+/// marker is written first, so a failing one is not run again at each start.
+priv fn refresh_setup(v: Vars) needs { World } {
+    if !is_canonical(v) { return }
+    let last = std.text.trim(read_opt("${v.dir}/$SETUP_VERSION") ?? return)
+    if last == VERSION || (try write_mode("${v.dir}/$SETUP_VERSION", VERSION, 420)) is .Err(_) { return }
+    let r: Option<std.sys.Output> = try std.sys.Process.run_status(command(canonical_exe(v.home), ["setup", "--refresh"], 0))
+    log(if r is .Some(o) && is_ok(o) { "setup: refreshed for $VERSION" } else { "setup: refresh failed" })
+}
