@@ -117,8 +117,8 @@ priv fn short_host(all: str) -> str {
 test "this test runner has a readable parent" {
     provide { Os, Win } {
         let me = process(my_pid())?
-        assert me.birth_micros > 0 && me.executable.starts_with("/")
+        assert me.birth_micros > 0 && is_absolute(me.executable)
         assert parent(me)?.pid > 0 && is_alive(me.pid, me.birth_micros) && !is_alive(me.pid, 5)
-        assert (passwd_home() ?? "").starts_with("/")
+        assert is_absolute(passwd_home() ?? "")
     }
 }

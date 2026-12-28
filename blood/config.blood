@@ -210,12 +210,12 @@ test "settings are read, checked and set in place" {
         let t = std.test.TempDir.with_prefix("lb")?
         defer std.test.TempDir.close_quiet(move t)
         let v = test_vars(t.path())
-        assert Config.load(v)?.workers_max == 3 && v.expand("~/a") == "/home/u/a"
+        assert Config.load(v)?.workers_max == 3 && v.expand("~/a") == "/home/u${SEP}a"
         write_private("${v.dir}/config.toml", "# mine\nlan = false # no\nfuture = 1\nfolders_off = [\"~/x\"]\n")?
         Config.set(v, "relay", "https://r")?
         Config.set(v, "workers_max", "5")?
         let c = Config.load(v)?
-        assert !c.lan && c.relay == .Some("https://r") && c.workers_max == 5 && c.folders_off[0] == "/home/u/x"
+        assert !c.lan && c.relay == .Some("https://r") && c.workers_max == 5 && c.folders_off[0] == "/home/u${SEP}x"
         assert (read_opt("${v.dir}/config.toml") ?? "").starts_with("# mine\nlan = false # no\n")
         let bad = try Config.set(v, "lan", "maybe")
         assert bad.is_err() && unsettable("lan") is .None && unsettable("x") == .Some("No setting x.")

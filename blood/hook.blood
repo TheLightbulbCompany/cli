@@ -123,9 +123,9 @@ test "a folder whose letters were lost is found when only one fits" {
     provide { Cli } {
         let t = std.test.TempDir.with_prefix("lb-disk")?
         defer std.test.TempDir.close_quiet(move t)
-        let h = std.sys.Fs.resolve(t.path())?
+        let h = real_path(t.path())?
         for n in ["Ольга", "zwölf", "zwalf", "a b"] { std.sys.Fs.make_dir_all("$h/$n/in")? }
-        assert on_disk("$h/?????/in", 1252) == .Some("$h/Ольга/in") && on_disk("$h/zw?lf/in", 1252) == .Some("$h/zwölf/in")
+        assert on_disk("$h/?????/in", 1252) == .Some(native("$h/Ольга/in")) && on_disk("$h/zw?lf/in", 1252) == .Some(native("$h/zwölf/in"))
         assert on_disk("$h/a b", 1252) == .Some("$h/a b") && on_disk("$h/?/in", 932) is .None && on_disk("$h/x?/in", 1252) is .None
         std.sys.Fs.make_dir_all("$h/李雷")?
         assert on_disk("$h/??", 1252) is .None && on_disk("/c:/x", 1252) == .Some("c:/x")

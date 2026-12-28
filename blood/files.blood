@@ -140,10 +140,12 @@ test "private files and folders are only this user's" {
         defer std.test.TempDir.close_quiet(move t)
         let d = "${t.path()}/a/b"
         private_dir(d)?
-        assert mode_of(d) == .Some(448)
+        // Windows has no modes: there the list of who may open it is read.
+        let windows = std.os.target() is .Windows
+        assert is_private(d) && (windows || mode_of(d) == .Some(448))
         write_private("$d/f", "one")?
         append_private("$d/f", "two")?
-        assert mode_of("$d/f") == .Some(384) && read_opt("$d/f") == .Some("onetwo") && read_opt("$d/g") is .None
+        assert is_private("$d/f") && (windows || mode_of("$d/f") == .Some(384)) && read_opt("$d/f") == .Some("onetwo") && read_opt("$d/g") is .None
         assert remove_file("$d/f") && !remove_file("$d/f")
     }
 }

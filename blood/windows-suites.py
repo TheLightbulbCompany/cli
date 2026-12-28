@@ -1,0 +1,89 @@
+"""Runs the repo's Rust suites on Windows twice, against the Rust program and against the Blood one,
+and compares them test by test. Run from the repo's root:
+    python blood/windows-suites.py LOGDIR [suite...]
+Exit 1 when Blood fails a test that Rust passes. A test that failed is run again by itself; the table
+says when that passed. blood/WINDOWS.md has the numbers."""
+import glob, os, re, shutil, subprocess, sys
+
+LIMIT = 900  # seconds a suite
+out = os.path.abspath(sys.argv[1])
+suites = sys.argv[2:] or sorted(os.path.basename(p)[:-3] for p in glob.glob("tests/*.rs"))
+starter = "target/debug/lightbulbw.exe"
+
+
+def sweep():
+    """No suite inherits what an earlier one left running. Only for a machine of its own."""
+    if os.environ.get("CI"):
+        for exe in ("lightbulb.exe", "lightbulbw.exe"):
+            subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True)
+
+
+def run(log, env, suite, *args):
+    with open(log, "w", encoding="utf-8") as f:
+        p = subprocess.Popen(["cargo", "test", "--test", suite, "--", *args], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+        try:
+            p.wait(LIMIT)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            f.write("\nTIMED OUT\n")
+    sweep()
+    text = open(log, encoding="utf-8", errors="replace").read()
+    got = {}
+    for name in re.findall(r"^test (\S+)(?: - should panic)? \.\.\. ", text, re.M):
+        got[name] = "FAILED"  # until its result is found: a run that was cut off has none
+    for name, r in re.findall(r"^test (\S+)(?: - should panic)? \.\.\. .*?(ok|FAILED|ignored)\b[^\n]*$", text, re.M):
+        got[name] = r
+    listed = re.search(r"^failures:\n((?:    \S+\n)+)", text, re.M)
+    for name in listed[1].split() if listed else []:
+        got[name] = "FAILED"
+    if "TIMED OUT" in text or "test result:" not in text:
+        got["(the suite did not finish)"] = "FAILED"
+    return got
+
+
+def program(who):
+    env = dict(os.environ)
+    env.pop("LIGHTBULB_TEST_BIN", None)
+    if who == "blood":
+        env["LIGHTBULB_TEST_BIN"] = os.path.abspath("blood/out/lightbulb.exe")
+        shutil.copyfile("blood/out/lightbulbw.exe", starter)
+    os.makedirs(f"{out}/{who}", exist_ok=True)
+    all_ = {}
+    for s in suites:
+        got = run(f"{out}/{who}/{s}.log", env, s)
+        for name in [n for n, r in got.items() if r == "FAILED" and not n.startswith("(")]:
+            again = run(f"{out}/{who}/{s}.{re.sub(r'[^a-z0-9_]', '-', name)}.again.log", env, s, "--exact", name)
+            if again.get(name) == "ok":
+                got[name] = "alone"
+        all_[s] = got
+        print(who, s, {r: list(got.values()).count(r) for r in ("ok", "alone", "FAILED", "ignored")}, flush=True)
+    return all_
+
+
+rust_starter = open(starter, "rb").read()
+rust = program("rust")
+try:
+    blood = program("blood")
+finally:
+    open(starter, "wb").write(rust_starter)
+
+lines = ["| Suite | Rust | Blood | Blood fails, Rust passes |", "| --- | --- | --- | --- |"]
+worse, sums = [], [0, 0, 0, 0]
+for s in suites:
+    cell = []
+    for i, got in enumerate((rust[s], blood[s])):
+        ran = [r for r in got.values() if r != "ignored"]
+        ok, alone = ran.count("ok") + ran.count("alone"), ran.count("alone")
+        sums[2 * i] += ok
+        sums[2 * i + 1] += len(ran)
+        cell.append(f"{ok}/{len(ran)}" + (f" ({alone} only by itself)" if alone else ""))
+    bad = [n for n, r in blood[s].items() if r == "FAILED" and rust[s].get(n) != "FAILED"]
+    worse += [f"{s}: {n}" for n in bad]
+    lines.append(f"| {s} | {cell[0]} | {cell[1]} | {', '.join(bad)} |")
+lines.append(f"| **Total** | {sums[0]}/{sums[1]} | {sums[2]}/{sums[3]} | {len(worse)} |")
+both = [f"{s}: {n}" for s in suites for n, r in rust[s].items() if r == "FAILED"]
+lines += ["", "Rust fails: " + (", ".join(both) or "none")]
+text = "\n".join(lines) + "\n"
+open(f"{out}/summary.md", "w", encoding="utf-8").write(text)
+print(text)
+sys.exit(1 if worse else 0)

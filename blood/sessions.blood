@@ -308,5 +308,5 @@ test "a transcript tells its title and task" {
     let over = told_in("$text\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"name\":\"TaskUpdate\",\"input\":{\"taskId\":\"1\",\"status\":\"completed\"}}]}}")
     assert over.1 is .None
     assert transcript("/h", "/a b/é", "c") == "/h/.claude/projects/-a-b--/c.jsonl"
-    assert resume("codex", "x", "/it's") == .Some("cd '/it'\\''s' && codex resume x")
+    assert resume("codex", "x", "/it's") == .Some(if std.os.target() is .Windows { "Set-Location -LiteralPath '/it''s'; codex resume x" } else { "cd '/it'\\''s' && codex resume x" })
 }

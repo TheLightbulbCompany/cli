@@ -1,5 +1,6 @@
 name: blood-windows
-# Builds the Blood version on a real Windows machine. Nothing is released.
+# Builds the Blood version on a real Windows machine, and runs the repo's Rust suites there against
+# the Rust program and the Blood one. Nothing is released.
 on:
   push:
     branches: [prasiddha/blood-cli]
@@ -8,23 +9,43 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: pwsh
-        working-directory: blood
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            blood/iroh-shim
+          cache-on-failure: true
       - name: Install Blood
+        shell: pwsh
         run: |
           irm https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
           powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Build
-        run: ./build-windows.ps1
-      - name: Tests
-        run: blood test
+        shell: pwsh
+        run: blood/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: lightbulb-blood-windows
           path: blood/out/*.exe
+      - name: Tests
+        shell: pwsh
+        working-directory: blood
+        run: blood test
+      # Not in PowerShell 7, as in windows.yml.
+      - name: Build the Rust program and its suites
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo test --no-run
+      - name: Rust suites, Rust program then Blood program
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python blood/windows-suites.py "$RUNNER_TEMP/suites"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suite-logs
+          path: ${{ runner.temp }}/suites
