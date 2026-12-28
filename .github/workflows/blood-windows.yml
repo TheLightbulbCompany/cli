@@ -25,6 +25,7 @@ jobs:
           powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Build
+        id: build
         shell: pwsh
         run: blood/build-windows.ps1
       - uses: actions/upload-artifact@v4
@@ -37,26 +38,21 @@ jobs:
         run: blood test
       # Not in PowerShell 7, as in windows.yml.
       - name: Build the Rust program and its suites
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: cargo test --no-run
-      - name: Rust suites, Blood program
-        if: ${{ !cancelled() }}
-        shell: bash
-        timeout-minutes: 60
-        run: python blood/windows-suites.py "$RUNNER_TEMP/suites" blood
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: suite-logs-blood
-          path: ${{ runner.temp }}/suites/blood*
       - name: Rust suites, Rust program
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 40
         run: python blood/windows-suites.py "$RUNNER_TEMP/suites" rust
+      - name: Rust suites, Blood program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 60
+        run: python blood/windows-suites.py "$RUNNER_TEMP/suites" blood
       - name: Compare
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           python blood/windows-suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"

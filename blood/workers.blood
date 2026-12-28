@@ -224,7 +224,7 @@ priv fn end_child(d: Daemon, move c: std.sys.IoChild, ask: bool) needs { World }
         signal_each(below, SIGTERM)
         signal_group(c.pid(), SIGTERM)
     }
-    for _ in 0..(if ask && std.os.target() is .Windows { 0 } else { 50 }) {
+    for _ in 0..(if ask && std.os.target() is .Windows { 0u64 } else { 50 }) {
         let r: Option<Option<std.sys.Exit>> = try c.wait_within(100_000_000)
         if (r is .Some(x) && x is .Some(_)) || d.is_stopping() { break }
     }
