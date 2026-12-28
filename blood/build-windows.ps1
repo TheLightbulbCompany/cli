@@ -12,6 +12,7 @@ function Run([string]$what, [scriptblock]$do) {
 foreach ($t in 'cargo', 'blood') { if (-not (Get-Command $t -ErrorAction SilentlyContinue)) { throw "$t is not on PATH: see WINDOWS.md, step 1, then open a new window." } }
 New-Item -ItemType Directory -Force out, vendor\lib | Out-Null
 
+Run 'Blood packages' { blood pkg fetch }
 $target = Join-Path $PSScriptRoot 'iroh-shim\target'
 Push-Location iroh-shim
 try { Run 'transport library (Rust)' { cargo build --release --locked --target x86_64-pc-windows-msvc --target-dir $target } } finally { Pop-Location }
