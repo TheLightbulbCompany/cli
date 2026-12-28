@@ -40,10 +40,26 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: cargo test --no-run
-      - name: Rust suites, Rust program then Blood program
+      - name: Rust suites, Blood program
         if: ${{ !cancelled() }}
         shell: bash
-        run: python blood/windows-suites.py "$RUNNER_TEMP/suites"
+        timeout-minutes: 60
+        run: python blood/windows-suites.py "$RUNNER_TEMP/suites" blood
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suite-logs-blood
+          path: ${{ runner.temp }}/suites/blood*
+      - name: Rust suites, Rust program
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 40
+        run: python blood/windows-suites.py "$RUNNER_TEMP/suites" rust
+      - name: Compare
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python blood/windows-suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

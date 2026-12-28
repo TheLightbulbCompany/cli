@@ -81,8 +81,9 @@ pub fn read_listing(exes: Vec<str>) -> Option<Vec<Listed>> needs { World } {
 }
 
 priv fn asking(exe: str, within: u64) -> std.sys.Command needs { std.sys.Fs, Win } {
-    let (program, args) = runnable(exe, ["agents", "--json", "--all"])
-    command(program, args, within)
+    let c = command(exe, ["agents", "--json", "--all"], within)
+    runnable(mut c)
+    c
 }
 
 /// A command with no input whose output is kept, stopped after `timeout_ns`.

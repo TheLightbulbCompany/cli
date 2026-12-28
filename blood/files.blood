@@ -105,19 +105,19 @@ pub fn rename_file(from: str, to: str) needs { std.sys.Fs, Win } fails { std.sys
 pub fn remove_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }
 
 /// `path` with links followed and `..` taken out; itself when it is not there.
-pub fn resolved(path: str) -> str needs { std.sys.Fs } { (try real_path(path)).unwrap_or(path.clone()) }
-/// `path` with links followed, which must be there; on Windows without the `\\?\` that programs and people
-/// do not expect.
-pub fn real_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let real = std.sys.Fs.resolve(path)?
-    if std.os.target() is .Windows { without_verbatim(real) } else { real }
+pub fn resolved(path: str) -> str needs { std.sys.Fs, Win } { (try real_path(path)).unwrap_or(path.clone()) }
+/// `path` with links followed, which must be there. On Windows also as the disk spells it, with short names
+/// (`RUNNER~1`) long, and without the `\\?\` that programs and people do not expect.
+pub fn real_path(path: str) -> str needs { std.sys.Fs, Win } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return win_real_path(path) catch { Failed { .. } => fail std.sys.io_of(std.os.ENOENT, path) } }
+    std.sys.Fs.resolve(path)?
 }
 /// What parts a path here.
 pub const SEP: str = if std.os.target() is .Windows { "\\" } else { "/" }
 
 /// The folder with links and `..` resolved: its nearest parent that exists, then the rest as given.
 /// One that exists ends in `/`, as the Rust version writes it.
-pub fn resolved_folder(path: str) -> str needs { std.sys.Fs } {
+pub fn resolved_folder(path: str) -> str needs { std.sys.Fs, Win } {
     let at = path.clone()
     while at != "" {
         if (try real_path(at)).ok() is .Some(real) && is_there(real) {

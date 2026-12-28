@@ -490,6 +490,8 @@ pub fn auto_update(d: Daemon) needs { World } {
 /// marker is written first, so a failing one is not run again at each start.
 priv fn refresh_setup(v: Vars) needs { World } {
     if !is_canonical(v) { return }
+    // What the last update put aside.
+    if std.os.target() is .Windows { for p in programs() { sweep_replaced("${parent_of(canonical_exe(v.home))}\\$p") } }
     let last = std.text.trim(read_opt("${v.dir}/$SETUP_VERSION") ?? return)
     if last == VERSION || (try write_mode("${v.dir}/$SETUP_VERSION", VERSION, 420)) is .Err(_) { return }
     let r: Option<std.sys.Output> = try std.sys.Process.run_status(command(canonical_exe(v.home), ["setup", "--refresh"], 0))

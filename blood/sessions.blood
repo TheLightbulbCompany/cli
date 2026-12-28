@@ -61,10 +61,10 @@ pub fn session_of(v: std.json.Value) -> Option<Session> {
 }
 
 /// The Codex program that serves threads to others, when `exe` is one.
-priv fn codex_daemon(home: str, exe: str) -> Option<str> needs { std.sys.Fs } {
-    let root = std.sys.Fs.resolve("$home/.codex/packages/app-server-daemon/releases") catch { std.sys.IoError { .. } => return .None }
-    let real = std.sys.Fs.resolve(exe) catch { std.sys.IoError { .. } => return .None }
-    if real.starts_with("$root/") && is_file(real) { .Some(real) } else { .None }
+priv fn codex_daemon(home: str, exe: str) -> Option<str> needs { std.sys.Fs, Win } {
+    let root = real_path("$home/.codex/packages/app-server-daemon/releases") catch { std.sys.IoError { .. } => return .None }
+    let real = real_path(exe) catch { std.sys.IoError { .. } => return .None }
+    if real.starts_with("$root$SEP") && is_file(real) { .Some(real) } else { .None }
 }
 
 priv fn from_row(r: SessionRow, home: str) -> Option<Session> needs { std.sys.Fs, Os, Win } {
@@ -101,7 +101,8 @@ pub fn pid_files(home: str, member: str) -> Vec<Filed> needs { std.sys.Fs, Os, W
         // The number belongs to another program now.
         let off = (p.birth_micros / 1000).to_i64() - began
         if off > 10_000 || off < -10_000 { continue }
-        let socket = field(v, "messagingSocketPath").filter({ s => is_there(s) })
+        // Whose socket it is cannot be checked on Windows: mail waits there for the next hook.
+        let socket = field(v, "messagingSocketPath").filter({ s => !(std.os.target() is .Windows) && is_there(s) })
         let status = text_of(v, "status")
         let waiting = status == "waiting"
         out.push(Filed {

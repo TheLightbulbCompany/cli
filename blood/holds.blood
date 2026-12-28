@@ -201,7 +201,7 @@ priv fn dialog_of(d: Daemon, s: State, h: Hold) -> (str, Vec<str>) needs { World
         let harness = agent_name(new_harness(h.m.to_key) ?? "")
         let a = if "AEIOU".contains(take_chars(harness, 1)) && harness != "" { "an" } else { "a" }
         let asker = if s.roster.by_short(member_of(h.from)) is .Some(m) { member_name(m) } else { "the asker" }
-        let dir = "${d.v.expand(s.config.workers_folder)}/${h.m.id}"
+        let dir = "${d.v.expand(s.config.workers_folder)}${SEP}${h.m.id}"
         return ("${label(s.roster, me, h.from, .None)} wants to start $a $harness worker in $dir: \"${preview(h.m.body)}\". Always allow lets $asker's computer start workers here without asking.", ["Decline", "Allow", "Always allow"])
     }
     if worker_of(s.store, h)? is .Some(w) {

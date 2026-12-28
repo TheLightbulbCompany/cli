@@ -332,7 +332,7 @@ priv fn serve(d: Daemon, listener: End, team: std.os.Fd, sock: str) needs { Cli,
     }
     let .Some(sig) = slot.inbox_signal(bell) else { return }
     defer sig.release()
-    let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { .. } => return }
+    let signals = std.sys.Signals.open(if std.os.target() is .Windows { [.Term, .Int, .Quit] } else { [.Term, .Int] }) catch { std.sys.IoError { .. } => return }
     defer std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
     let calling = slot.io(team.borrow(), std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return }
     let sources: Vec<std.sync.WaitSource> = [bell, coming, calling]
@@ -460,8 +460,7 @@ priv fn boot(v: Vars, move config: Config) -> (Identity, State) needs { World } 
     (me, State { store, roster, config, off, latest, peers: Peers { dropped: obj([]) } })
 }
 
-/// Waits for the lock file and writes our process in it, or where `lock_holder` reads it. One started
-/// directly on Windows (`within`) gives up after 3 s.
+/// Waits for the lock file. One started directly on Windows (`within`) gives up after 3 s.
 priv fn take_lock(dir: str, within: bool) -> std.os.Fd needs { World } fails { std.sys.IoError } {
     let fd = open_mode("$dir/daemon.lock", 0, 420)?
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -473,13 +472,16 @@ priv fn take_lock(dir: str, within: bool) -> std.os.Fd needs { World } fails { s
             sleep_ms(100)
         }
     } else { std.sys.Fs.lock(fd, .Exclusive)? }
+    fd
+}
+/// Writes our process in the lock file we hold, or beside it, where `lock_holder` reads it.
+priv fn note_holder(dir: str, lock: std.os.Fd) needs { World } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
         write_mode("$dir/$HOLDER", "${my_pid()}\n", 384)?
-        return fd
+        return
     }
-    std.sys.Fs.truncate(fd, 0)?
-    std.sys.Fs.write_all(fd, "${my_pid()}\n")?
-    fd
+    std.sys.Fs.truncate(lock, 0)?
+    std.sys.Fs.write_all(lock, "${my_pid()}\n")?
 }
 
 /// Holds `daemon.lock` while the service runs, so there is one per state folder.
@@ -487,7 +489,7 @@ pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
     let win = std.os.target() is .Windows
     let was = if win { win_file_id(self_exe()?) } else { "" }
     let lock = take_lock(v.dir, win && v.has(DIRECT)) catch { std.sys.IoError { kind, .. } => {
-        fail Failed { why: if kind is .WouldBlock { "another background service runs" } else { io_text(kind) } }
+        fail Failed { why: if kind is .WouldBlock { "already running: another engine holds this state dir" } else { io_text(kind) } }
     } }
     let exe = (try self_exe()).unwrap_or("")
     if win && win_file_id(exe) != was {
@@ -499,6 +501,7 @@ pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
         return
     }
     defer std.sys.Fs.close_quiet(move lock)
+    note_holder(v.dir, lock) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
     // At once on Windows: it names a pipe that is gone, and anyone may make one of that name by now.
     if win { let _ = remove_file(v.sock()) }
     let config = Config.load(v)?
@@ -514,7 +517,7 @@ pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
         pipes.close()
         fail Failed { why }
     } }
-    defer l.close()
+    defer l.let_go()
     let (identity, state) = move b
     let d = Daemon {
         claude_home: v.some("LIGHTBULB_CONNECT_CLAUDE_HOME") ?? v.home.clone(), v: v.clone(), identity,

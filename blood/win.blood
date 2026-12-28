@@ -26,6 +26,7 @@ pub shareable extern service Win {
     fn file_info_ex(h: u64, class: u32, @ptr mut buf: [u8], n: u32) -> i32 = "GetFileInformationByHandleEx";
     fn volume_info(h: u64, name: u64, name_n: u32, serial: u64, longest: u64, mut flags: u32, fs: u64, fs_n: u32) -> i32 = "GetVolumeInformationByHandleW";
     fn full_path(@ptr path: [u16], n: u32, @ptr mut buf: [u16], @ptr part: Option<[u8]>) -> u32 = "GetFullPathNameW";
+    fn final_path(h: u64, @ptr mut buf: [u16], n: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
     fn long_path(@ptr path: [u16], @ptr mut buf: [u16], n: u32) -> u32 = "GetLongPathNameW";
     fn system_dir(@ptr mut buf: [u16], n: u32) -> u32 = "GetSystemDirectoryW";
     fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
@@ -275,6 +276,17 @@ priv fn open_acl(path: str, access: u32, itself: bool) -> u64 needs { Win } fail
     let h = Win.create_file(wide_path(path)?, access, 7, .None, 3, if itself { 0x220_0000 } else { 0x200_0000 }, 0)
     if h == BAD_HANDLE { fail win_why(Win.last_error()) }
     h
+}
+
+/// Where `path`, which must be there, is on its disk: no links, no short names, letters as they are there.
+pub fn win_real_path(path: str) -> str needs { Win } fails { Failed } {
+    let h = open_acl(path, 0, false)?
+    let b: Vec<u16> = Vec.filled(32_768, 0)
+    let n = Win.final_path(h, mut b, 32_768, 0)
+    let e = Win.last_error()
+    let _ = Win.close_handle(h)
+    if n == 0 || n >= 32_768 { fail win_why(e) }
+    without_verbatim(from_wide(b, n.to_u64()))
 }
 
 /// Whether the open `h` is a folder, and no link or junction to one.

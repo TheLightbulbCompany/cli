@@ -622,7 +622,7 @@ test "setup wires every agent, a second run changes nothing, and removing leaves
     provide { Cli } {
         let t = std.test.TempDir.with_prefix("lb-setup")?
         defer std.test.TempDir.close_quiet(move t)
-        let h = std.sys.Fs.resolve(t.path())?
+        let h = real_path(t.path())?
         for a in AGENTS { std.sys.Fs.make_dir_all("$h/${a.1}")? }
         let codex = "# mine\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"x\" # keep\n"
         let grok = "[permission]\nallow = [\"Bash(ls)\"]\n"

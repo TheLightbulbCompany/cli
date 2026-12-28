@@ -261,7 +261,7 @@ pub fn cli_receipt(v: Vars, rid: str, from: Option<str>, as_json: bool) -> u8 ne
 }
 
 /// How `folders_off` holds a folder: resolved, and lowercase, as macOS ignores case.
-priv fn folder_key(path: str) -> str needs { std.sys.Fs } { without_end(resolved_folder(path), SEP).lower() }
+priv fn folder_key(path: str) -> str needs { std.sys.Fs, Win } { without_end(resolved_folder(path), SEP).lower() }
 
 pub fn cli_folder(v: Vars, path: str, on: bool) -> u8 needs { Cli } fails { Failed } {
     let full = v.expand(path)
@@ -589,7 +589,7 @@ priv fn workers_clean(v: Vars, mut c: Conn) -> u8 needs { World } fails { Failed
     for x in list_of(ask(mut c, "workers.list", obj([]))?, "workers") {
         let dir = text_of(x, "folder")
         let .Some(end) = int_of(x, "ended_at") else { continue }
-        if end > now() - 7 * DAY || !dir.starts_with("$base/") || dir.contains("/..") { continue }
+        if end > now() - 7 * DAY || !native(dir).starts_with("${native(base)}$SEP") || slashed(dir).contains("/..") { continue }
         if (try std.sys.Fs.remove_tree(dir)).is_ok() {
             say("Removed $dir")
             removed = true
@@ -597,7 +597,7 @@ priv fn workers_clean(v: Vars, mut c: Conn) -> u8 needs { World } fails { Failed
     }
     if !removed { say("Nothing to clean."); return 0 }
     for e in std.sys.Fs.list(base) catch { _ => [] } {
-        if is_dir("$base/${e.name}/.git") { let _ = try std.sys.Process.run_status(command("git", ["-C", "$base/${e.name}", "worktree", "prune"], 0)) }
+        if is_dir("$base${SEP}${e.name}/.git") { let _ = try std.sys.Process.run_status(command("git", ["-C", "$base${SEP}${e.name}", "worktree", "prune"], 0)) }
     }
     0
 }

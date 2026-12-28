@@ -238,6 +238,42 @@ test "PATH, programs and shims" {
 /// The length of the command line made for `program` and `args`, in UTF-16 units: the program in quotes,
 /// then each argument, in quotes when it is empty or holds a space or a tab; a `"` is escaped, and so is
 /// each backslash before one or before a closing quote.
+/// What cmd.exe is given to run the batch file `path` with `args`, quoted as Rust's std does; `None`
+/// when it cannot be: cmd.exe ends the line at a line break, and expands a `%` in the file's name. It
+/// looks for a program in the working folder first, which is a repository's content: not here.
+pub fn batch_line(path: str, args: Vec<str>) -> Option<str> {
+    if path.contains("%") || path.contains("\"") || path.ends_with("\\") { return .None }
+    let out = "/e:ON /v:OFF /d /c \"set \"NoDefaultCurrentDirectoryInExePath=1\"&\"$path\""
+    for a in args {
+        if a.contains("\n") || a.contains("\r") { return .None }
+        let quote = a == "" || a.ends_with("\\")
+        for c in a.chars() {
+            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 160
+            if !plain && !"#$$*+-./:?@\\_".contains(std.text.from_scalar(c)) { quote = true }
+        }
+        out.push(if quote { " \"" } else { " " })
+        let slashes = ""
+        for c in a.chars() {
+            // The slashes before a quote double, and so does the quote. A `%` starts no variable's name
+            // after an expansion that gives nothing.
+            if c == '"' { out.push("$slashes\"") }
+            if c == '%' { out.push("%%cd:~,") }
+            if c == '\\' { slashes.push("\\") } else { slashes = "" }
+            out.push(std.text.from_scalar(c))
+        }
+        if quote { out.push("$slashes\"") }
+    }
+    out.push("\"")
+    .Some(out)
+}
+test "a batch file's arguments reach it as they are" {
+    let start = "/e:ON /v:OFF /d /c \"set \"NoDefaultCurrentDirectoryInExePath=1\"&\"C:\\a b\\x.cmd\""
+    for x in [("a-b", " a-b"), ("", " \"\""), ("a b\\", " \"a b\\\\\""), ("say \"hi\"", " \"say \"\"hi\"\"\""), ("a\\\"", " \"a\\\\\"\"\""), ("%PATH%", " \"%%cd:~,%PATH%%cd:~,%\""), ("a&b", " \"a&b\""), ("é李", " é李")] {
+        assert batch_line("C:\\a b\\x.cmd", [x.0.clone()]) == .Some("$start${x.1}\"")
+    }
+    assert batch_line("C:\\x.cmd", ["a\nb"]) is .None && batch_line("C:\\%T%\\x.cmd", []) is .None
+}
+
 pub fn win_line_len(program: str, args: Vec<str>) -> u64 {
     let all = units16(program) + 2
     for a in args {

@@ -30,10 +30,10 @@ const MAX_CODEX: u64 = 65_536
 pub fn push_codex(s: Session, text: str) needs { World } fails { Failed } {
     let exe = s.push_via ?? fail Failed { why: "not a daemon-served thread" }
     if text.len() > MAX_CODEX { fail Failed { why: "message too long for codex queue" } }
-    let (program, args) = runnable(exe, ["queue", "--thread", s.conversation.clone(), "--message", text.clone()])
+    let cmd = command(exe, ["queue", "--thread", s.conversation.clone(), "--message", text.clone()], 10_000_000_000)
+    runnable(mut cmd)
     // The most a command line may hold (`CreateProcessW`: 32,767 with its closing NUL).
-    if std.os.target() is .Windows && win_line_len(program, args) > 32_766 { fail Failed { why: "message too long for codex queue" } }
-    let cmd = command(program, args, 10_000_000_000)
+    if std.os.target() is .Windows && win_line_len(cmd.program, cmd.args) > 32_766 { fail Failed { why: "message too long for codex queue" } }
     let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Failed { why: "codex unavailable" } }
     if o.timed_out { fail Failed { why: "codex queue timed out" } }
     if !is_ok(o) || !was_queued(o.stdout, s.conversation) { fail Failed { why: "codex queue refused" } }

@@ -27,9 +27,9 @@ pub fn secret_in(text: str) -> str fails { Failed } {
     ""
 }
 
-pub fn hidden_folder(v: Vars, folder: str) -> bool needs { std.sys.Fs } {
+pub fn hidden_folder(v: Vars, folder: str) -> bool needs { std.sys.Fs, Win } {
     for h in [v.home.clone(), resolved(v.home)] {
-        if h != "" && folder.starts_with("$h/") { return folder[h.len() + 1..].starts_with(".") }
+        if h != "" && folder.starts_with("$h$SEP") { return folder[h.len() + 1..].starts_with(".") }
     }
     false
 }

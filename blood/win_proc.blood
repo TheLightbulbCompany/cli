@@ -219,25 +219,35 @@ pub fn win_start_apart(exe: str, dir: str, env: Vec<str>) -> u64 needs { Win } f
 }
 pub fn win_ended(h: u64) -> bool needs { Win } { Win.wait_one(h, 0) == 0 }
 
-/// What to start for the program `path`: npm's `.cmd` files are not run (cmd.exe would read the
-/// arguments again), but what is in them is.
-// ponytail: knows npm's shims and a `.ps1` of the same name (Cursor's). Another batch file is refused.
-pub fn runnable(path: str, args: Vec<str>) -> (str, Vec<str>) needs { std.sys.Fs, Win } {
-    if !(std.os.target() is .Windows) || !path.lower().ends_with(".cmd") { return (path.clone(), args.clone()) }
+/// Makes `c` start what its `.cmd` stands for: npm's are not run (cmd.exe would read the arguments
+/// again), but what is in them is, and so is a `.ps1` of the same name (Cursor's). Any other goes
+/// through cmd.exe; one whose arguments cmd.exe cannot take is left as it is, which std refuses.
+pub fn runnable(mut c: std.sys.Command) needs { std.sys.Fs, Win } {
+    if !(std.os.target() is .Windows) || !c.program.lower().ends_with(".cmd") { return }
+    let path = c.program.clone()
     let dir = parent_of(path)
     let to = npm_target(read_opt(path) ?? "", dir)
-    let all: Vec<str> = []
-    if to.lower().ends_with(".exe") { return (to, args.clone()) }
-    if to != "" {
-        all.push(to)
-        all.append_cloned(args)
-        return (if is_file("$dir\\node.exe") { "$dir\\node.exe" } else { "node.exe" }, all)
+    if to.lower().ends_with(".exe") {
+        c.program = to
+        return
     }
     let ps = "${path[0..path.len() - 4]}.ps1"
-    if !is_file(ps) { return (path.clone(), args.clone()) }
-    all = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps]
-    all.append_cloned(args)
-    (powershell_exe(), all)
+    let all: Vec<str> = []
+    if to != "" {
+        c.program = if is_file("$dir\\node.exe") { "$dir\\node.exe" } else { "node.exe" }
+        all.push(to)
+    } else if is_file(ps) {
+        c.program = powershell_exe()
+        all = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps]
+    } else {
+        if batch_line(path, c.args) is .Some(line) {
+            c.program = system_program("cmd")
+            c.raw_win_args = .Some(line)
+        }
+        return
+    }
+    all.append_cloned(c.args)
+    c.args = all
 }
 
 /// Windows' own folder of programs, as Windows says it.

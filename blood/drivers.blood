@@ -158,16 +158,16 @@ const OPENCODE_BYPASS: str = "this computer's OpenCode can run without approvals
 pub fn Harness.refuses(h: Harness, folder: str) -> Option<str> needs { World } {
     match h.harness {
         "cursor" => {
-            if cursor_allows("$folder/.cursor/cli.json", true) { return .Some("$CURSOR_FOLDER: $folder/.cursor/cli.json") }
-            for f in ["hooks.json", "mcp.json"] { if !is_absent("$folder/.cursor/$f") { return .Some("$CURSOR_FOLDER: $folder/.cursor/$f") } }
+            if cursor_allows("$folder${SEP}.cursor/cli.json", true) { return .Some("$CURSOR_FOLDER: $folder${SEP}.cursor/cli.json") }
+            for f in ["hooks.json", "mcp.json"] { if !is_absent("$folder${SEP}.cursor/$f") { return .Some("$CURSOR_FOLDER: $folder${SEP}.cursor/$f") } }
             .None
         }
         "grok" => if grok_config(folder, true) is .Some(p) { .Some("$GROK_FOLDER: $p") } else { .None },
         "opencode" => {
             for f in ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"] {
-                if opencode_file_allows("$folder/$f") { return .Some("$OPENCODE_BYPASS: $folder/$f") }
+                if opencode_file_allows("$folder${SEP}$f") { return .Some("$OPENCODE_BYPASS: $folder${SEP}$f") }
             }
-            if ["plugin", "plugins"].any({ p => any_file("$folder/.opencode/$p", 0, false) }) { return .Some("$OPENCODE_BYPASS: $folder/.opencode") }
+            if ["plugin", "plugins"].any({ p => any_file("$folder${SEP}.opencode/$p", 0, false) }) { return .Some("$OPENCODE_BYPASS: $folder${SEP}.opencode") }
             .None
         }
         _ => .None,
@@ -237,9 +237,9 @@ priv fn cursor_allows(path: str, any: bool) -> bool needs { World } {
 
 /// The config under `home` that lets Grok skip its prompts, if any.
 priv fn grok_config(home: str, any: bool) -> Option<str> needs { World } {
-    if grok_toml_allows("$home/.grok/config.toml", any) { return .Some("$home/.grok/config.toml") }
+    if grok_toml_allows("$home${SEP}.grok/config.toml", any) { return .Some("$home${SEP}.grok/config.toml") }
     for f in [".grok/settings.json", ".claude/settings.json", ".claude/settings.local.json"] {
-        if grok_settings_allow("$home/$f", any) { return .Some("$home/$f") }
+        if grok_settings_allow("$home${SEP}$f", any) { return .Some("$home${SEP}$f") }
     }
     .None
 }
@@ -353,10 +353,11 @@ pub fn Harness.spawn(h: Harness, v: Vars, folder: str, conversation: str, errors
     let env: Vec<str> = ["PATH=${std.text.join(dirs, if win { ";" } else { ":" })}"]
     for e in v.all.entries() { if e.0 != "PATH" && !h.env.any({ x => x.0 == e.0 }) { env.push("${e.0}=${e.1}") } }
     for e in h.env { if e.1 is .Some(x) { env.push("${e.0}=$x") } }
-    let (program, line) = runnable(h.program, args)
+    let cmd = std.sys.Command { program: h.program.clone(), args, cwd: folder.clone(), env: .Some(env), stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    runnable(mut cmd)
     try {
         append_private(errors, "")?
-        std.sys.spawn_io(std.sys.Command { program, args: line, cwd: folder.clone(), env: .Some(env), stdout: .Capture, stderr: .Null, timeout_ns: 0 },
+        std.sys.spawn_io(cmd,
             std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: errors.clone(), append: true }, own_group: true, reset_sigpipe: true })?
     } catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
 }

@@ -95,7 +95,7 @@ pub fn start_worker(d: Daemon, id: str) -> Option<str> needs { World } fails { F
             return Result<Launch, str>.Err(why)
         }
         let base = d.v.expand(s.config.workers_folder)
-        let w = Worker { id: 0, assignment: id.clone(), session: session_key(d.identity.short, provider, conversation), provider: provider.clone(), folder: "$base/$id", pid: .None, started_at: at, ended_at: .None, state: "starting", by: .None }
+        let w = Worker { id: 0, assignment: id.clone(), session: session_key(d.identity.short, provider, conversation), provider: provider.clone(), folder: "$base${SEP}$id", pid: .None, started_at: at, ended_at: .None, state: "starting", by: .None }
         let row = s.store.insert_worker(w)?
         let asker = if s.roster.by_short(member_of(a.from_key)) is .Some(m) { member_name(m) } else { "a teammate" }
         Result<Launch, str>.Ok(Launch { w: Worker { id: row, ..w }, a: a.clone(), label: from.clone(), base, asker, conversation: conversation.clone() })
@@ -126,14 +126,14 @@ priv fn uuid_v4() -> str needs { std.sys.Random } fails { Failed } {
 /// The worker's folder, new and private: a worktree of the clone its repo names, else empty.
 /// Whether a repo was named and no worktree could be made. No fetch.
 priv fn workspace(base: str, id: str, meta: std.json.Value) -> bool needs { World } fails { Failed } {
-    let dir = "$base/$id"
+    let dir = "$base${SEP}$id"
     let made = false
     let repo = text_of(meta, "repo")
     try {
         if !is_there(base) { private_dir(base)? }
         if is_there(dir) { fail Failed { why: "folder exists" } }
         // One plain name: never a path out of `base`.
-        if is_word(repo, 256) && !repo.starts_with(".") && is_there("$base/$repo/.git") {
+        if is_word(repo, 256) && !repo.starts_with(".") && is_there("$base${SEP}$repo/.git") {
             let own = "lb/$id"
             let branch = text_of(meta, "branch")
             made = if branch == "" { worktree(base, repo, own, dir, []) } else { worktree(base, repo, branch, dir, []) || worktree(base, repo, own, dir, [branch]) }
@@ -148,7 +148,7 @@ priv fn workspace(base: str, id: str, meta: std.json.Value) -> bool needs { Worl
     repo != "" && !made
 }
 priv fn worktree(base: str, repo: str, branch: str, dir: str, from: Vec<str>) -> bool needs { World } {
-    let args: Vec<str> = ["-C", "$base/$repo", "worktree", "add", "-q", "-b", branch.clone(), dir.clone()]
+    let args: Vec<str> = ["-C", "$base${SEP}$repo", "worktree", "add", "-q", "-b", branch.clone(), dir.clone()]
     args.append_cloned(from)
     let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("git", args, 0))
     o is .Some(x) && is_ok(x)
@@ -165,7 +165,7 @@ pub fn run_worker(d: Daemon, l: Launch) needs { World } {
     let started = try {
         bare = workspace(l.base, l.a.id, l.a.meta)?
         if harness.refuses(w.folder) is .Some(why) { fail Failed { why } }
-        harness.spawn(d.v, w.folder, l.conversation, "${l.base}/${l.a.id}.log")?
+        harness.spawn(d.v, w.folder, l.conversation, "${l.base}${SEP}${l.a.id}.log")?
     }
     let child = match move started {
         .Ok(c) => move c,
@@ -402,7 +402,7 @@ priv fn descendants(root: u32) -> Vec<i32> needs { World } {
 // ponytail: misses a tool that changed folder, and finds a person's shell there: hence only SIGTERM.
 priv fn running_in(folder: str) -> Vec<i32> needs { World } {
     if std.os.target() is .Windows { return [] }
-    let real = (try std.sys.Fs.resolve(folder)).unwrap_or("")
+    let real = (try real_path(folder)).unwrap_or("")
     if real == "" { return [] }
     let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fpn", "+d", real.clone()], 30_000_000_000))
     let .Some(out) = o else { return [] }

@@ -206,6 +206,10 @@ pub fn End.close(move c: End) needs { World } {
 
 // ---- the service --------------------------------------------------------------------------------
 
+/// Closes what the service listened on. A pipe is not this one's any more: it went to `pipe_pump`, which
+/// gave it to the first client.
+pub fn End.let_go(move c: End) needs { World } { match move c { .Sock(fd) => std.os.close_quiet(move fd), .Pipe(_) => {} } }
+
 /// Makes the pipe and writes its name and proof in the file `sock`, where nothing may be yet. Answers
 /// the instance the first client gets.
 pub fn pipes_open(p: Pipes, sock: str) -> u64 needs { World } fails { Failed } {

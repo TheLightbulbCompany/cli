@@ -1,13 +1,15 @@
-"""Runs the repo's Rust suites on Windows twice, against the Rust program and against the Blood one,
-and compares them test by test. Run from the repo's root:
-    python blood/windows-suites.py LOGDIR [suite...]
-Exit 1 when Blood fails a test that Rust passes. A test that failed is run again by itself; the table
-says when that passed. blood/WINDOWS.md has the numbers."""
-import glob, os, re, shutil, subprocess, sys
+"""Runs the repo's Rust suites on Windows against the Rust program and against the Blood one, and
+compares them test by test. Run from the repo's root:
+    python blood/windows-suites.py LOGDIR rust|blood [suite...]
+    python blood/windows-suites.py LOGDIR compare
+`compare` exits 1 when Blood fails a test that Rust passes. A test that failed is run again by itself;
+the table says when that passed. blood/WINDOWS.md has the numbers."""
+import glob, json, os, re, shutil, subprocess, sys
 
-LIMIT = 900  # seconds a suite
+LIMIT = 600  # seconds a suite
 out = os.path.abspath(sys.argv[1])
-suites = sys.argv[2:] or sorted(os.path.basename(p)[:-3] for p in glob.glob("tests/*.rs"))
+what = sys.argv[2]
+suites = sys.argv[3:] or sorted(os.path.basename(p)[:-3] for p in glob.glob("tests/*.rs"))
 starter = "target/debug/lightbulbw.exe"
 
 
@@ -60,13 +62,17 @@ def program(who):
     return all_
 
 
-rust_starter = open(starter, "rb").read()
-rust = program("rust")
-try:
-    blood = program("blood")
-finally:
-    open(starter, "wb").write(rust_starter)
+if what != "compare":
+    rust_starter = open(starter, "rb").read()
+    try:
+        got = program(what)
+    finally:
+        open(starter, "wb").write(rust_starter)
+    json.dump(got, open(f"{out}/{what}.json", "w"), indent=1)
+    sys.exit(0)
 
+rust, blood = (json.load(open(f"{out}/{who}.json")) for who in ("rust", "blood"))
+suites = [s for s in suites if s in rust and s in blood]
 lines = ["| Suite | Rust | Blood | Blood fails, Rust passes |", "| --- | --- | --- | --- |"]
 worse, sums = [], [0, 0, 0, 0]
 for s in suites:
