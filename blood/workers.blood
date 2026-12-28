@@ -214,7 +214,8 @@ priv fn register_worker(d: Daemon, l: Launch, pid: u32, program: str) -> bool ne
     }
 }
 
-/// Lets a harness end after its talk: its input closes, it has 5 s, and then its whole group goes.
+/// Lets a harness end after its talk: its input closes, it has 5 s, and then its whole group goes. One
+/// that heeds only a signal (`ask`) goes at once on Windows, which has none.
 priv fn end_child(d: Daemon, move c: std.sys.IoChild, ask: bool) needs { World } {
     let below: Vec<i32> = []
     c.close_stdin()
@@ -223,7 +224,7 @@ priv fn end_child(d: Daemon, move c: std.sys.IoChild, ask: bool) needs { World }
         signal_each(below, SIGTERM)
         signal_group(c.pid(), SIGTERM)
     }
-    for _ in 0..50 {
+    for _ in 0..(if ask && std.os.target() is .Windows { 0 } else { 50 }) {
         let r: Option<Option<std.sys.Exit>> = try c.wait_within(100_000_000)
         if (r is .Some(x) && x is .Some(_)) || d.is_stopping() { break }
     }
@@ -433,6 +434,8 @@ pub fn end_tree(d: Daemon, pid: u32, below: Vec<i32>) needs { World } {
         if d.is_stopping() { return }
         sleep_ms(100)
     }
+    // Windows gives an id to another program at once; ours keeps its own as long as it is in the crew.
+    if std.os.target() is .Windows && !d.crew.with({ mut c => c.running.any({ r => r.pid == pid }) }) { return }
     signal_each(below, SIGKILL)
     signal_group(pid, SIGKILL)
 }

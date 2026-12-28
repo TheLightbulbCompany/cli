@@ -372,7 +372,7 @@ priv fn Talk.next(mut k: Talk, d: Daemon, mut c: std.sys.IoChild, until: Option<
         if k.rx.len() > MAX_LINE { return .Broke("the worker's harness wrote a line over 1 MiB") }
         if k.ended || d.is_stopping() { return .Ended }
         // Windows has no signal that asks: its input ends, and 5 s later it is ended with its job.
-        if std.os.target() is .Windows && d.crew.with({ mut c => c.running.any({ r => r.id == k.w.id && r.stop is .Some(_) }) }) {
+        if std.os.target() is .Windows && k.told(d) {
             if k.give_up is .Some(at) { if std.sync.wait_clock_ns() > at { return .Ended } } else {
                 k.give_up = .Some(std.sync.wait_clock_ns() + 5_000_000_000)
                 c.close_stdin()
@@ -386,6 +386,8 @@ priv fn Talk.next(mut k: Talk, d: Daemon, mut c: std.sys.IoChild, until: Option<
         if n == 0 { k.ended = true }
     }
 }
+/// Whether the worker was told to stop.
+priv fn Talk.told(k: Talk, d: Daemon) -> bool { d.crew.with({ mut c => c.running.any({ r => r.id == k.w.id && r.stop is .Some(_) }) }) }
 /// The next whole line already read, or the rest at the end.
 priv fn Talk.line(mut k: Talk) -> Option<str> {
     let at = std.bytes.find_byte_opt(k.rx.view_of(), '\n')
@@ -898,7 +900,8 @@ priv fn opencode_talk(d: Daemon, h: Harness, mut c: std.sys.IoChild, mut k: Talk
     let s = Heeding { session: session.clone(), ours: [session.clone()] }
     let data = ""
     loop {
-        if d.is_stopping() { return failed_with(s.last) }
+        // Windows has no signal that asks, and the server heeds no closed input: the turn ends here, and it with `end_child`.
+        if d.is_stopping() || (std.os.target() is .Windows && k.told(d)) { return failed_with(s.last) }
         while k.next_answer(d) is .Some(a) {
             let body = if a.1 { obj([("reply", js("once"))]) } else { obj([("reply", js("reject")), ("message", js(a.2))]) }
             let r: Option<(i64, std.json.Value)> = try h.request("POST", "/permission/${text_of(a.0, "id")}/reply", body.encode(), 10_000)
