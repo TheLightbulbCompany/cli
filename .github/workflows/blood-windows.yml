@@ -19,7 +19,7 @@ jobs:
         run: |
           irm https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
           powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25
-          "$env:USERPROFILE\.blood\bin" >> $env:GITHUB_PATH
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Build
         run: ./build-windows.ps1
       - name: Tests
