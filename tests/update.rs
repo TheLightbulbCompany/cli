@@ -316,7 +316,7 @@ fn an_update_replaces_a_running_program() {
     }
     // Windows keeps the old ones aside while they run; they go at the next start after that.
     #[cfg(windows)]
-    for p in programs() {
+    for p in &programs() {
         let old = bin.join(format!("{p}.old-1"));
         os::proc::sweep_replaced(&bin.join(p));
         assert!(old.exists(), "{p} still runs");
@@ -328,7 +328,7 @@ fn an_update_replaces_a_running_program() {
     let mut left = vec![];
     // Windows can hold a program's file for a moment after it ended; a real start sweeps again.
     for _ in 0..50 {
-        for p in programs() {
+        for p in &programs() {
             os::proc::sweep_replaced(&bin.join(p));
         }
         // Only those kept aside: the compiler leaves its own files beside a stand-in program.

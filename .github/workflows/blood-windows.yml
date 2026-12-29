@@ -43,12 +43,13 @@ jobs:
       - name: Tests
         shell: pwsh
         working-directory: blood
-        run: blood test
+        timeout-minutes: 25
+        run: blood test --timeout 120
       # Not in PowerShell 7, as in windows.yml.
       - name: Build the Rust program and its suites
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
-        run: cargo test --no-run
+        run: cargo test --no-run --keep-going
       - name: Rust suites, Rust program
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
