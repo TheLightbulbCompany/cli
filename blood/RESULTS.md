@@ -43,6 +43,27 @@ own transport and the bridge the tests needed for it are gone.
   repeated JSON keys and letters that the two programs read differently; the Mac's update looks at the version it got.
 - Agents nobody knows: `../docs/any-agent.md`.
 
+### Linux, the same day
+
+| | Rust suites, Blood | Rust suites, Rust | `blood test` |
+| --- | --- | --- | --- |
+| Linux x86-64 (`ubuntu-24.04`) | 523 of 523 | 523 of 523 | 64 of 64 |
+| Linux ARM64 (`ubuntu-24.04-arm`) | 523 of 523 | 523 of 523 | 64 of 64 |
+| Mac (arm64) | 543 of 543 | | 64 of 64 |
+| Windows x64 | 555 of 555 | 554 of 555 | 64 of 64 |
+| Windows ARM64 | 555 of 555, 1 only by itself | 555 of 555, 1 only by itself | 64 of 64 |
+
+- Linux: run 52603446865, none only by itself. It keeps the release build of each processor (`bloodline-linux-<arch>-release-unsigned`:
+  11.1 MB, and 9.7 MB for ARM64). Windows: run 52603447173, the same code;
+  the Rust program failed `a_late_stop_answer_still_nudges` there, and 3 of its passes on x64 were only by itself. Mac: the count now has
+  the 3 tests of identity_ipc.
+- The release program starts on Alpine 3, CentOS 7 and Debian 9. The service runs on the oldest x86-64 processor and on an ARM64 one
+  without the newer instructions (both by qemu).
+- New: a relay test behind an HTTP proxy, where only the proxy knows the relay's name (`../tests/relay.rs`). On Linux both programs pass it
+  once more with every UDP packet dropped. And Rust 0.11.3's own `lightbulb update` to `bloodline` (`../tests/upgrade.rs`).
+- Different on Linux, as in the Rust version: no background service (`daemon --install` says so), no approval dialog, no automatic update.
+- Changed for Linux in the tests: `named_agent.rs` stops its service itself, and calls Linux's `script` its way.
+
 What follows is from the day before, under the old name.
 
 ## Every suite: 530 of 530
@@ -142,7 +163,7 @@ hidden dialog command) with words after it: both refuse it with exit 2, in diffe
 
 ## Not there, or never tried
 
-- **Linux** was not tried. **Windows**: not on a person's PC, nor with real agents (`WINDOWS.md`).
+- **Linux**: not on a person's computer, on Muse's, behind a real proxy (or one that signs HTTPS again itself), nor with real agents. **Windows**: not on a person's PC, nor with real agents (`WINDOWS.md`).
 - **Two separate computers, and two home networks.** Hole punching is iroh's own, as in the Rust CLI, but everything ran on one Mac.
 - A real Claude Code, Codex, Cursor, Grok or OpenCode as a worker: only the tests' stand-ins.
 - Real launchd, a real signed download, the memory model download, real approval dialogs, the automatic update from end to end.
