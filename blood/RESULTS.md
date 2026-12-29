@@ -56,7 +56,7 @@ that `LIGHTBULB_TEST_BIN` names. "Real" leaves out tests that also pass with `/u
 
 GitHub's `windows-latest` (x64), run 52410492325, both programs on one machine: the Rust suites pass **546 of 546 with Blood and 546 of 546 with
 Rust**, `blood test` 59 of 59. No test was changed for it. The first full run was 466 of 546; what was wrong, the count of each suite and what is
-still untried are in `WINDOWS.md`. After those fixes the Mac was run again: 530 of 530, `blood test` 59 of 59. `lightbulb.exe` is 11.1 MB (SQLite is
+still untried are in `WINDOWS.md`. The Mac was run again with these fixes: 530 of 530, `blood test` 59 of 59; after the last one (a stopped OpenCode worker) only workers, capture and daemon_ipc, all passing. `lightbulb.exe` is 11.1 MB (SQLite is
 in it there), `lightbulbw.exe` 0.4 MB.
 
 ## Real programs together
