@@ -8,16 +8,16 @@ const PAGE_ENTRIES: u64 = 500
 pub const MAX_ENDED: u64 = 50
 const REASONS: [str; 11] = ["loop", "policy", "declined", "not_member", "not_a_member", "request_id_reused", "unsupported", "no_worker", "bad_request", "busy", "cancelled"]
 
-/// A frame's fields: `s` text, `n` a count, `b` yes or no, `l` a list of text, `o` a list of
+/// A frame's fields: `s` text, `n` a count, `w` one of 32 bits, `b` yes or no, `l` a list of text, `o` a list of
 /// objects, `m` an object; upper case may be null or missing.
 priv fn shape_of(kind: str) -> Option<str> {
     .Some(match kind {
-        "hello" => "protocol:n heads:l addrs:L memory:B",
+        "hello" => "protocol:w heads:l addrs:L memory:B",
         "roster" => "entries:o more:b",
         "memory_heads" => "heads:m",
         "memory" => "entries:o more:b",
         "presence" => "member:s seq:n sessions:o known:l kept:l ended:O",
-        "envelope" => "id:s request_id:s kind:s from:s to:s reply_to:S thread:S hops:n body:s files:L sent_at:n meta:M sig:S",
+        "envelope" => "id:s request_id:s kind:s from:s to:s reply_to:S thread:S hops:w body:s files:L sent_at:n meta:M sig:S",
         "ack" | "receipt" => "id:s state:s reason:S limit:S",
         "join_request" => "ticket:s secret_proof:s candidate:s name:s computer:s sig:s",
         "join_decision" => "ticket_id:s candidate:s verdict:s reason:S sig:s",
@@ -31,6 +31,7 @@ priv fn fits(v: std.json.Value, kind: str) -> bool {
     match kind {
         "s" => v.is_str(),
         "n" => if v.as_i64() is .Some(n) { n >= 0 } else { false },
+        "w" => if v.as_i64() is .Some(n) { n >= 0 && n <= 4_294_967_295 } else { false },
         "b" => v.as_bool() is .Some(_),
         "l" => v.is_array() && items(v).all({ x => x.is_str() }),
         "o" => v.is_array() && items(v).all({ x => x.is_object() }),
@@ -49,8 +50,8 @@ pub fn is_shaped(v: std.json.Value, shape: str) -> bool {
     true
 }
 /// A frame that reads as one of the kinds; `None` ends the connection, as a parse error does.
-pub fn frame_of(text: str) -> Option<std.json.Value> {
-    let v = parse_json(text) ?? return .None
+pub fn frame_of(text: str) -> Option<std.json.Value> needs { Rust } {
+    let v = parse_as_rust(text) ?? return .None
     let shape = shape_of(field(v, "t") ?? return .None) ?? return .None
     if is_shaped(v, shape) { .Some(v) } else { .None }
 }
@@ -73,7 +74,7 @@ pub fn harness_of(a: str) -> str {
 
 /// Whether member `short` may say it runs session `s`.
 pub fn is_remote(s: std.json.Value, short: str) -> bool {
-    if !is_shaped(s, "session_id:s agent:s repo:S branch:S folder:s status:s doing:S tier:s title:S free:N waiting_for:S") { return false }
+    if !is_shaped(s, "session_id:s agent:s repo:S branch:S folder:s status:s doing:S tier:s title:S free:W waiting_for:S") { return false }
     let id = text_of(s, "session_id")
     let agent = text_of(s, "agent")
     let h = harness_of(id)
@@ -176,6 +177,13 @@ test "frames that are not shaped as one, or say what a member may not, are not s
     provide { World } {
         assert frame_of("{\"t\":\"hello\",\"protocol\":1,\"heads\":[]}") is .Some(_)
         for bad in ["", "[]", "{\"t\":\"hello\"}", "{\"t\":\"nope\"}", "{\"t\":\"ack\",\"id\":\"a\",\"state\":3}", "{\"t\":\"envelope\",\"id\":\"a\"}"] { assert frame_of(bad) is .None }
+        // Past what the Rust version's fields hold: one more hop would stop the program.
+        let e = "{\"t\":\"envelope\",\"id\":\"a\",\"request_id\":\"a\",\"kind\":\"message\",\"from\":\"a\",\"to\":\"a\",\"hops\":HOPS,\"body\":\"\",\"sent_at\":1}"
+        assert frame_of(e.replace("HOPS", "4294967295")) is .Some(_)
+        for n in ["4294967296", "9223372036854775807", "-1", "1.5"] { assert frame_of(e.replace("HOPS", n)) is .None }
+        // Of a repeated key the last counts, as in the Rust version, so what is signed is the same text in both.
+        let twice = frame_of("{\"t\":\"roster\",\"more\":false,\"entries\":[{\"body\":{\"name\":\"a\",\"name\":\"b\"}}]}") ?? jnull()
+        assert get(twice, "entries").encode() == "[{\"body\":{\"name\":\"b\"}}]"
         let id = identity_of([1; 32])
         let m = Member { key: id.key.clone(), short: id.short.clone(), name: "a", computer: "a", person_id: id.key.clone(), founder: false, admitted_at: 0, by: .None }
         let s = obj([("session_id", js("${id.short}/codex:x")), ("agent", js("codex")), ("folder", js("w")), ("status", js("idle")), ("tier", js("pull"))])

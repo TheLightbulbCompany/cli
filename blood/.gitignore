@@ -3,3 +3,4 @@ vendor/test-keychain/
 iroh-shim/target/
 bloodlinew/out/
 out/
+out-release/

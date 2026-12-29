@@ -6,8 +6,10 @@
 //! are the stream's, so the caller waits on it as on any socket; its end of file is the peer's
 //! finish, or the connection's end. (On Windows a socket cannot be handed over: a call that gives one
 //! gives a port of 127.0.0.1 instead; the caller connects to it and names its own port in `lb_took`.) Every call may block except `lb_close`, `lb_who`, `lb_direct`,
-//! `lb_addrs`, `lb_port` and `lb_home_up`. Texts are UTF-8 with their length; lists are parted by commas.
+//! `lb_addrs`, `lb_port`, `lb_home_up` `lb_public`, `lb_sign`, `lb_verify`,
+//! `lb_json` and `lb_lower`. Texts are UTF-8 with their length; lists are parted by commas.
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use iroh::endpoint::{presets, Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMode, RelayUrl, SecretKey, Watcher};
 use std::collections::HashMap;
@@ -94,6 +96,56 @@ fn list<T: std::str::FromStr>(s: &str) -> Vec<T> {
 fn relay_config(url: RelayUrl) -> RelayConfig {
     let public = iroh::defaults::prod::default_relay_map().get(&url);
     public.map_or_else(|| RelayConfig::new(url, None), |c| (*c).clone())
+}
+
+/// The Ed25519 public key of `seed`. These three are the CLI's `src/identity.rs`, with the crate it uses.
+/// # Safety
+/// `seed` is 32 readable bytes, `out` 32 writable ones.
+#[no_mangle]
+pub unsafe extern "C" fn lb_public(seed: *const u8, out: *mut u8) {
+    let key = SigningKey::from_bytes(bytes(seed, 32).try_into().unwrap());
+    give(key.verifying_key().as_bytes(), out, 32);
+}
+/// Signs `n` bytes with `seed`.
+/// # Safety
+/// `seed` is 32 readable bytes, `msg` `n`; `out` is 64 writable ones.
+#[no_mangle]
+pub unsafe extern "C" fn lb_sign(seed: *const u8, msg: *const u8, n: usize, out: *mut u8) {
+    let key = SigningKey::from_bytes(bytes(seed, 32).try_into().unwrap());
+    give(&key.sign(bytes(msg, n)).to_bytes(), out, 64);
+}
+/// 1 when `sig` is `key`'s signature over the message, checked strictly; else 0, for anything malformed too.
+/// # Safety
+/// The three are readable for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn lb_verify(key: *const u8, key_n: usize, msg: *const u8, n: usize, sig: *const u8, sig_n: usize) -> i32 {
+    let Ok(key) = bytes(key, key_n).try_into() else { return 0 };
+    let (key, sig) = (VerifyingKey::from_bytes(key), Signature::from_slice(bytes(sig, sig_n)));
+    matches!((key, sig), (Ok(k), Ok(s)) if k.verify_strict(bytes(msg, n), &s).is_ok()) as i32
+}
+
+/// Copies `s` out when it fits; the room it needs.
+unsafe fn give_all(s: &[u8], out: *mut u8, room: usize) -> i64 {
+    give(s, out, room);
+    s.len() as i64
+}
+/// JSON text as the CLI reads it and writes it again (the last of a repeated key, its spelling of numbers), or -1.
+/// A signature covers that text, so both programs must agree on it.
+/// # Safety
+/// `json` is `n` readable bytes; `out` is `room` writable ones.
+#[no_mangle]
+pub unsafe extern "C" fn lb_json(json: *const u8, n: usize, out: *mut u8, room: usize) -> i64 {
+    match serde_json::from_slice::<serde_json::Value>(bytes(json, n)) {
+        Ok(v) => give_all(v.to_string().as_bytes(), out, room),
+        Err(_) => -1,
+    }
+}
+/// `s` in lower case as the CLI has it: names that are the same this way are taken.
+/// # Safety
+/// `s` is `n` readable bytes; `out` is `room` writable ones.
+#[no_mangle]
+pub unsafe extern "C" fn lb_lower(s: *const u8, n: usize, out: *mut u8, room: usize) -> i64 {
+    give_all(text(s, n).to_lowercase().as_bytes(), out, room)
 }
 
 /// A socket on which 8 bytes, big end first, come for each connection that came in. Once per process.

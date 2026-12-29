@@ -10,6 +10,36 @@ pub struct Identity {
     short: str
 }
 
+/// What every computer of a team must do exactly alike, done by the libraries the Rust version uses
+/// (`iroh-shim/`): Ed25519, how JSON that is signed is read, and lower case.
+shareable extern service Rust {
+    fn public_key(@ptr seed: [u8], @ptr mut out: [u8]) = "lb_public";
+    fn sign(@ptr seed: [u8], message: [u8], @ptr mut out: [u8]) = "lb_sign";
+    fn verify(key: [u8], message: [u8], sig: [u8]) -> i32 = "lb_verify";
+    fn json(text: [u8], mut out: [u8]) -> i64 = "lb_json";
+    fn lower(text: [u8], mut out: [u8]) -> i64 = "lb_lower";
+}
+/// JSON as serde_json reads it: the last of a repeated key counts, and numbers have one spelling.
+pub fn parse_as_rust(text: str) -> Option<std.json.Value> needs { Rust } {
+    let b: Vec<u8> = Vec.filled(text.len() + 64, 0)
+    let n = Rust.json(std.bytes.of_str(text), mut b)
+    if n > b.len().to_i64() {
+        // Numbers can take more room written out.
+        b = Vec.filled(n.to_u64(), 0)
+        n = Rust.json(std.bytes.of_str(text), mut b)
+    }
+    if n < 0 { return .None }
+    parse_json(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]))
+}
+/// `s` in lower case; no letter needs more than three times its room.
+pub fn lower_as_rust(s: str) -> str needs { Rust } {
+    let b: Vec<u8> = Vec.filled(s.len() * 3 + 8, 0)
+    let n = Rust.lower(std.bytes.of_str(s), mut b)
+    std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])
+}
+/// Whether `sig` is `key`'s signature of `message`; not when either has another length than it must.
+pub fn signed_by(key: [u8], message: [u8], sig: [u8]) -> bool needs { Rust } { Rust.verify(key, message, sig) == 1 }
+
 pub fn key_of(pk: [u8]) -> str { std.enc.base32_str(pk, .StandardNoPad).lower() }
 
 pub fn key_bytes(key: str) -> Option<Vec<u8>> {
@@ -28,8 +58,10 @@ pub fn array32(b: [u8]) -> [u8; 32] {
     a
 }
 
-pub fn identity_of(seed: [u8; 32]) -> Identity {
-    let key = key_of(std.crypto.ed25519_public(seed))
+pub fn identity_of(seed: [u8; 32]) -> Identity needs { Rust } {
+    let public: [u8; 32] = [0; 32]
+    Rust.public_key(seed, mut public)
+    let key = key_of(public)
     let short = key[0..12].clone()
     Identity { seed, short, key }
 }
@@ -174,27 +206,39 @@ pub fn sorted(v: std.json.Value) -> std.json.Value {
     }
 }
 
-pub fn Identity.sign(id: Identity, v: std.json.Value) -> str {
-    std.enc.base64_str(std.crypto.ed25519_sign_bytes(id.seed, unsigned(v)), .UrlNoPad)
+pub fn Identity.sign(id: Identity, v: std.json.Value) -> str needs { Rust } {
+    let sig: [u8; 64] = [0; 64]
+    Rust.sign(id.seed, std.bytes.of_str(unsigned(v)), mut sig)
+    std.enc.base64_str(sig, .UrlNoPad)
 }
 
-pub fn Identity.signed(id: Identity, v: std.json.Value) -> std.json.Value { with(v, "sig", js(id.sign(v))) }
+pub fn Identity.signed(id: Identity, v: std.json.Value) -> std.json.Value needs { Rust } { with(v, "sig", js(id.sign(v))) }
 
-pub fn verify(key: str, v: std.json.Value, sig: str) -> bool {
+pub fn verify(key: str, v: std.json.Value, sig: str) -> bool needs { Rust } {
     let .Some(k) = key_bytes(key) else { return false }
     let s = std.enc.base64_decode_vec(sig, .UrlNoPad) catch { std.Malformed { .. } => return false }
-    if s.len() != 64 { return false }
-    std.crypto.ed25519_verify_bytes(array32(k), unsigned(v), s) is .Valid
+    signed_by(k, std.bytes.of_str(unsigned(v)), s)
 }
 
 test "a signed value verifies, and a changed one does not" {
-    let id = identity_of([7; 32])
-    assert id.key.len() == 52 && id.short.len() == 12
-    let v = obj([("b", jn(1)), ("a", js("é"))])
-    let s = id.signed(v)
-    assert canonical(v) == "{\"a\":\"é\",\"b\":1}" && unsigned(s) == canonical(v)
-    assert verify(id.key, s, text_of(s, "sig")) && !verify(id.key, with(s, "b", jn(2)), text_of(s, "sig"))
-    assert !verify(id.key.upper(), s, text_of(s, "sig"))
+    provide { Rust } {
+        let id = identity_of([7; 32])
+        assert id.key.len() == 52 && id.short.len() == 12
+        let v = obj([("b", jn(1)), ("a", js("é"))])
+        let s = id.signed(v)
+        assert canonical(v) == "{\"a\":\"é\",\"b\":1}" && unsigned(s) == canonical(v)
+        assert verify(id.key, s, text_of(s, "sig")) && !verify(id.key, with(s, "b", jn(2)), text_of(s, "sig"))
+        assert !verify(id.key.upper(), s, text_of(s, "sig"))
+        // RFC 8032's second test, so what is signed is what everyone else's Ed25519 signs.
+        let seed = std.enc.hex_decode_vec("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+        let sig: [u8; 64] = [0; 64]
+        Rust.sign(seed, [0x72], mut sig)
+        assert std.enc.hex_str(sig) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        assert !signed_by(seed[..31], [0x72], sig) && !signed_by(seed, [0x72], sig[..63]) && !signed_by([0; 32], [0x72], sig)
+        // A key off the main subgroup: the Rust program takes this signature, so a roster entry made with it must
+        // read the same here. Blood's own library refused it.
+        assert verify("d5hvqdttvqqi6btwagiot3og6wiwo5o2xwobzxfdsmlvyllnccbq", obj([("a", jn(1))]), "9H5J-dB60sFga02UBnxB-Xd9T_2nCbcdodiGKPzjTYUpOK_KhjH8qJcS9j1oC1SGFSk5FTQjW3-DQn7Kj1muDw")
+    }
 }
 
 /// `keychain-test.sh` makes the keychain file and names it here; without one there is nothing to do.

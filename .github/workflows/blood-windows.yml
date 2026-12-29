@@ -36,10 +36,19 @@ jobs:
         id: build
         shell: pwsh
         run: blood/build-windows.ps1
+      - name: Build the release
+        shell: pwsh
+        run: blood/build-windows.ps1 -Release
       - uses: actions/upload-artifact@v4
         with:
-          name: bloodline-windows-${{ matrix.arch }}
+          name: bloodline-windows-${{ matrix.arch }}-release-unsigned
+          path: blood/out-release/*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TEST-ONLY-bloodline-windows-${{ matrix.arch }}
           path: blood/out/*.exe
+          if-no-files-found: error
       - name: Tests
         shell: pwsh
         working-directory: blood

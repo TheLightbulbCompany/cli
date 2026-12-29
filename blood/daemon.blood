@@ -429,7 +429,7 @@ pub fn key_mismatch(dir: str) -> bool needs { World } fails { Failed } {
 pub fn user_name(v: Vars) -> str { v.some("USER") ?? (if std.os.target() is .Windows { v.some("USERNAME") } else { Option<str>.None }) ?? "me" }
 
 /// The first entry of a computer on its own.
-pub fn solo_genesis(v: Vars, me: Identity, computer: str, at: i64) -> Entry {
+pub fn solo_genesis(v: Vars, me: Identity, computer: str, at: i64) -> Entry needs { Rust } {
     let name = user_name(v)
     signed_entry(me, [], "admit", obj([("member", js(me.key)), ("name", js(name)), ("computer", js(computer)), ("role", js("founder")),
         ("ticket_id", js("")), ("team_name", js(name))]), at)

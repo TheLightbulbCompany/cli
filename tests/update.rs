@@ -63,7 +63,7 @@ impl Env {
 #[cfg(unix)]
 fn stub(path: &Path, version: &str) {
     let body = named(&format!(
-        "#!/bin/sh\n[ \"$1\" = version ] && echo 'lightbulb {version}'\n[ \"$1\" = setup ] && exit \"${{LB_TEST_SETUP_EXIT:-0}}\"\n[ \"$1\" = sleep ] && exec sleep 30\nexit 0\n"
+        "#!/bin/sh\n[ \"${{1#--}}\" = version ] && echo 'lightbulb {version}'\n[ \"$1\" = setup ] && exit \"${{LB_TEST_SETUP_EXIT:-0}}\"\n[ \"$1\" = sleep ] && exec sleep 30\nexit 0\n"
     ));
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -347,9 +347,12 @@ fn an_update_replaces_a_running_program() {
 }
 
 /// The signature names no version, so an old signed archive can be offered under a newer tag.
-#[cfg(windows)]
+/// The Rust version checks this on Windows only.
 #[test]
 fn an_archive_of_another_version_changes_nothing() {
+    if cfg!(unix) && named("lightbulb") == "lightbulb" {
+        return;
+    }
     let env = Env::new();
     let canon = canonical(&env);
     fs::create_dir_all(canon.parent().unwrap()).unwrap();

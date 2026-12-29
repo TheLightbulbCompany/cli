@@ -42,6 +42,8 @@ pub struct Net {
     all_due: std.sync.Atomic<bool>
     ids: std.sync.Atomic<u64>
     strangers: std.sync.Atomic<u64>
+    /// Removed members who are being told so now.
+    parting: std.sync.Mutex<Vec<str>>
     seq: std.sync.Atomic<u64>
     built: std.sync.Mutex<Option<str>>
     asks: std.sync.Mutex<Asks>
@@ -54,7 +56,7 @@ pub fn new_net() -> Net {
     Net {
         links: std.sync.Mutex.new([]), tries: std.sync.Mutex.new([]), poke: std.sync.Channel.new(1), presence: std.sync.Channel.new(1), changed: std.sync.Atomic.new(false),
         all_due: std.sync.Atomic.new(false), ids: std.sync.Atomic.new(1), strangers: std.sync.Atomic.new(0), seq: std.sync.Atomic.new(0), built: std.sync.Mutex.new(.None),
-        asks: std.sync.Mutex.new(.{}), ep: std.sync.Atomic.new(0), relays: std.sync.Mutex.new([]),
+        asks: std.sync.Mutex.new(.{}), ep: std.sync.Atomic.new(0), relays: std.sync.Mutex.new([]), parting: std.sync.Mutex.new([]),
     }
 }
 priv fn drop_row(move r: LinkRow) {
@@ -62,7 +64,8 @@ priv fn drop_row(move r: LinkRow) {
     out.release()
 }
 pub fn close_net(move n: Net) {
-    let Net { links, tries, poke, presence, built, asks, relays, .. } = move n
+    let Net { links, tries, poke, presence, built, asks, relays, parting, .. } = move n
+    let _ = parting.into_inner()
     let _ = relays.into_inner()
     let _ = tries.into_inner()
     let _ = built.into_inner()
@@ -204,7 +207,10 @@ priv fn member_link(d: Daemon, conn: i64, key: str, dialed: bool) needs { World 
     if refused != 0 {
         if refused == NOT_A_MEMBER {
             log("net: refused ${short_name(key)} (not a member)")
-            if !dialed { let _ = try tell_removed(d, conn, key) }
+            if !dialed && d.net.begin_parting(key) {
+                let _ = try tell_removed(d, conn, key)
+                d.net.end_parting(key)
+            }
         }
         Iroh.close(conn, refused, if refused == SUPERSEDED { "superseded" } else { "not a member" })
         return
@@ -235,6 +241,17 @@ priv fn member_link(d: Daemon, conn: i64, key: str, dialed: bool) needs { World 
     hang_up(conn)
     log("net: disconnected ${short_name(key)}")
 }
+
+/// Whether `key` may be told now that it was removed: that holds a task for up to 5 s, so one connection of a key
+/// at a time gets it. The others are only closed.
+priv fn Net.begin_parting(n: Net, key: str) -> bool {
+    n.parting.with { mut v =>
+        if v.contains(key) { return false }
+        v.push(key.clone())
+        true
+    }
+}
+priv fn Net.end_parting(n: Net, key: str) { n.parting.with { mut v => v.retain { k => k != key } } }
 
 /// Answers a removed member's `hello` with the entries it lacks, its removal among them, and gives it 3 s to go.
 priv fn tell_removed(d: Daemon, conn: i64, key: str) needs { World } fails { Failed } {
@@ -586,4 +603,12 @@ pub fn net_loop(d: Daemon) needs { World } {
         if d.net.poke.recv_timeout(1_000_000_000) is .Err(.Closed) { break }
     }
     withdraw_here(d)
+}
+
+test "a removed member holds one task however often it connects" {
+    let n = new_net()
+    assert n.begin_parting("a") && !n.begin_parting("a") && n.begin_parting("b")
+    n.end_parting("a")
+    assert n.begin_parting("a") && !n.begin_parting("b")
+    close_net(move n)
 }

@@ -20,6 +20,8 @@ pub fn main() -> u8 {
 priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { Failed } {
     if !given.is_empty() && (given[0] == "-V" || given[0] == "--version" || (given.len() == 1 && given[0] == "version")) {
         say("${called()} $VERSION")
+        // `release.sh` and `build-windows.ps1` refuse to hand out a program that says this.
+        if DEBUG { warn("TEST BUILD: not for people") }
         return 0
     }
     let a = parse_args(given) catch { Usage { text, code } => {

@@ -5,7 +5,7 @@ namespace bloodline
 /// shared with a forked task, so they are only in `Cli`.
 pub bundle World = {
     std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess,
-    std.sys.SystemStdio, std.sys.Random.Live, std.sys.Dns.Live, std.os.Libc, Os, Win, Sqlite, Iroh, Keychain, std.tasks.PoolTasks
+    std.sys.SystemStdio, std.sys.Random.Live, std.sys.Dns.Live, std.os.Libc, Os, Win, Sqlite, Iroh, Rust, Keychain, std.tasks.PoolTasks
 }
 
 /// What the main task has.

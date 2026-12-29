@@ -113,7 +113,7 @@ pub fn ticket_of(text: str) -> Option<std.json.Value> {
     .Some(v)
 }
 /// Whether the computer it names as its inviter signed it: all a joiner can tell.
-pub fn is_signed(t: std.json.Value) -> bool { verify(text_of(t, "inviter"), without(t, "inviter_name"), text_of(t, "sig")) }
+pub fn is_signed(t: std.json.Value) -> bool needs { Rust } { verify(text_of(t, "inviter"), without(t, "inviter_name"), text_of(t, "sig")) }
 
 priv fn signed_ticket(d: Daemon, s: State, id: str, secret: str, expires_at: i64) -> std.json.Value needs { World } {
     let r = s.roster
@@ -508,7 +508,7 @@ pub fn expire_codes(d: Daemon) needs { World } {
 }
 
 /// The key a code stands for: slow to work out, so nobody tries them all.
-priv fn code_key(code: str, window: i64) -> Identity fails { Failed } {
+priv fn code_key(code: str, window: i64) -> Identity needs { Rust } fails { Failed } {
     let salt: Vec<u8> = []
     for c in "lightbulb invite code v1".chars() { salt.push(c.to_u8()) }
     let w = window.to_u64()
@@ -621,14 +621,16 @@ test "a code is four of the words" {
     assert code_words("acid acorn acre") is .None
     assert code_words("acid acorn acre zzzz") is .None
     assert [w.clone() for w in WORDS.split(" ")].len() == 1295
-    assert code_key("acid-acorn-acre-acts", 1)?.key != code_key("acid-acorn-acre-acts", 2)?.key
+    provide { Rust } { assert code_key("acid-acorn-acre-acts", 1)?.key != code_key("acid-acorn-acre-acts", 2)?.key }
 }
 test "a ticket reads back from each way it is written" {
-    let id = identity_of([7u8; 32])
-    let v = id.signed(obj([("v", jn(1)), ("ticket_id", js("a.b")), ("team_id", js("t")), ("secret", js("s".repeat(300))), ("mode", js("reusable")), ("inviter", js(id.key)), ("relay_hint", js("")), ("members", jstrs([id.key.clone()])), ("expires_at", jn(5))]))
-    let e = encoded(v)
-    for s in [e.clone(), "$APP_LINK$e", web_link(e)] { assert is_signed(ticket_of(s) ?? jnull()) }
-    // The name is not signed; the rest is.
-    assert is_signed(with(v, "inviter_name", js("Ann")))
-    assert !is_signed(with(v, "expires_at", jn(6)))
+    provide { Rust } {
+        let id = identity_of([7u8; 32])
+        let v = id.signed(obj([("v", jn(1)), ("ticket_id", js("a.b")), ("team_id", js("t")), ("secret", js("s".repeat(300))), ("mode", js("reusable")), ("inviter", js(id.key)), ("relay_hint", js("")), ("members", jstrs([id.key.clone()])), ("expires_at", jn(5))]))
+        let e = encoded(v)
+        for s in [e.clone(), "$APP_LINK$e", web_link(e)] { assert is_signed(ticket_of(s) ?? jnull()) }
+        // The name is not signed; the rest is.
+        assert is_signed(with(v, "inviter_name", js("Ann")))
+        assert !is_signed(with(v, "expires_at", jn(6)))
+    }
 }

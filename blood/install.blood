@@ -265,8 +265,7 @@ priv fn install_release(v: Vars, base: str, tag: str) -> bool needs { World } fa
     if k != "" {
         curl("$base/${asset()}.sha256.sig", "$sums.sig", 600)?
         let key = std.enc.hex_decode_vec(k) catch { _ => [] }
-        let good = key.len() == 32 && std.crypto.ed25519_verify_bytes(array32(key), bytes_of(sums), bytes_of("$sums.sig")) is .Valid
-        if !good { fail Failed { why: "The release is not signed by The Lightbulb Company; nothing changed." } }
+        if !signed_by(key, bytes_of(sums), bytes_of("$sums.sig")) { fail Failed { why: "The release is not signed by The Lightbulb Company; nothing changed." } }
     }
     curl("$base/${asset()}", "$dir/${asset()}", 600)?
     let want = (read_opt(sums) ?? "").split_whitespace()
@@ -279,14 +278,13 @@ priv fn install_release(v: Vars, base: str, tag: str) -> bool needs { World } fa
     let unpacked = is_ok(std.sys.Process.run_status(tar) catch { _ => fail Failed { why: "tar did not run; nothing changed." } })
     // Not through a link: `is_file` would follow one.
     if !unpacked || programs().any({ p => !is_file("$dir/$p") || (try std.sys.Fs.read_link("$dir/$p")).is_ok() }) { fail Failed { why: "The $tag download holds no bloodline binary; nothing changed." } }
-    // The signature names no version: an old signed archive under a newer tag is refused.
-    if std.os.target() is .Windows {
-        let is = installed_version(new)?
-        if is is .None || version_of(is ?? "") != version_of(tag) { fail Failed { why: "The $tag download holds bloodline ${is ?? "no version"}; nothing changed." } }
-    } else if !v.has("LIGHTBULB_ALLOW_UNSIGNED") {
+    if std.os.target() is .MacOs && !v.has("LIGHTBULB_ALLOW_UNSIGNED") {
         let ok = is_ok(std.sys.Process.run_status(command("codesign", ["--verify", "--strict", "-R", SIGNED_BY.clone(), new.clone()], 0)) catch { _ => fail Failed { why: "The download is not signed by The Lightbulb Company; nothing changed." } })
         if !ok { fail Failed { why: "The download is not signed by The Lightbulb Company; nothing changed." } }
     }
+    // The signature names no version: an old signed archive under a newer tag is refused. It runs only now, signed.
+    let is = installed_version(new)?
+    if is is .None || version_of(is ?? "") != version_of(tag) { fail Failed { why: "The $tag download holds bloodline ${is ?? "no version"}; nothing changed." } }
     let _ = install_alias(v, new, false)?
     true
 }

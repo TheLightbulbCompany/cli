@@ -97,7 +97,7 @@ priv fn MemOp.secret(op: MemOp) -> str fails { Failed } {
 
 /// Signs `op` as `me`'s next entry and keeps it, with `vec`, its vector. Fails with `no_subject`,
 /// `secret:<pattern>` or `too_long`; a secret is refused, never cut out.
-pub fn Store.remember(s: Store, me: Identity, op: MemOp, vec: Option<Vec<f32>>, at: i64) -> MemEntry needs { Sqlite } fails { Failed } {
+pub fn Store.remember(s: Store, me: Identity, op: MemOp, vec: Option<Vec<f32>>, at: i64) -> MemEntry needs { Sqlite, Rust } fails { Failed } {
     if op is .Remember(r) && blank(r.subject) { fail Failed { why: "no_subject" } }
     let p = op.secret()?
     if p != "" { fail Failed { why: "secret:$p" } }
@@ -117,7 +117,7 @@ pub fn Store.remember(s: Store, me: Identity, op: MemOp, vec: Option<Vec<f32>>, 
 /// Keeps another member's `e` once it is checked; false when it was held already. One that looks
 /// like it carries a secret is held without its text, so it is not asked for again. `roster` is the
 /// team as it is now. `vec` may be `None`: the next pass of `embed_missing` makes it.
-pub fn Store.accept_memory(s: Store, roster: Roster, e: MemEntry, vec: Option<Vec<f32>>, at: i64) -> bool needs { Sqlite } fails { Failed } {
+pub fn Store.accept_memory(s: Store, roster: Roster, e: MemEntry, vec: Option<Vec<f32>>, at: i64) -> bool needs { Sqlite, Rust } fails { Failed } {
     let v = e.value()
     if canonical(v).len() > MAX_ENTRY_BYTES { fail Failed { why: "memory entry is too large" } }
     if !verify(e.author, v, e.sig) || e.id != e.expected_id() { fail Failed { why: "memory entry has a bad signature" } }
@@ -667,7 +667,7 @@ priv fn test_rem(subject: str, fact: str, replaces: Vec<str>) -> MemOp {
     .Remember(Remembered { subject: subject.clone(), fact: fact.clone(), kind: "fact", scope: "team", source: Source { harness: "test" }, replaces: replaces.clone() })
 }
 /// A store of `who`'s team, with `more` in it.
-priv fn test_team(who: Identity, more: Vec<Identity>) -> (Store, Roster) needs { Sqlite } fails { Failed } {
+priv fn test_team(who: Identity, more: Vec<Identity>) -> (Store, Roster) needs { Sqlite, Rust } fails { Failed } {
     let s = Store.open(":memory:")?
     let g = signed_entry(who, [], "admit", obj([("member", js(who.key)), ("name", js("Ann")), ("computer", js("mac")), ("role", js("founder")), ("ticket_id", js("")), ("team_name", js("T"))]), 1)
     let log: Vec<Entry> = [g.clone()]
@@ -677,110 +677,118 @@ priv fn test_team(who: Identity, more: Vec<Identity>) -> (Store, Roster) needs {
 }
 
 test "entries are numbered, checked and refused" {
-    let a = identity_of([1; 32])
-    let b = identity_of([2; 32])
-    provide { Sqlite } {
-        let (s, r) = test_team(a, [])?
-        let e1 = s.remember(a, test_rem("db", "postgres 16", []), .None, 5)?
-        let e2 = s.remember(a, test_rem("ci", "github actions", []), .None, 6)?
-        assert e1.seq == 1 && e2.seq == 2 && s.memory_heads()? == [(a.key.clone(), 2)]
-        let (s2, r2) = test_team(a, [])?
-        assert s2.accept_memory(r2, e1, .None, 7)? && !s2.accept_memory(r2, e1, .None, 7)?
-        let bad = e2.clone()
-        bad.op = test_rem("ci", "jenkins", [])
-        assert (try s2.accept_memory(r2, bad, .None, 7)).is_err() && s2.accept_memory(r2, e2, .None, 7)?
-        let since = s2.memory_since(a.key, 1, 10)?
-        assert since.len() == 1 && since[0].value().encode() == e2.value().encode()
-        let (s3, _r3) = test_team(b, [])?
-        let other = s3.remember(b, test_rem("x", "y", []), .None, 5)?
-        assert (try s2.accept_memory(r2, other, .None, 7)).is_err()
-        // A peer's claim of how far it holds ours counts only when it can be true.
-        assert !s.saw_memory(a.key, std.i64.MAX)? && !s.saw_memory(a.key, 10_000_002)? && s.remember(a, test_rem("n", "x", []), .None, 7)?.seq == 3
-        assert s.saw_memory(a.key, 7)? && s.remember(a, test_rem("n2", "x", []), .None, 8)?.seq == 8
-        for c in [("deploy", "-----BEGIN RSA PRIVATE KEY-----", "secret:private_key"), ("AKIAABCDEFGHIJKLMNOP", "x", "secret:aws_key"), (" \u{3000}", "x", "no_subject"), ("big", std.text.repeat("x", 16_384), "too_long")] {
-            let got = try s.remember(a, test_rem(c.0, c.1, []), .None, 9)
-            assert got is .Err(f) && f.why == c.2
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        provide { Sqlite } {
+            let (s, r) = test_team(a, [])?
+            let e1 = s.remember(a, test_rem("db", "postgres 16", []), .None, 5)?
+            let e2 = s.remember(a, test_rem("ci", "github actions", []), .None, 6)?
+            assert e1.seq == 1 && e2.seq == 2 && s.memory_heads()? == [(a.key.clone(), 2)]
+            let (s2, r2) = test_team(a, [])?
+            assert s2.accept_memory(r2, e1, .None, 7)? && !s2.accept_memory(r2, e1, .None, 7)?
+            let bad = e2.clone()
+            bad.op = test_rem("ci", "jenkins", [])
+            assert (try s2.accept_memory(r2, bad, .None, 7)).is_err() && s2.accept_memory(r2, e2, .None, 7)?
+            let since = s2.memory_since(a.key, 1, 10)?
+            assert since.len() == 1 && since[0].value().encode() == e2.value().encode()
+            let (s3, _r3) = test_team(b, [])?
+            let other = s3.remember(b, test_rem("x", "y", []), .None, 5)?
+            assert (try s2.accept_memory(r2, other, .None, 7)).is_err()
+            // A peer's claim of how far it holds ours counts only when it can be true.
+            assert !s.saw_memory(a.key, std.i64.MAX)? && !s.saw_memory(a.key, 10_000_002)? && s.remember(a, test_rem("n", "x", []), .None, 7)?.seq == 3
+            assert s.saw_memory(a.key, 7)? && s.remember(a, test_rem("n2", "x", []), .None, 8)?.seq == 8
+            for c in [("deploy", "-----BEGIN RSA PRIVATE KEY-----", "secret:private_key"), ("AKIAABCDEFGHIJKLMNOP", "x", "secret:aws_key"), (" \u{3000}", "x", "no_subject"), ("big", std.text.repeat("x", 16_384), "too_long")] {
+                let got = try s.remember(a, test_rem(c.0, c.1, []), .None, 9)
+                assert got is .Err(f) && f.why == c.2
+            }
+            let _ = r
+            // One that carries a secret is held without its text.
+            let (s4, r4) = test_team(a, [b.clone()])?
+            let sly = MemEntry { v: 1, id: "", author: b.key.clone(), seq: 1, op: test_rem("k", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", []), at: 1, sig: "" }
+            sly.id = sly.expected_id()
+            sly.sig = b.sign(sly.value())
+            assert s4.accept_memory(r4, sly, .None, 3)? && s4.memory_entries()?.is_empty() && s4.memory_heads()? == [(b.key.clone(), 1)]
+            assert s4.db.any("SELECT 1 FROM memory_entries WHERE reason = 'refused:vendor_key' AND tombstone = 1", [])?
         }
-        let _ = r
-        // One that carries a secret is held without its text.
-        let (s4, r4) = test_team(a, [b.clone()])?
-        let sly = MemEntry { v: 1, id: "", author: b.key.clone(), seq: 1, op: test_rem("k", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", []), at: 1, sig: "" }
-        sly.id = sly.expected_id()
-        sly.sig = b.sign(sly.value())
-        assert s4.accept_memory(r4, sly, .None, 3)? && s4.memory_entries()?.is_empty() && s4.memory_heads()? == [(b.key.clone(), 1)]
-        assert s4.db.any("SELECT 1 FROM memory_entries WHERE reason = 'refused:vendor_key' AND tombstone = 1", [])?
     }
 }
 
 test "a forget wins whoever makes it and whenever it comes" {
-    let a = identity_of([1; 32])
-    let b = identity_of([2; 32])
-    provide { Sqlite } {
-        let (s, r) = test_team(a, [b.clone()])?
-        let v: Vec<f32> = Vec.filled(DIM, 0.5)
-        let x = s.remember(a, test_rem("db", "postgres", []), .Some(v.clone()), 1)?
-        assert s.db.any("SELECT 1 FROM memory_vec", [])? && s.search("postgres", .None, 5)?.len() == 1
-        s.set_memory_last("k", "quotes postgres", 1)?
-        let (sb, _rb) = test_team(b, [])?
-        let fb = sb.remember(b, .Forget(x.id.clone()), .None, 2)?
-        let ff = sb.remember(b, .Forget(fb.id.clone()), .None, 3)?
-        assert s.accept_memory(r, fb, .None, 3)? && s.accept_memory(r, ff, .None, 3)?
-        assert s.facts(.None, .None)?.is_empty() && !s.db.any("SELECT 1 FROM memory_vec", [])? && s.memory_last(.None)? is .None
-        assert s.search("postgres", .None, 5)?.is_empty() && s.memory_since(b.key, 0, 10)?.len() == 2
-        let (s2, r2) = test_team(a, [b.clone()])?
-        assert s2.accept_memory(r2, fb, .None, 3)? && s2.accept_memory(r2, x, .Some(v.clone()), 3)? && s2.facts(.None, .None)?.is_empty()
-        assert !s2.db.any("SELECT 1 FROM memory_vec", [])? && s2.memory_since(a.key, 0, 10)?.is_empty()
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        provide { Sqlite } {
+            let (s, r) = test_team(a, [b.clone()])?
+            let v: Vec<f32> = Vec.filled(DIM, 0.5)
+            let x = s.remember(a, test_rem("db", "postgres", []), .Some(v.clone()), 1)?
+            assert s.db.any("SELECT 1 FROM memory_vec", [])? && s.search("postgres", .None, 5)?.len() == 1
+            s.set_memory_last("k", "quotes postgres", 1)?
+            let (sb, _rb) = test_team(b, [])?
+            let fb = sb.remember(b, .Forget(x.id.clone()), .None, 2)?
+            let ff = sb.remember(b, .Forget(fb.id.clone()), .None, 3)?
+            assert s.accept_memory(r, fb, .None, 3)? && s.accept_memory(r, ff, .None, 3)?
+            assert s.facts(.None, .None)?.is_empty() && !s.db.any("SELECT 1 FROM memory_vec", [])? && s.memory_last(.None)? is .None
+            assert s.search("postgres", .None, 5)?.is_empty() && s.memory_since(b.key, 0, 10)?.len() == 2
+            let (s2, r2) = test_team(a, [b.clone()])?
+            assert s2.accept_memory(r2, fb, .None, 3)? && s2.accept_memory(r2, x, .Some(v.clone()), 3)? && s2.facts(.None, .None)?.is_empty()
+            assert !s2.db.any("SELECT 1 FROM memory_vec", [])? && s2.memory_since(a.key, 0, 10)?.is_empty()
+        }
     }
 }
 
 test "values replace and contest each other" {
-    let a = identity_of([1; 32])
-    let b = identity_of([2; 32])
-    provide { Sqlite } {
-        let (s, r) = test_team(a, [b.clone()])?
-        let e1 = s.remember(a, test_rem("db", "mysql", []), .None, 1)?
-        let e2 = s.remember(a, test_rem("db", "postgres 15", [e1.id.clone()]), .None, 2)?
-        let e3 = s.remember(a, test_rem("DB ", "postgres 16", [e2.id.clone()]), .None, 3)?
-        let f = s.facts(.None, .None)?
-        assert f.len() == 1 && f[0].id == e3.id && f[0].status == "current" && [h.value.clone() for h in f[0].history] == ["mysql", "postgres 15"]
-        // Another author replaces the same one, under another subject.
-        let (sb, _rb) = test_team(b, [])?
-        let eb = sb.remember(b, test_rem("storage", "sqlite", [e2.id.clone()]), .None, 4)?
-        assert s.accept_memory(r, eb, .None, 5)?
-        let g = s.facts(.None, .None)?
-        assert g.len() == 2 && g.all({ x => x.status == "contested" })
-        let old = test_rem("app db", "x", [])
-        if old is .Remember(o) {
-            let c = o.clone()
-            c.source.repo = .Some("app")
-            c.source.on_behalf_of = .Some("user_ann")
-            old = .Remember(c)
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        provide { Sqlite } {
+            let (s, r) = test_team(a, [b.clone()])?
+            let e1 = s.remember(a, test_rem("db", "mysql", []), .None, 1)?
+            let e2 = s.remember(a, test_rem("db", "postgres 15", [e1.id.clone()]), .None, 2)?
+            let e3 = s.remember(a, test_rem("DB ", "postgres 16", [e2.id.clone()]), .None, 3)?
+            let f = s.facts(.None, .None)?
+            assert f.len() == 1 && f[0].id == e3.id && f[0].status == "current" && [h.value.clone() for h in f[0].history] == ["mysql", "postgres 15"]
+            // Another author replaces the same one, under another subject.
+            let (sb, _rb) = test_team(b, [])?
+            let eb = sb.remember(b, test_rem("storage", "sqlite", [e2.id.clone()]), .None, 4)?
+            assert s.accept_memory(r, eb, .None, 5)?
+            let g = s.facts(.None, .None)?
+            assert g.len() == 2 && g.all({ x => x.status == "contested" })
+            let old = test_rem("app db", "x", [])
+            if old is .Remember(o) {
+                let c = o.clone()
+                c.source.repo = .Some("app")
+                c.source.on_behalf_of = .Some("user_ann")
+                old = .Remember(c)
+            }
+            let _ = s.remember(a, old, .None, 6)?
+            let mine = s.facts(.None, .Some("Acme/App"))?
+            assert mine.len() == 1 && mine[0].on_behalf_of == .Some("user_ann") && s.facts(.None, .Some("acme/api"))?.is_empty() && s.facts(.Some("me"), .None)?.is_empty()
         }
-        let _ = s.remember(a, old, .None, 6)?
-        let mine = s.facts(.None, .Some("Acme/App"))?
-        assert mine.len() == 1 && mine[0].on_behalf_of == .Some("user_ann") && s.facts(.None, .Some("acme/api"))?.is_empty() && s.facts(.Some("me"), .None)?.is_empty()
     }
 }
 
 test "a question finds what it asks for" {
-    let a = identity_of([1; 32])
-    provide { Sqlite } {
-        let (s, _r) = test_team(a, [])?
-        let _ = s.remember(a, test_rem("test runner", "Run the suite with cargo test --workspace before pushing", []), .None, 1)?
-        let _ = s.remember(a, test_rem("deploy", "fridays only", []), .None, 2)?
-        for q in ["How do we run tests before pushing?", "tests", "cargo test", "run the suite", "cargo\" OR \"x*"] {
-            let hits = s.search(q, .None, 5)?
-            assert hits.len() == 1 && hits[0].subject == "test runner"
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        provide { Sqlite } {
+            let (s, _r) = test_team(a, [])?
+            let _ = s.remember(a, test_rem("test runner", "Run the suite with cargo test --workspace before pushing", []), .None, 1)?
+            let _ = s.remember(a, test_rem("deploy", "fridays only", []), .None, 2)?
+            for q in ["How do we run tests before pushing?", "tests", "cargo test", "run the suite", "cargo\" OR \"x*"] {
+                let hits = s.search(q, .None, 5)?
+                assert hits.len() == 1 && hits[0].subject == "test runner"
+            }
+            for q in ["* NEAR( OR", "\"", "", "kubernetes", "how is it"] { assert s.search(q, .None, 5)?.is_empty() }
+            assert s.search("deploys", .None, 5)?[0].subject == "deploy"
+            let _ = s.remember(a, test_rem("motto", "what we do is ship", []), .None, 3)?
+            let _ = s.remember(a, test_rem("ci", "we use what works", []), .None, 4)?
+            let hits = s.search("what we", .None, 5)?
+            assert hits.len() == 1 && hits[0].subject == "motto"
         }
-        for q in ["* NEAR( OR", "\"", "", "kubernetes", "how is it"] { assert s.search(q, .None, 5)?.is_empty() }
-        assert s.search("deploys", .None, 5)?[0].subject == "deploy"
-        let _ = s.remember(a, test_rem("motto", "what we do is ship", []), .None, 3)?
-        let _ = s.remember(a, test_rem("ci", "we use what works", []), .None, 4)?
-        let hits = s.search("what we", .None, 5)?
-        assert hits.len() == 1 && hits[0].subject == "motto"
+        assert rank_together(["a", "b"], ["b", "c"], 9) == ["b", "a", "c"] && rank_together(["z"], ["y"], 9) == ["y", "z"]
+        assert excerpt("one two  three deploy\nfour", "Deploy?", 12) == "…deploy four" && excerpt(" a  b ", "z", 9) == "a b"
     }
-    assert rank_together(["a", "b"], ["b", "c"], 9) == ["b", "a", "c"] && rank_together(["z"], ["y"], 9) == ["y", "z"]
-    assert excerpt("one two  three deploy\nfour", "Deploy?", 12) == "…deploy four" && excerpt(" a  b ", "z", 9) == "a b"
 }
 
 priv fn test_fact(author: str, person: Option<str>, value: str, days: i64) -> Fact {

@@ -61,7 +61,7 @@ priv fn ago(secs: i64) -> str {
     "${secs / DAY} d ago"
 }
 priv fn since(at: Option<i64>) -> i64 needs { World } {
-    let n = now() - (at ?? 0)
+    let n = now() - std.num.max(at ?? 0, 0)
     if n < 0 { 0 } else { n }
 }
 

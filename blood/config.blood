@@ -13,10 +13,9 @@ pub struct Vars {
 
 pub fn Vars.load() -> Vars needs { Cli } fails { Failed } {
     let all: Map<str, str> = Map.new()
-    // What only a test sets: a release does not see it.
-    let tests = ["LIGHTBULB_CONNECT_PEERS", "LIGHTBULB_CONNECT_DIALOG", "LIGHTBULB_CONNECT_HOOK_CALLER", "LIGHTBULB_CONNECT_CLAUDE_HOME", "LIGHTBULB_CONNECT_NO_LAUNCHCTL", "LIGHTBULB_CONNECT_SESSION",
-        "LIGHTBULB_RELEASE_KEY", "LIGHTBULB_RELEASE_BASE", "LIGHTBULB_ALLOW_UNSIGNED"]
-    for kv in std.sys.Env.vars() { if DEBUG || !(kv.0.starts_with("LIGHTBULB_CONNECT_DEBUG_") || tests.any({ t => t == kv.0 })) { all.insert(var_name(kv.0), kv.1.clone()) } }
+    for kv in std.sys.Env.vars() {
+        if seen_as(kv.0, DEBUG) is .Some(k) { all.insert(k, kv.1.clone()) }
+    }
     let h = all.lookup(HOME_VAR) ?? ""
     let home = if h != "" { h } else { passwd_home() ?? "" }
     let dir = all.lookup("LIGHTBULB_CONNECT_HOME") ?? native("$home/.lightbulb/connect")
@@ -26,6 +25,14 @@ pub fn Vars.load() -> Vars needs { Cli } fails { Failed } {
 /// The variable that names the home folder.
 pub const HOME_VAR: str = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
 priv fn var_name(k: str) -> str { if std.os.target() is .Windows { k.upper() } else { k.clone() } }
+/// The name the variable `name` is looked up by, in whatever case Windows was given it; `None` for one that only
+/// a test sets, which a release does not see.
+priv fn seen_as(name: str, debug: bool) -> Option<str> {
+    let k = var_name(name)
+    let for_tests = k.starts_with("LIGHTBULB_CONNECT_DEBUG_") || ["LIGHTBULB_CONNECT_PEERS", "LIGHTBULB_CONNECT_DIALOG", "LIGHTBULB_CONNECT_HOOK_CALLER", "LIGHTBULB_CONNECT_CLAUDE_HOME", "LIGHTBULB_CONNECT_NO_LAUNCHCTL", "LIGHTBULB_CONNECT_SESSION",
+        "LIGHTBULB_RELEASE_KEY", "LIGHTBULB_RELEASE_BASE", "LIGHTBULB_ALLOW_UNSIGNED"].any({ t => t == k })
+    if for_tests && !debug { .None } else { .Some(k) }
+}
 
 pub fn Vars.get(v: Vars, k: str) -> Option<str> { v.all.lookup(k) }
 /// `k` when it is set to something.
@@ -205,6 +212,14 @@ pub fn write_file(path: str, text: str) needs { World } fails { Failed } {
 
 pub fn test_vars(dir: str) -> Vars { Vars { all: Map.new(), home: "/home/u", dir: dir.clone() } }
 
+test "a release does not see what tests set, however it is spelled" {
+    for k in ["LIGHTBULB_RELEASE_KEY", "LIGHTBULB_CONNECT_DEBUG_TTY"] {
+        assert seen_as(k, false) is .None && seen_as(k, true) == .Some(k.clone())
+        // Only Windows takes another case for the same name.
+        assert (seen_as(k.lower(), false) is .None) == (std.os.target() is .Windows)
+    }
+    assert seen_as("LIGHTBULB_CONNECT_HOME", false) is .Some(_)
+}
 test "settings are read, checked and set in place" {
     provide { Cli } {
         let t = std.test.TempDir.with_prefix("lb")?
