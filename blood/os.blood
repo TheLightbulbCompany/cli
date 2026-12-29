@@ -1,6 +1,5 @@
-/// The Mac's own calls: processes, the user, the computer's name. Port of `src/os/unix.rs` and
-/// `src/os/macos.rs`. Linux needs `process` from /proc before it can run; Windows' half is in the
-/// `win*.blood` files, which this calls.
+/// The Mac's and Linux's own calls: processes, the user, the computer's name. Port of `src/os/unix.rs`,
+/// `src/os/macos.rs` and `src/os/linux.rs`. Windows' half is in the `win*.blood` files, which this calls.
 namespace bloodline
 
 shareable extern service Os {
@@ -23,8 +22,8 @@ const SHORT_BSD_SIZE: u64 = 64
 const BSD_INFO: i32 = 3
 const BSD_SIZE: u64 = 136
 const PATH_MAX: u64 = 4096
-/// `pw_dir` in macOS's `struct passwd`.
-const PW_DIR: u64 = 48
+/// `pw_dir` in `struct passwd`.
+const PW_DIR: u64 = if std.os.linux() { 32 } else { 48 }
 pub const SIGTERM: i32 = 15
 pub const SIGKILL: i32 = 9
 
@@ -36,8 +35,71 @@ pub struct Process {
 
 priv struct ProcInfo { ppid: u32, birth: u64 }
 
-/// `pid`'s parent and birth, for any user's process; the birth reads 0 for another user's.
-priv fn info(pid: u32) -> ProcInfo needs { Os, Win } fails { Failed } {
+/// A file of /proc as text; `None` when it cannot be read.
+priv fn proc_text(name: str) -> Option<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("/proc/$name") catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(b))
+}
+/// The parent and start in `/proc/<pid>/stat`: `pid (comm) state ppid ...`. `comm` may hold spaces and
+/// parentheses, so fields count from the last `)`. Start: microseconds since boot, of ticks that are 100 a
+/// second to every program on x86-64 and ARM64.
+priv fn stat_of(line: str) -> Option<ProcInfo> {
+    let parts = line.split(")")
+    let f = parts[parts.len() - 1].split_whitespace()
+    if parts.len() < 2 || f.len() < 20 { return .None }
+    .Some(ProcInfo { ppid: (parse_n(f[1]) ?? return .None).to_u32(), birth: (parse_n(f[19]) ?? return .None) * 10_000 })
+}
+/// Bits above 2^45 us of uptime (about 1.1 years) that name this boot, the Rust version's, so a stored birth
+/// from an earlier boot never matches a new process. No boot id: 0.
+priv fn boot_tag() -> u64 needs { std.sys.Fs } { tag_of((proc_text("sys/kernel/random/boot_id") ?? "").trim()) }
+priv fn tag_of(id: str) -> u64 {
+    if id == "" { return 0 }
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    (h & 0x3FFFF) << 45
+}
+/// Linux's `info`. The birth is since boot, never a date: the boot's date (`btime`) moves with every step of
+/// the clock (WSL's), and then no stored session would match its own process.
+priv fn linux_info(pid: u32) -> ProcInfo needs { std.sys.Fs } fails { Failed } {
+    let i = stat_of(proc_text("$pid/stat") ?? fail Failed { why: "no process $pid" }) ?? fail Failed { why: "bad /proc stat" }
+    ProcInfo { ppid: i.ppid, birth: boot_tag() | i.birth }
+}
+/// `/proc/<pid>/exe`, less the ` (deleted)` Linux adds once the program was replaced: an agent updated while
+/// it runs is still that agent. A process that refuses the link (another user's, or one that may not be
+/// dumped) goes by its name; one that is gone is a failure, so that a walk through it fails closed.
+priv fn linux_executable(pid: u32) -> str needs { std.sys.Fs } fails { Failed } {
+    let gone = Failed { why: "no executable path for $pid" }
+    let to = std.sys.Fs.read_link("/proc/$pid/exe") catch { std.sys.IoError { kind, .. } => {
+        if !((kind is .Denied) || (kind is .NotPermitted)) { fail gone }
+        return by_name(proc_text("$pid/comm") ?? fail gone, proc_text("$pid/cmdline") ?? "")
+    } }
+    without_end(to, " (deleted)")
+}
+/// A process's name from `comm` (at most 15 bytes of its program's), or its first argument when that is an
+/// agent: `comm` drops the path `classify` also reads and cuts `codex-app-server`.
+priv fn by_name(comm: str, cmdline: str) -> str {
+    let first = cmdline.split("\0")[0].clone()
+    if classify(first) != "" { first } else { without_end(comm, "\n") }
+}
+/// Every process here, by its folder in /proc.
+priv fn linux_pids() -> Vec<u32> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return [] }
+    [parse_n(e.name).unwrap_or(0).to_u32() for e in all if parse_n(e.name) is .Some(_)]
+}
+/// Every process and its parent.
+pub fn linux_parents() -> Vec<(i32, i32)> needs { std.sys.Fs } {
+    let out: Vec<(i32, i32)> = []
+    for p in linux_pids() { if (try linux_info(p)) is .Ok(i) { out.push((p.to_i32(), i.ppid.to_i32())) } }
+    out
+}
+/// The processes whose working folder is `folder`.
+pub fn linux_running_in(folder: str) -> Vec<i32> needs { std.sys.Fs } {
+    [p.to_i32() for p in linux_pids() if (try std.sys.Fs.read_link("/proc/$p/cwd")).ok() == .Some(folder.clone())]
+}
+
+/// `pid`'s parent and birth, for any user's process; on a Mac the birth reads 0 for another user's.
+priv fn info(pid: u32) -> ProcInfo needs { std.sys.Fs, Os, Win } fails { Failed } {
+    if std.os.target() is .Linux { return linux_info(pid)? }
     let id = pid.to_i32()
     let short: Vec<u8> = Vec.filled(SHORT_BSD_SIZE, 0)
     let n = Os.proc_pidinfo(id, SHORT_BSD_INFO, 0, mut short, SHORT_BSD_SIZE.to_i32())
@@ -50,9 +112,10 @@ priv fn info(pid: u32) -> ProcInfo needs { Os, Win } fails { Failed } {
     ProcInfo { ppid: std.bytes.load_u32_le(short, 4), birth }
 }
 
-pub fn process(pid: u32) -> Process needs { Os, Win } fails { Failed } {
+pub fn process(pid: u32) -> Process needs { std.sys.Fs, Os, Win } fails { Failed } {
     if std.os.target() is .Windows { return win_process(pid)? }
     let i = info(pid)?
+    if std.os.target() is .Linux { return Process { pid, birth_micros: i.birth, executable: linux_executable(pid)? } }
     let path: Vec<u8> = Vec.filled(PATH_MAX, 0)
     let len = Os.proc_pidpath(pid.to_i32(), mut path, PATH_MAX.to_u32())
     if len <= 0 { fail Failed { why: "no executable path for $pid" } }
@@ -60,14 +123,20 @@ pub fn process(pid: u32) -> Process needs { Os, Win } fails { Failed } {
 }
 
 /// What started `child`; pid 0 on Windows when there is none to name.
-pub fn parent(child: Process) -> Process needs { Os, Win } fails { Failed } {
+pub fn parent(child: Process) -> Process needs { std.sys.Fs, Os, Win } fails { Failed } {
     if std.os.target() is .Windows { return win_parent(child)? }
     process(info(child.pid)?.ppid)?
 }
 
-pub fn started_ms(pid: u32) -> Option<u64> needs { Os, Win } {
+pub fn started_ms(pid: u32) -> Option<u64> needs { std.sys.Fs, Os, Win } {
     if std.os.target() is .Windows { return win_started_ms(pid) }
     let i = info(pid) catch { Failed { .. } => return .None }
+    if std.os.target() is .Linux {
+        for l in (proc_text("stat") ?? "").lines() {
+            if without_start(l, "btime ") is .Some(at) { return .Some((parse_n(at.trim()) ?? return .None) * 1000 + (i.birth & 0x1FFFFFFFFFFF) / 1000) }
+        }
+        return .None
+    }
     .Some(i.birth / 1000)
 }
 
@@ -79,7 +148,7 @@ pub fn exists(pid: u32) -> bool needs { Os, Win } {
 }
 
 /// Whether `pid` is still the process born at `birth`.
-pub fn is_alive(pid: u32, birth: u64) -> bool needs { Os, Win } {
+pub fn is_alive(pid: u32, birth: u64) -> bool needs { std.sys.Fs, Os, Win } {
     if std.os.target() is .Windows { return (try win_process(pid)).ok().map_or(false, { move p => p.birth_micros == birth }) }
     let i = info(pid) catch { Failed { .. } => return false }
     i.birth == birth
@@ -115,10 +184,32 @@ priv fn short_host(all: str) -> str {
 }
 
 test "this test runner has a readable parent" {
-    provide { Os, Win } {
+    provide { std.sys.SystemFs, Os, Win } {
         let me = process(my_pid())?
         assert me.birth_micros > 0 && is_absolute(me.executable)
         assert parent(me)?.pid > 0 && is_alive(me.pid, me.birth_micros) && !is_alive(me.pid, 5)
         assert is_absolute(passwd_home() ?? "")
+    }
+}
+
+test "Linux names a process, its parent and its birth" {
+    let i = stat_of("7 (a) b (c)) S 4 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 250 9 9") ?? fail Failed { why: "no stat" }
+    assert i.ppid == 4 && i.birth == 2_500_000 && stat_of("7 (a) S 4") is .None && stat_of("") is .None
+    // FNV-1a, as the Rust version has it.
+    assert tag_of("") == 0 && tag_of("a") == (0xaf63dc4c8601ec8c & 0x3FFFF) << 45
+    for n in ["claude", "codex", "cursor-agent", "grok", "grok-native", "opencode", "opencode.exe"] { assert classify(by_name("$n\n", "-bash\0")) != "" }
+    assert by_name("bash\n", "") == "bash" && classify(by_name("cua-spacesd\n", "/usr/bin/cua-spacesd\0-d\0")) == ""
+    assert classify(by_name("2.1.307\n", "/home/u/.local/share/claude/versions/2.1.307\0")) == "claude" && classify(by_name("2.1.307\n", "claude\0-p\0")) == "claude"
+    assert classify(by_name("codex-app-serve\n", "/home/u/.codex/app-server-daemon/bin/codex-app-server\0")) == "codex"
+    assert classify(by_name("node\n", "/home/u/.local/share/cursor-agent/versions/1/node\0")) == "cursor"
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Os, Win } {
+        if !(std.os.target() is .Linux) { return }
+        let me = my_pid()
+        assert linux_parents().any({ p => p.0 == me.to_i32() }) && process(1)?.executable != "" && (try process(999_999_999)).is_err()
+        assert linux_running_in(std.sys.Fs.resolve(".")?).contains(me.to_i32())
+        // Since boot, with this boot's tag; as a date it is about now.
+        assert process(me)?.birth_micros >> 45 == boot_tag() >> 45
+        let (at, t) = (started_ms(me) ?? 0, now().to_u64() * 1000)
+        assert at <= t + 2_000 && at + 3_600_000 > t
     }
 }

@@ -210,7 +210,7 @@ priv fn holds_session(p: Process, sessions: Vec<std.json.Value>, agent: str) -> 
 
 /// The process that holds the caller's session: the agent above us, or the first one above that which
 /// is the same agent and has one (an agent's helper process runs its tools).
-priv fn owner_of(v: Vars, me: Process, sessions: Vec<std.json.Value>) -> Process needs { Os, Win } {
+priv fn owner_of(v: Vars, me: Process, sessions: Vec<std.json.Value>) -> Process needs { std.sys.Fs, Os, Win } {
     let agent = classify(me.executable)
     if holds_session(me, sessions, "") || agent == "" { return me.clone() }
     let first = true

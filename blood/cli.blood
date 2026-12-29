@@ -150,7 +150,7 @@ pub fn cli_who(v: Vars, as_json: bool, all: bool) -> u8 needs { World } fails { 
 priv fn columns(all: bool, row: [str]) -> Vec<str> { [row[i].clone() for i in 0..row.len() if all || (i != 1 && i != 2)] }
 
 /// Whether an agent runs this program, or it cannot be told that none does.
-priv fn session_identity(v: Vars) -> bool needs { Os, Win } {
+priv fn session_identity(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
     v.has("LIGHTBULB_CONNECT_SESSION") || (try calling_agent(v, "")).is_ok() || !walked_to_a_person(v)
 }
 
@@ -266,8 +266,8 @@ pub fn cli_receipt(v: Vars, rid: str, from: Option<str>, as_json: bool) -> u8 ne
     0
 }
 
-/// How `folders_off` holds a folder: resolved, and lowercase, as macOS ignores case.
-priv fn folder_key(path: str) -> str needs { std.sys.Fs, Win } { without_end(resolved_folder(path), SEP).lower() }
+/// How `folders_off` holds a folder: resolved, and lowercase where case is ignored.
+priv fn folder_key(path: str) -> str needs { std.sys.Fs, Win } { same_case(without_end(resolved_folder(path), SEP)) }
 
 pub fn cli_folder(v: Vars, path: str, on: bool) -> u8 needs { Cli } fails { Failed } {
     let full = v.expand(path)

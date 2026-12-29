@@ -1,32 +1,36 @@
-"""Runs the repo's Rust suites on Windows against the Rust program and against the Blood one, and
+"""Runs the repo's Rust suites on a Windows or Linux machine against the Rust program and against the Blood one, and
 compares them test by test. Run from the repo's root:
-    python blood/windows-suites.py LOGDIR rust|blood [suite...]
-    python blood/windows-suites.py LOGDIR compare
+    python blood/suites.py LOGDIR rust|blood [suite...]
+    python blood/suites.py LOGDIR compare
 `compare` exits 1 when Blood fails a test that Rust passes. A test that failed is run again by itself;
-the table says when that passed. blood/WINDOWS.md has the numbers."""
-import glob, json, os, re, subprocess, sys
+the table says when that passed. blood/RESULTS.md has the numbers."""
+import glob, json, os, re, signal, subprocess, sys
 
 LIMIT = 600  # seconds a suite
 out = os.path.abspath(sys.argv[1])
 what = sys.argv[2]
 suites = sys.argv[3:] or sorted(os.path.basename(p)[:-3] for p in glob.glob("tests/*.rs"))
-starter = "target/debug/lightbulbw.exe"
+WINDOWS = os.name == "nt"
+starter = "target/debug/lightbulbw.exe"  # Windows only
 
 
 def sweep():
     """No suite inherits what an earlier one left running. Only for a machine of its own."""
     if os.environ.get("CI"):
-        for exe in ("lightbulb.exe", "lightbulbw.exe", "bloodline.exe", "bloodlinew.exe"):
-            subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True)
+        for name in ("lightbulb", "lightbulbw", "bloodline", "bloodlinew"):
+            subprocess.run(["taskkill", "/F", "/T", "/IM", name + ".exe"] if WINDOWS else ["pkill", "-9", "-x", name], capture_output=True)
 
 
 def run(log, env, suite, *args):
     with open(log, "w", encoding="utf-8") as f:
-        p = subprocess.Popen(["cargo", "test", "--test", suite, "--", *args], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+        p = subprocess.Popen(["cargo", "test", "--test", suite, "--", *args], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=not WINDOWS)
         try:
             p.wait(LIMIT)
         except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            if WINDOWS:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            else:
+                os.killpg(p.pid, signal.SIGKILL)
             f.write("\nTIMED OUT\n")
     sweep()
     text = open(log, encoding="utf-8", errors="replace").read()
@@ -47,11 +51,11 @@ def program(who):
     env = dict(os.environ)
     env.pop("LIGHTBULB_TEST_BIN", None)
     if who == "blood":
-        env["LIGHTBULB_TEST_BIN"] = os.path.abspath("blood/out/bloodline.exe")
+        env["LIGHTBULB_TEST_BIN"] = os.path.abspath("blood/out/bloodline" + (".exe" if WINDOWS else ""))
     os.makedirs(f"{out}/{who}", exist_ok=True)
     all_ = {}
     for s in suites:
-        if who == "blood":  # beside the Rust program; `upgrade` starts from that program, with its own
+        if who == "blood" and WINDOWS:  # beside the Rust program; `upgrade` starts from that program, with its own
             with open(starter, "wb") as f:
                 f.write(rust_starter if s == "upgrade" else open("blood/out/bloodlinew.exe", "rb").read())
         got = run(f"{out}/{who}/{s}.log", env, s)
@@ -65,11 +69,12 @@ def program(who):
 
 
 if what != "compare":
-    rust_starter = open(starter, "rb").read()
+    rust_starter = open(starter, "rb").read() if WINDOWS else b""
     try:
         got = program(what)
     finally:
-        open(starter, "wb").write(rust_starter)
+        if WINDOWS:
+            open(starter, "wb").write(rust_starter)
     json.dump(got, open(f"{out}/{what}.json", "w"), indent=1)
     sys.exit(0)
 

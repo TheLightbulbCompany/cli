@@ -11,6 +11,10 @@ Package {
             libs: ["lightbulb_iroh", "advapi32", "crypt32", "user32", "comctl32", "wtsapi32", "userenv", "iphlpapi", "ntdll", "dbghelp"]
             ld_flags: ["-Wl,/DELAYLOAD:comctl32.dll"]
         }
-        linux: Link { libs: ["sqlite3", "lightbulb_iroh"], lib_dirs: ["vendor/lib"] }
+        // Static, with musl (`build-linux.sh`), so it runs on any distribution, as the Rust releases do.
+        linux: Link {
+            c_sources: ["vendor/sqlite/sqlite3.c"], c_flags: ["-DSQLITE_ENABLE_FTS5", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION"], lib_dirs: ["vendor/lib"]
+            libs: ["lightbulb_iroh", "unwind"]
+        }
     }
 }

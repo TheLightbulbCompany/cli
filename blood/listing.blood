@@ -97,7 +97,7 @@ pub fn waiting_word(what: str) -> str {
 }
 
 /// The listed sessions whose process runs; `files` are Claude's own, for how to reach each.
-pub fn to_sessions(listed: Vec<Listed>, member: str, files: Vec<Session>) -> Vec<Session> needs { Os, Win } {
+pub fn to_sessions(listed: Vec<Listed>, member: str, files: Vec<Session>) -> Vec<Session> needs { std.sys.Fs, Os, Win } {
     let out: Vec<Session> = []
     for l in listed {
         let .Some(pid) = l.pid else { continue }

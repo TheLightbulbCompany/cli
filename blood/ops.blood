@@ -7,7 +7,7 @@ namespace bloodline
 pub struct Caller { pid: Option<u32>, agent: bool = false }
 
 /// Whether nothing above it is an agent, and it does not say it is one's.
-pub fn Caller.is_person(c: Caller, v: Vars) -> bool needs { Os, Win } {
+pub fn Caller.is_person(c: Caller, v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
     if c.agent { return false }
     let .Some(pid) = c.pid else { return false }
     for s in ancestors_from(v, pid) {
@@ -17,7 +17,7 @@ pub fn Caller.is_person(c: Caller, v: Vars) -> bool needs { Os, Win } {
     true
 }
 /// Whether process `p` runs it.
-priv fn Caller.is_under(c: Caller, v: Vars, p: (u32, u64)) -> bool needs { Os, Win } {
+priv fn Caller.is_under(c: Caller, v: Vars, p: (u32, u64)) -> bool needs { std.sys.Fs, Os, Win } {
     let .Some(pid) = c.pid else { return false }
     for s in ancestors_from(v, pid) {
         let .Ok(x) = s else { return false }
@@ -59,7 +59,7 @@ pub fn owns(d: Daemon, who: Caller, claimed: Option<(u32, u64)>, key: str) -> bo
 pub fn must_own(d: Daemon, who: Caller, claimed: Option<(u32, u64)>, key: str) needs { World } fails { Nope, Failed } {
     if !owns(d, who, claimed, key)? { fail refusal("not_owner") }
 }
-pub fn must_be_person(d: Daemon, who: Caller) needs { Os, Win } fails { Nope } { if !who.is_person(d.v) { fail refusal("not_a_person") } }
+pub fn must_be_person(d: Daemon, who: Caller) needs { std.sys.Fs, Os, Win } fails { Nope } { if !who.is_person(d.v) { fail refusal("not_a_person") } }
 priv fn key_in(b: std.json.Value) -> str fails { Nope } { field(b, "key") ?? fail nope("bad_request") }
 
 /// Every operation but `subscribe` and `inbox`, which need the connection.

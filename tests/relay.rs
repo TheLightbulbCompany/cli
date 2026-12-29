@@ -78,6 +78,76 @@ async fn messages_flow_via_relay_when_direct_is_blocked() {
     assert!(!log.contains("via the relay"));
 }
 
+/// An HTTP proxy to any name's port on this computer; the names asked for.
+async fn proxy() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let asked = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = vec![];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match s.read_u8().await {
+                        Ok(b) => head.push(b),
+                        Err(_) => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let mut words = head.split_whitespace();
+                let (Some(how), Some(to)) = (words.next(), words.next()) else {
+                    return;
+                };
+                // `CONNECT host:port`, else `GET http://host:port/path`.
+                let to = to.trim_start_matches("http://");
+                let to = to.split('/').next().unwrap().to_string();
+                let port = to.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+                seen.lock().unwrap().push(to);
+                let mut far = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap();
+                match how {
+                    "CONNECT" => s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap(),
+                    _ => far.write_all(head.as_bytes()).await.unwrap(),
+                }
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut far).await;
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// A hosted agent's computer: the only way out is an HTTP proxy, UDP goes nowhere, and names are
+/// for the proxy to look up. The relay's name here is known to the proxy alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn behind_a_proxy_messages_go_through_it_to_the_relay() {
+    let (server, _) = relay_server(0).await;
+    let relay = format!("relay.invalid:{}", server.http_addr().unwrap().port());
+    let (proxy, asked) = proxy().await;
+    let (a, b) = (Env::new(), Env::new());
+    seed_pair(&a, &b);
+    let cfg = format!("relay = \"http://{relay}\"\n");
+    b.daemon(false, &cfg, &[("HTTP_PROXY", proxy.clone())]);
+    // A knows B's address, and does not use it.
+    a.daemon(false, &cfg, &[("http_proxy", proxy), peers(&[&b])]);
+    until(30, "both online through the proxy", || {
+        online(&a) && online(&b)
+    });
+    until(30, "A's relay is up", || a.status()["relay"] == "ok");
+    assert_eq!(a.status()["peers"]["direct"], 0);
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|h| *h == relay), "{asked:?}");
+    let (sa, sb) = (session(&a, "a1"), session(&b, "b1"));
+    a.send(&sa, &sb, "there", "r1", None);
+    assert_eq!(b.take_one(&sb)["text"], "there");
+    b.send(&sb, &sa, "and back", "r2", None);
+    assert_eq!(a.take_one(&sa)["text"], "and back");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_down_keeps_mail_queued() {
     // The relay comes back on this same port, so at the same URL.

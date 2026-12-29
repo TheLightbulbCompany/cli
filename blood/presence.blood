@@ -8,11 +8,13 @@ pub const WEEK: i64 = 604_800
 const JOBS_PER_READ: u64 = 200
 const SECOND: u64 = 1_000_000_000
 
-/// Whether a folder, or one above it, is switched off. macOS ignores case.
+/// `path` as its disk tells it from others: a Mac's and Windows' ignore case.
+pub fn same_case(path: str) -> str { if std.os.target() is .Linux { path.clone() } else { path.lower() } }
+/// Whether a folder, or one above it, is switched off.
 pub fn folder_hidden(off: Vec<str>, cwd: str) -> bool {
-    let c = cwd.lower()
+    let c = same_case(cwd)
     for o in off {
-        let x = without_end(o.lower(), SEP)
+        let x = without_end(same_case(o), SEP)
         if c == x || c.starts_with("$x$SEP") { return true }
     }
     false
@@ -165,7 +167,7 @@ priv fn record_sessions(d: Daemon, rows: Vec<SessionRow>, mut live: Vec<Session>
     }
 }
 
-priv fn ended_reason(r: SessionRow, listing: Option<Listing>) -> str needs { Os, Win } {
+priv fn ended_reason(r: SessionRow, listing: Option<Listing>) -> str needs { std.sys.Fs, Os, Win } {
     if r.provider == "claude" && listing is .Some(l) && l.rows.any({ j => j.over() && j.pid is .None && r.conversation == .Some(j.conversation.clone()) }) { return "job-done" }
     if r.pid is .Some(p) && r.birth_micros is .Some(b) && is_alive(p.to_u32(), b.to_u64()) { "moved-on" } else { "process-exited" }
 }

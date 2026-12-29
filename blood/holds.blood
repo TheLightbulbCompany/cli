@@ -80,7 +80,10 @@ priv fn show_one(d: Daemon, id: str, text: str, buttons: Vec<str>) -> Option<str
         args = ["ask-person", "--", "Bloodline", text.clone()]
         args.append_cloned(buttons)
     }
-    let child = std.sys.spawn_io(command(d.v.some("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT") ?? program, args, 0), .{ stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+    if d.v.some("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT") is .Some(p) { program = p }
+    // Linux shows none: `bloodline approve` and `decline` answer.
+    else if std.os.target() is .Linux { return .None }
+    let child = std.sys.spawn_io(command(program, args, 0), .{ stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
         std.sys.IoError { kind, .. } => {
             log("dialog $id: no answer: ${io_text(kind)}")
             return .None

@@ -365,7 +365,8 @@ pub fn join_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value need
     let (computer, team, solo) = d.state.with { mut s => (s.config.computer.trim().clone(), s.roster.team_name.clone(), s.roster.is_solo(me)) }
     if !solo { return joined("refused", .Some("already_in_team"), team, 0) }
     if !is_name(name) || !is_name(computer) { return turned_down("bad_name") }
-    if !who.is_person(d.v) {
+    // Only where the Spark app runs, whose agents a web page can drive.
+    if !(std.os.target() is .Linux) && !who.is_person(d.v) {
         let from = ""
         if field(b, "ticket") is .Some(l) {
             // One that cannot be used asks nobody.

@@ -2,13 +2,19 @@
 /// Only for the real home, and never with `LIGHTBULB_CONNECT_NO_LAUNCHCTL`.
 namespace bloodline
 
+/// Whether the system keeps the service running. Linux has none we write: a command starts the service when it
+/// needs it, or a person runs `bloodline daemon`.
+pub const HAS_JOB: bool = !(std.os.target() is .Linux)
+/// What `daemon --install` and `--uninstall` say there.
+pub const NO_JOB: str = "Bloodline's background service is macOS-only; run bloodline daemon."
+
 const LABEL: str = "company.thelightbulb.bloodline"
 /// The job's label before 0.12.0.
 const OLD_LABEL: str = "company.thelightbulb.connect"
 
 pub fn plist_path(home: str) -> str { "$home/Library/LaunchAgents/$LABEL.plist" }
 priv fn old_plist(home: str) -> str { "$home/Library/LaunchAgents/$OLD_LABEL.plist" }
-pub fn job_installed(v: Vars) -> bool needs { std.sys.Fs } { if std.os.target() is .Windows { task_installed(v) } else { is_there(plist_path(v.home)) } }
+pub fn job_installed(v: Vars) -> bool needs { std.sys.Fs } { if std.os.target() is .Windows { task_installed(v) } else { HAS_JOB && is_there(plist_path(v.home)) } }
 
 priv fn launchctl(args: Vec<str>) -> bool needs { std.sys.Process } {
     is_ok(std.sys.Process.run_status(command("launchctl", args, 0)) catch { _ => return false })

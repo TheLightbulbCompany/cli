@@ -22,7 +22,7 @@ run on a person's PC with real agents: the steps below are for that.
 
 ## Results on Windows
 
-2026-12-28, run 52410492325, one machine for both programs, the test build of each. `windows-suites.py` runs
+2026-12-28, run 52410492325, one machine for both programs, the test build of each. `suites.py` runs
 every suite in `../tests` and compares them test by test.
 
 | | Rust | Blood |

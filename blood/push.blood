@@ -2,14 +2,15 @@
 /// Port of `src/agents/claude.rs` and `src/agents/codex.rs`.
 namespace bloodline
 
-const SOL_LOCAL: i32 = 0
-const LOCAL_PEERPID: i32 = 2
+/// The option that tells it: `LOCAL_PEERPID` on a Mac, `SO_PEERCRED`, which starts with it, on Linux.
+const SOL_LOCAL: i32 = if std.os.linux() { 1 } else { 0 }
+const LOCAL_PEERPID: i32 = if std.os.linux() { 17 } else { 2 }
 
 /// The process at the other end of a socket.
 pub fn peer_pid(fd: std.os.Fd) -> Option<u32> needs { std.os.Libc } {
     if std.os.target() is .Windows { return .None }
     let p = std.os.get_option(fd, SOL_LOCAL, LOCAL_PEERPID) catch { std.os.Errno { .. } => return .None }
-    .Some(p.to_u32())
+    if p > 0 { .Some(p.to_u32()) } else { .None }
 }
 
 pub fn push_claude(s: Session, text: str) needs { World } fails { Failed } {

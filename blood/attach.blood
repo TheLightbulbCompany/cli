@@ -225,7 +225,7 @@ priv fn fetch_file(d: Daemon, key: str, f: FileRef) needs { World } fails { Fail
         if text_of(head, "t") != "file_head" || field(head, "refused") is .Some(_) { fail Failed { why: "refused" } }
         if int_of(head, "size") != .Some(f.size.to_i64()) { fail Failed { why: "another size" } }
         // Appended to: O_NOFOLLOW, as the store is only ours but the name is known.
-        let out = open_mode(part, O_APPEND | 256, 384) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+        let out = open_mode(part, O_APPEND | std.os.o_nofollow(), 384) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
         defer std.sys.Fs.close_quiet(move out)
         while at < f.size {
             // What is past its size is not read.
@@ -355,6 +355,8 @@ priv fn hex_of(n: u64) -> str { if n < 16 { "0123456789abcdef"[n..n + 1].clone()
 /// As a browser does, so the system asks before it runs.
 priv fn mark_downloaded(path: str) -> bool needs { World } {
     if std.os.target() is .Windows { return (try write_private("$path:Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n")).is_ok() }
+    // Linux has no mark for a downloaded file.
+    if std.os.target() is .Linux { return true }
     let mark = "0081;${hex_of(now().to_u64())};Bloodline;"
     Os.setxattr(c_str(path), c_str("com.apple.quarantine"), mark, mark.len(), 0, 0) == 0
 }

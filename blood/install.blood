@@ -3,16 +3,17 @@
 namespace bloodline
 
 const RELEASES: str = "https://github.com/TheLightbulbCompany/cli/releases"
-/// This build's release asset; `install.ps1` picks the same one.
+/// This build's release asset; `install.sh` and `install.ps1` pick the same one.
 priv fn asset() -> str {
-    if !(std.os.target() is .Windows) { return "bloodline-macos-arm64.tar.gz" }
+    if std.os.target() is .MacOs { return "bloodline-macos-arm64.tar.gz" }
+    if std.os.target() is .Linux { return if std.os.host_cpu() is .Aarch64 { "bloodline-linux-arm64.tar.gz" } else { "bloodline-linux-x86_64.tar.gz" } }
     if std.os.host_cpu() is .Aarch64 { "bloodline-windows-arm64.zip" } else { "bloodline-windows-x86_64.zip" }
 }
 /// What a release holds: on Windows the starter too, first, as it is put in place first.
 priv fn programs() -> Vec<str> { if std.os.target() is .Windows { ["bloodlinew.exe", "bloodline.exe"] } else { ["bloodline"] } }
 /// What is installed: on Windows the old name too, as a copy (a link needs rights there).
 priv fn installed() -> Vec<str> { if std.os.target() is .Windows { ["bloodlinew.exe", "bloodline.exe", "lightbulb.exe"] } else { ["bloodline"] } }
-/// The key (Ed25519) that signs the `.sha256` of each Windows release; its private half lives only on the
+/// The key (Ed25519) that signs the `.sha256` of each Linux and Windows release; its private half lives only on the
 /// signing Mac. macOS pins the program's own signature instead.
 const RELEASE_KEY: str = "5f56f67cef035900bfae7bca33e1ee5612dab82fb8d9ae3e317682d09a6a78df"
 const SETUP_VERSION: str = "setup-version"
@@ -105,7 +106,7 @@ priv fn install_alias(v: Vars, exe: str, person: bool) -> str needs { World } fa
         Failed { why } => fail Failed { why },
     }
     if (v.get("PATH") ?? "").split(":").any({ d => d == "${v.home}/.local/bin" }) { return "Command: bloodline" }
-    let profile = match file_name(v.get("SHELL") ?? "") { "zsh" => ".zshrc", "bash" => ".bash_profile", _ => ".profile" }
+    let profile = match file_name(v.get("SHELL") ?? "") { "zsh" => ".zshrc", "bash" => if std.os.target() is .Linux { ".bashrc" } else { ".bash_profile" }, _ => ".profile" }
     if person && add_to_path("${v.home}/$profile") {
         return "Command: bloodline (added ~/.local/bin to your PATH in ~/$profile; open a new terminal, or run $canon now)"
     }
@@ -191,7 +192,10 @@ priv fn running_version(v: Vars) -> Option<str> needs { World } {
 /// Makes the service that runs be version `want` of `exe`, started at login.
 priv fn ensure_service(v: Vars, exe: str, want: Option<str>) -> u8 needs { World } fails { Failed } {
     let running = running_version(v)
-    if running is .None || running != want || !job_current(v, exe) || old_job_left(v) {
+    if !HAS_JOB {
+        // One of another version makes way for this one.
+        if running is .Some(_) && running != want && (try stop_daemon(v)) is .Err(e) { warn("Background service: ${e.why}") }
+    } else if running is .None || running != want || !job_current(v, exe) || old_job_left(v) {
         let done = try install_job(v, exe)
         if done is .Err(e) { warn("Background service: ${e.why}") }
     } else { job_load(v) }
@@ -214,10 +218,12 @@ pub fn cli_service_start(v: Vars) -> u8 needs { World } fails { Failed } {
     ensure_service(v, canon, want)?
 }
 pub fn cli_daemon_install(v: Vars) -> u8 needs { World } fails { Failed } {
+    if !HAS_JOB { warn(NO_JOB); return 2 }
     let _ = install_running(v, false)?
     install_job(v, canonical_exe(v.home))?
 }
 pub fn cli_daemon_uninstall(v: Vars) -> u8 needs { World } fails { Failed } {
+    if !HAS_JOB { warn(NO_JOB); return 2 }
     require_person(v)?
     job_uninstall(v)?
     stop_daemon(v)?
@@ -261,7 +267,7 @@ priv fn install_release(v: Vars, base: str, tag: str) -> bool needs { World } fa
     curl("$base/${asset()}.sha256", sums, 600)?
     // Release builds for the Mac are signed by Apple's certificate; the key there is a test's.
     let own_key: Option<str> = if DEBUG { v.get("LIGHTBULB_RELEASE_KEY") } else { .None }
-    let k = own_key ?? (if std.os.target() is .Windows { RELEASE_KEY.clone() } else { "" })
+    let k = own_key ?? (if std.os.target() is .MacOs { "" } else { RELEASE_KEY.clone() })
     if k != "" {
         curl("$base/${asset()}.sha256.sig", "$sums.sig", 600)?
         let key = std.enc.hex_decode_vec(k) catch { _ => [] }
@@ -356,7 +362,7 @@ pub fn cli_setup(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
         say(if remove { "${agent_name(r.name)}: removed" } else { r.line() })
         if a.has("verbose") { for f in r.wrote { say("  wrote $f") } }
     }
-    if remove { return cli_daemon_uninstall(v)? }
+    if remove { return if HAS_JOB { cli_daemon_uninstall(v)? } else { 0 } }
     v.ready()?
     let model = false
     if !keep {
@@ -374,7 +380,7 @@ pub fn cli_setup(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
         }
     }
     let _ = try write_mode("${v.dir}/$SETUP_VERSION", VERSION, 420)
-    if refresh {
+    if refresh && HAS_JOB {
         // The service runs this one after an update: its job must not be taken from under it.
         job_refresh(v, exe)?
         say("Background service: left running (starts at login).")
@@ -433,9 +439,9 @@ pub fn cli_doctor(v: Vars) -> u8 needs { World } fails { Failed } {
             let blocked = lan != "off" && lan != "no network" && firewall_blocks(v, canonical_exe(v.home))
             rows.push(("Local network", if blocked { "limited. $FIREWALL_BLOCKS" } else { lan }, ""))
         }
-    } else if text_of(status, "lan") == "blocked" { rows.push(("Local network", "blocked by macOS", "Allow bloodline in System Settings > Privacy & Security > Local Network")) }
-    let job = job_status(v)
-    if !job_installed(v) { rows.push(("Starts at login", "no", setup.clone())) } else if !job.enabled { rows.push(("Starts at login", "no (disabled)", setup.clone())) } else {
+    } else if std.os.target() is .MacOs && text_of(status, "lan") == "blocked" { rows.push(("Local network", "blocked by macOS", "Allow bloodline in System Settings > Privacy & Security > Local Network")) }
+    let job = if HAS_JOB { job_status(v) } else { JobStatus { enabled: false, loaded: false } }
+    if !HAS_JOB {} else if !job_installed(v) { rows.push(("Starts at login", "no", setup.clone())) } else if !job.enabled { rows.push(("Starts at login", "no (disabled)", setup.clone())) } else {
         rows.push(("Starts at login", if job.loaded { "yes" } else { "yes (not loaded now; run bloodline setup to load it)" }, ""))
     }
     if is_there(v.dir) {
@@ -482,6 +488,8 @@ priv fn update_self(v: Vars) -> bool needs { World } fails { Failed } {
     let tag = latest_tag(own)?
     if !should_update(VERSION, tag, std.text.trim(read_opt("${v.dir}/$LAST_UPDATE") ?? "")) { return false }
     let full = if tag.starts_with("v") { tag } else { "v$tag" }
+    // Nothing would start the new one.
+    if !HAS_JOB { log("auto-update: $full is available; run: bloodline update"); return false }
     if !install_release(v, own ?? "$RELEASES/download/$full", full)? { fail Failed { why: "checksum mismatch; nothing changed" } }
     log("auto-update: installed $full; restarting")
     let _ = try write_private("${v.dir}/$LAST_UPDATE", full)

@@ -1,0 +1,91 @@
+name: blood-linux
+# Builds the Blood version on a real Linux machine of each processor, and runs the repo's Rust suites there against
+# the Rust program and the Blood one. Nothing is released.
+on:
+  push:
+    branches: [prasiddha/blood-cli]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash # it fails a step when any part of a pipe does
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both are standard runners: not charged for a public repo.
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            blood/iroh-shim
+          cache-on-failure: true
+      - name: Install Blood and what it links with
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-tools clang lld qemu-user
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        id: build
+        run: blood/build-linux.sh
+      - name: Build the release
+        run: blood/build-linux.sh release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodline-linux-${{ matrix.arch }}-release-unsigned
+          path: blood/out-release/bloodline
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TEST-ONLY-bloodline-linux-${{ matrix.arch }}
+          path: blood/out/bloodline
+          if-no-files-found: error
+      - name: Old and small distributions, old processors
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: blood/linux-runs.sh
+      - name: Tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: blood
+        timeout-minutes: 25
+        run: BLOOD_CPU=generic BLOOD_NATIVE_TARGET="$(uname -m)-unknown-linux-musl" blood test --timeout 120
+      - name: Build the Rust program and its suites
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --no-run
+      # As on a hosted agent's computer: UDP goes nowhere, and the only way out is an HTTP proxy.
+      - name: Behind a proxy, with no UDP
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for program in target/debug/lightbulb blood/out/bloodline; do
+            echo "$program"
+            sudo env "PATH=$PATH" "HOME=$HOME" "LIGHTBULB_TEST_BIN=$PWD/$program" unshare -n sh -ec '
+              ip link set lo up
+              iptables -A OUTPUT -p udp -j DROP
+              exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups cargo test --test relay behind_a_proxy'
+          done
+      - name: Rust suites, Rust program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 40
+        run: python3 blood/suites.py "$RUNNER_TEMP/suites" rust
+      - name: Rust suites, Blood program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 60
+        run: python3 blood/suites.py "$RUNNER_TEMP/suites" blood
+      - name: Compare
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 blood/suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suite-logs-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/suites

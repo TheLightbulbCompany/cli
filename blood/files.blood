@@ -1,11 +1,9 @@
 /// Files and folders, private ones above all. Port of `os::files` in `src/os/unix.rs`.
 namespace bloodline
 
-const O_WRONLY: i32 = 1
-const O_CREAT: i32 = 512
-const O_TRUNC: i32 = 1024
-const O_EXCL: i32 = 2048
-const O_APPEND: i32 = 8
+const O_TRUNC: i32 = std.os.O_TRUNC
+const O_EXCL: i32 = std.os.O_EXCL
+const O_APPEND: i32 = std.os.O_APPEND
 
 /// The text of `path`; `None` when it is not there or cannot be read.
 pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
@@ -68,7 +66,7 @@ pub fn private_dir(path: str) needs { std.sys.Fs, Os, Win } fails { std.sys.IoEr
 pub fn open_mode(path: str, extra: i32, mode: u32) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     // A new file takes its folder's list there, which for the state folder is this user alone.
     if std.os.target() is .Windows { return std.sys.Fs.open(path, if extra & O_EXCL != 0 { .CreateNew } else if extra & O_TRUNC != 0 { .Truncate } else if extra & O_APPEND != 0 { .Append } else { .ReadWriteCreate })? }
-    std.os.open(path, O_WRONLY | O_CREAT | extra, mode) catch {
+    std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | extra, mode) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
 }

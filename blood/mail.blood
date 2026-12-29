@@ -49,7 +49,7 @@ pub fn meta_of(v: std.json.Value) -> std.json.Value {
     obj(move p)
 }
 
-priv fn is_live(s: Store, key: str) -> bool needs { Sqlite, Os, Win } fails { Failed } {
+priv fn is_live(s: Store, key: str) -> bool needs { std.sys.Fs, Sqlite, Os, Win } fails { Failed } {
     let .Some(r) = s.session(key)? else { return false }
     let .Some(pid) = r.pid else { return false }
     let .Some(b) = r.birth_micros else { return false }
@@ -73,7 +73,7 @@ pub fn Store.advance(s: Store, from: str, request_id: str, state: str, reason: O
     true
 }
 
-pub fn Store.receipt(s: Store, from: str, request_id: str) -> Option<Receipt> needs { Sqlite, Os, Win } fails { Failed } {
+pub fn Store.receipt(s: Store, from: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, Sqlite, Os, Win } fails { Failed } {
     let r = s.db.query("SELECT r.state, r.reason, r.\"limit\", r.updated_at, m.to_key, m.id FROM receipts r LEFT JOIN messages m ON m.from_key = r.from_key AND m.request_id = r.request_id WHERE r.from_key = ?1 AND r.request_id = ?2", [t(from), t(request_id)])?
     if r.len() == 0 { return .None }
     let state = r.text(0, "state")

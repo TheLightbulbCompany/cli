@@ -65,17 +65,17 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 40
-        run: python blood/windows-suites.py "$RUNNER_TEMP/suites" rust
+        run: python blood/suites.py "$RUNNER_TEMP/suites" rust
       - name: Rust suites, Blood program
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 60
-        run: python blood/windows-suites.py "$RUNNER_TEMP/suites" blood
+        run: python blood/suites.py "$RUNNER_TEMP/suites" blood
       - name: Compare
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
-          python blood/windows-suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"
+          python blood/suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

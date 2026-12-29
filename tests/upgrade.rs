@@ -1,7 +1,6 @@
 //! A computer that runs `lightbulb` (this crate's program) gets `bloodline` (the Blood version, in
 //! `$LIGHTBULB_TEST_BIN`): one of everything after it, none under the old name, the same key, and the
 //! old command still works. Without `$LIGHTBULB_TEST_BIN` there is nothing to upgrade to.
-#![cfg(not(target_os = "linux"))]
 
 mod common;
 
@@ -328,7 +327,12 @@ fn the_old_ones_automatic_update_ends_in_the_new_one() {
     until(90, "it has set itself up", || {
         #[cfg(windows)]
         return task_xml(home).contains("bloodlinew.exe");
-        #[cfg(unix)]
+        // There is no such entry on Linux: every agent then.
+        #[cfg(target_os = "linux")]
+        return settings(home).iter().all(|(n, t)| {
+            n.ends_with("-backup") || !t.contains("lightbulb/connect/bin/lightbulb")
+        });
+        #[cfg(target_os = "macos")]
         !home
             .join("Library/LaunchAgents/company.thelightbulb.connect.plist")
             .exists()
@@ -346,6 +350,63 @@ fn the_old_ones_automatic_update_ends_in_the_new_one() {
     assert!(canon.is_file());
     stop();
     let _ = { service }.wait();
+}
+
+/// `lightbulb update`, the only way on Linux: the old program checks the new release and puts it in its own
+/// place, and that one sets the rest up.
+#[cfg(target_os = "linux")] // unix only: a Mac's and Windows' releases carry more, see above
+#[test]
+fn the_old_ones_update_command_ends_in_the_new_one() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use lightbulb::cli::ASSET;
+    use sha2::{Digest, Sha256};
+    if nothing_to_upgrade_to() {
+        return;
+    }
+    let (e, rel) = (Env::new(), tempfile::tempdir().unwrap());
+    let (home, rel) = (e.home.path(), rel.path());
+    agents(home);
+    person(&e, OLD, &["setup", "--no-model"]);
+    let key = e.identity().key;
+    assert_eq!(e.status()["version"], env!("CARGO_PKG_VERSION"));
+
+    // The release, under the old names: that is what the old program takes.
+    let program = rel.join("lightbulb");
+    std::fs::copy(bin_exe(), &program).unwrap();
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(rel).args(["-czf"]).arg(rel.join(ASSET));
+    assert!(tar.arg("lightbulb").status().unwrap().success());
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let hex = |b: &[u8]| data_encoding::HEXLOWER.encode(b);
+    let sum = hex(&Sha256::digest(std::fs::read(rel.join(ASSET)).unwrap()));
+    let sum = format!("{sum}  {ASSET}\n");
+    let sig = signer.sign(sum.as_bytes()).to_bytes();
+    std::fs::write(rel.join(format!("{ASSET}.sha256")), sum).unwrap();
+    std::fs::write(rel.join(format!("{ASSET}.sha256.sig")), sig).unwrap();
+    std::fs::write(rel.join("latest"), format!("v{}\n", version())).unwrap();
+
+    let old = beside(&canonical(home), "lightbulb");
+    let base = format!("LIGHTBULB_RELEASE_BASE=file://{}", rel.display());
+    let key_is = format!(
+        "LIGHTBULB_RELEASE_KEY={}",
+        hex(signer.verifying_key().as_bytes())
+    );
+    let argv = ["/usr/bin/env", &base, &key_is, old.to_str().unwrap()];
+    let o = e.detached(&[&argv[..], &["update"]].concat(), "");
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+
+    // One service, the new one, and the same computer to its team.
+    assert_eq!(e.status()["version"], version());
+    assert_eq!(e.identity().key, key);
+    for p in [&old, &canonical(home)] {
+        assert_eq!(std::fs::read(p).unwrap(), std::fs::read(bin_exe()).unwrap());
+    }
+    for (name, text) in settings(home) {
+        assert!(
+            name.ends_with("-backup") || !text.contains("connect/bin/lightbulb"),
+            "{name}: {text}"
+        );
+    }
 }
 
 /// The old job is taken out of launchd before the new one goes in.

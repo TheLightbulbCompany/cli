@@ -385,12 +385,14 @@ pub fn decline_holds(d: Daemon, ids: Vec<i64>, why: str, by: str, reason: Option
 /// On Windows a job holds them, and ends with this service.
 priv fn descendants(root: u32) -> Vec<i32> needs { World } {
     if std.os.target() is .Windows { return [] }
-    let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("/bin/ps", ["-A", "-o", "pid=,ppid="], 10_000_000_000))
-    let .Some(ps) = o else { return [] }
     let rows: Vec<(i32, i32)> = []
-    for l in ps.stdout.lines() {
-        let f = l.split_whitespace()
-        if f.len() == 2 && parse_n(f[0]) is .Some(a) && parse_n(f[1]) is .Some(b) { rows.push((a.to_i32(), b.to_i32())) }
+    if std.os.target() is .Linux { rows = linux_parents() } else {
+        let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("/bin/ps", ["-A", "-o", "pid=,ppid="], 10_000_000_000))
+        let .Some(ps) = o else { return [] }
+        for l in ps.stdout.lines() {
+            let f = l.split_whitespace()
+            if f.len() == 2 && parse_n(f[0]) is .Some(a) && parse_n(f[1]) is .Some(b) { rows.push((a.to_i32(), b.to_i32())) }
+        }
     }
     let next: Vec<i32> = [root.to_i32()]
     let found: Vec<i32> = []
@@ -405,6 +407,7 @@ priv fn running_in(folder: str) -> Vec<i32> needs { World } {
     if std.os.target() is .Windows { return [] }
     let real = (try real_path(folder)).unwrap_or("")
     if real == "" { return [] }
+    if std.os.target() is .Linux { return [p for p in linux_running_in(real) if p != my_pid().to_i32()] }
     let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fpn", "+d", real.clone()], 30_000_000_000))
     let .Some(out) = o else { return [] }
     let pid: i32 = 0

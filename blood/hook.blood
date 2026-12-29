@@ -135,7 +135,7 @@ test "a folder whose letters were lost is found when only one fits" {
 pub fn proc_json(p: Process) -> std.json.Value { obj([("pid", jn(p.pid.to_i64())), ("birth_micros", jn(p.birth_micros.to_i64()))]) }
 
 /// The agent that ran this program: `agent`, or any for "".
-pub fn calling_agent(v: Vars, agent: str) -> Process needs { Os, Win } fails { CallerError } {
+pub fn calling_agent(v: Vars, agent: str) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
     if pinned_caller(v) is .Some(r) {
         return match r {
             .Ok(p) => {

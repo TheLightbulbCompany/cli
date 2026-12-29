@@ -32,12 +32,12 @@ pub fn io_text(kind: std.sys.IoKind) -> str {
         .Exists => "File exists (os error 17)",
         .NotDir => "Not a directory (os error 20)",
         .IsDir => "Is a directory (os error 21)",
-        .NotEmpty => "Directory not empty (os error 66)",
+        .NotEmpty => "Directory not empty (os error ${std.os.ENOTEMPTY})",
         .Invalid => "Invalid argument (os error 22)",
         .TimedOut => "timed out",
         .BrokenPipe => "Broken pipe (os error 32)",
         .UnexpectedEof => "unexpected end of file",
-        .WouldBlock => "Resource temporarily unavailable (os error 35)",
+        .WouldBlock => "Resource temporarily unavailable (os error ${std.os.EAGAIN})",
         .Other { code } => "os error $code",
     }
 }

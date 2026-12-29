@@ -71,7 +71,7 @@ pub enum CallerError { NotThatAgent, Lookup(str) }
 pub struct Step { p: Process, agent: bool }
 
 /// `LIGHTBULB_CONNECT_HOOK_CALLER`, a debug build's stand-in for the agent: `pid:birth`.
-pub fn pinned_caller(v: Vars) -> Option<Result<Process, CallerError>> needs { Os, Win } {
+pub fn pinned_caller(v: Vars) -> Option<Result<Process, CallerError>> needs { std.sys.Fs, Os, Win } {
     let .Some(s) = v.get("LIGHTBULB_CONNECT_HOOK_CALLER") else { return .None }
     let bad: Option<Result<Process, CallerError>> = .Some(.Err(.NotThatAgent))
     let .Some(p) = split_once(s, ":") else { return bad }
@@ -82,7 +82,7 @@ pub fn pinned_caller(v: Vars) -> Option<Result<Process, CallerError>> needs { Os
 }
 
 /// `pid` and what is above it, up to the first program, or all the way when `all`.
-pub fn ancestors_from(v: Vars, pid: u32) -> Vec<Result<Step, CallerError>> needs { Os, Win } {
+pub fn ancestors_from(v: Vars, pid: u32) -> Vec<Result<Step, CallerError>> needs { std.sys.Fs, Os, Win } {
     let pinned = pinned_caller(v)
     let out: Vec<Result<Step, CallerError>> = []
     let at = try process(pid)
@@ -111,7 +111,7 @@ pub fn ancestors_from(v: Vars, pid: u32) -> Vec<Result<Step, CallerError>> needs
 }
 
 /// The first program above this one that is not a shell.
-pub fn first_program(v: Vars) -> Process needs { Os, Win } fails { CallerError } {
+pub fn first_program(v: Vars) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
     let first = true
     for s in ancestors_from(v, my_pid()) {
         if first { first = false; continue }
@@ -124,19 +124,19 @@ pub fn first_program(v: Vars) -> Process needs { Os, Win } fails { CallerError }
 }
 
 /// The `agent` that ran this program.
-pub fn identify(v: Vars, agent: str) -> Process needs { Os, Win } fails { CallerError } {
+pub fn identify(v: Vars, agent: str) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
     let p = first_program(v)?
     if classify(p.executable) != agent { fail CallerError.NotThatAgent }
     p
 }
-pub fn identify_any(v: Vars) -> Process needs { Os, Win } fails { CallerError } {
+pub fn identify_any(v: Vars) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
     let p = first_program(v)?
     if classify(p.executable) == "" { fail CallerError.NotThatAgent }
     p
 }
 
 /// Whether nothing above this program is an agent before a program that is no shell.
-pub fn walked_to_a_person(v: Vars) -> bool needs { Os, Win } {
+pub fn walked_to_a_person(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
     let first = true
     for s in ancestors_from(v, my_pid()) {
         if first { first = false; continue }
@@ -167,7 +167,7 @@ pub fn agent_here(v: Vars, unseen: bool, seen: bool) -> bool {
 }
 
 /// Whether Cursor ran this program: it also runs the hooks set up for Claude.
-pub fn fired_by_cursor(v: Vars) -> bool needs { Os, Win } {
+pub fn fired_by_cursor(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
     let exe = match pinned_caller(v) {
         .Some(r) => if r is .Ok(p) { (try process(p.pid)).ok().map_or("", { move q => q.executable }) } else { "" },
         .None => (try first_program(v)).ok().map_or("", { move q => q.executable }),

@@ -47,6 +47,11 @@ static CAME: OnceLock<Socket> = OnceLock::new();
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
+        // A Mac's sockets are told one by one (`quiet`); without either, a write to an end that closed ends us.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("iroh")
