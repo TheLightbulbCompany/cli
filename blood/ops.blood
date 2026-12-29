@@ -3,10 +3,12 @@
 namespace bloodline
 
 /// The program that asks, by its process.
-pub struct Caller { pid: Option<u32> }
+/// `agent`: it says that an agent runs it.
+pub struct Caller { pid: Option<u32>, agent: bool = false }
 
-/// Whether nothing above it is an agent.
+/// Whether nothing above it is an agent, and it does not say it is one's.
 pub fn Caller.is_person(c: Caller, v: Vars) -> bool needs { Os, Win } {
+    if c.agent { return false }
     let .Some(pid) = c.pid else { return false }
     for s in ancestors_from(v, pid) {
         let .Ok(x) = s else { return false }

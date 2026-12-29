@@ -225,7 +225,15 @@ priv fn owner_of(v: Vars, me: Process, sessions: Vec<std.json.Value>) -> Process
 priv fn Mcp.live(m: Mcp) -> Vec<std.json.Value> needs { World } fails { Failed } { list_of(m.ask("sessions", obj([("headless", jb(true))]))?, "sessions") }
 
 priv fn Mcp.source(m: Mcp, meta: std.json.Value) -> ToolSource needs { World } fails { ToolError, Failed } {
-    let above = calling_agent(m.v, "") catch { _ => fail tool_error("source_unidentified") }
+    if m.v.named != "" {
+        let from = "${field(m.ask("status", obj([]))?, "member_key_short") ?? fail tool_error("internal")}/${m.v.named}"
+        let _ = m.need("mark_read", obj([("key", js(from))]))?
+        return ToolSource { me: process(my_pid())?, from, sessions: m.live()? }
+    }
+    let above = calling_agent(m.v, "") catch { _ => {
+        warn("bloodline mcp: not run by an agent this program knows. Give it a name of its own: bloodline mcp --as <name>")
+        fail tool_error("source_unidentified")
+    } }
     let sessions = m.live()?
     let me = owner_of(m.v, above, sessions)
     let from = resolve_source(me, meta, sessions)
@@ -252,7 +260,7 @@ priv fn Mcp.done(m: Mcp, s: ToolSource, body: std.json.Value) -> Told needs { Wo
     let r: Option<std.json.Value> = try m.ask("unread", obj([("key", js(s.from))]))
     let n = if r is .Some(x) { int_of(x, "unread") ?? 0 } else { 0 }
     let pushed = s.sessions.any({ x => text_of(x, "key") == s.from && text_of(x, "tier") == "push" })
-    let note = if n > 0 && !pushed { "\n\n$n unread message(s) for this session; they arrive at your next step." } else { "" }
+    let note = if n > 0 && !pushed { "\n\n$n unread message(s) for this session; ${if m.v.named != "" { "check_inbox gives them" } else { "they arrive at your next step" }}." } else { "" }
     Told { text: "${body.encode()}$note", bad: false }
 }
 

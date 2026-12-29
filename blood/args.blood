@@ -14,7 +14,8 @@ priv struct Takes { name: str, value: str, values: str }
 priv fn shown(t: Takes) -> str { std.text.trim("--${t.name} ${t.value}") }
 
 /// What cannot be given together: the command, an option, and an option or "[URL]" for a word.
-const CONFLICTS: [(str, str, str); 5] = [
+const CONFLICTS: [(str, str, str); 7] = [
+    ("send", "from", "as"), ("receipt", "from", "as"),
     ("daemon", "install", "uninstall"), ("invite", "new", "once"), ("memory list", "team", "me"), ("relay", "clear", "[URL]"), ("update", "auto", "version"),
 ]
 

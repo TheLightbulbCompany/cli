@@ -81,7 +81,7 @@ every suite in `../tests` and compares them test by test.
 
 - Real Claude Code, Codex, Cursor, Grok or OpenCode, WSL, the question window with a person at it, a second
   computer, the memory model, a real signed update.
-- `build-windows.ps1 -Release`, the build people would get, and an ARM PC of a person.
+- The release build (`build-windows.ps1 -Release`) beyond `--version`, which the script checks, and an ARM PC of a person.
 
 ## Try it on a PC
 
@@ -177,7 +177,7 @@ This replaces the Lightbulb installed on the PC, if there is one. Keep a copy fi
 Copy-Item "$env:USERPROFILE\.lightbulb" "$env:USERPROFILE\.lightbulb-before" -Recurse -ErrorAction SilentlyContinue
 cd C:\lb\blood
 powershell -ExecutionPolicy Bypass -File build-windows.ps1 -Release
-.\out\bloodline.exe setup
+.\out-release\bloodline.exe setup
 ```
 
 Open a new PowerShell and check, in this order:

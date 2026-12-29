@@ -9,6 +9,10 @@ pub struct Vars {
     home: str
     /// The state folder.
     dir: str
+    /// The name an agent gave itself (`--as`, `$BLOODLINE_AS`); "" for none.
+    named: str = ""
+    /// Whether an agent runs this, by what `agent_here` sees. The walk up (`Caller.is_person`) is besides.
+    agent: bool = false
 }
 
 pub fn Vars.load() -> Vars needs { Cli } fails { Failed } {

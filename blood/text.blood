@@ -516,6 +516,7 @@ Options:
 Usage: bloodline mcp [OPTIONS]
 
 Options:
+      --as <NAME>                  The name of the agent that runs it, when it is none that setup knows
       --server-name <SERVER_NAME>  The name this server advertises: the one its MCP entry was installed under [default: bloodline]
       --tools-json                 Print the tools' spec (tools.json) and exit
   -h, --help                       Print help
@@ -610,6 +611,7 @@ Arguments:
   <REQUEST_ID>  
 
 Options:
+      --as <NAME>    The name you sent it as
       --from <FROM>  
       --json         Print the receipt as JSON
   -h, --help         Print help
@@ -645,6 +647,7 @@ Arguments:
   <TEXT>...  
 
 Options:
+      --as <NAME>                For an agent: send as the name address `<you>/<name>`, where the answers go
       --from <FROM>              Send as this session (a person speaking for it) instead of the terminal
       --reply-to <REPLY_TO>      The request_id of the message this answers
       --request-id <REQUEST_ID>  Use this request_id instead of a new one (to retry a send)

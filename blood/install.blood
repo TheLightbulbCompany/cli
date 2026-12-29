@@ -207,7 +207,7 @@ priv fn install_job(v: Vars, exe: str) -> u8 needs { World } fails { Failed } {
 }
 
 pub fn cli_service_start(v: Vars) -> u8 needs { World } fails { Failed } {
-    if !(Caller { pid: .Some(my_pid()) }).is_person(v) { fail Failed { why: NOT_A_PERSON } }
+    if !(Caller { pid: .Some(my_pid()), agent: v.agent }).is_person(v) { fail Failed { why: NOT_A_PERSON } }
     require_person(v)?
     let canon = canonical_exe(v.home)
     let want: Option<str> = if install_running(v, true)? { installed_version(canon)? } else { .Some(VERSION.clone()) }

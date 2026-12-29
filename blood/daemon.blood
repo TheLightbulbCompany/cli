@@ -292,6 +292,7 @@ priv fn answer(d: Daemon, mut p: Peer, line: str) -> std.json.Value needs { Worl
     try {
         if int_of(v, "id") is .None { fail nope("bad_request") }
         let op = field(v, "op") ?? fail nope("bad_request")
+        p.who.agent = is_true(v, "by_agent")
         let body = match op {
             "subscribe" => {
                 d.bells.with { mut b => for i in 0..b.all.len() { if b.all[i].id == p.id { b.all[i].subscribed = true } } }

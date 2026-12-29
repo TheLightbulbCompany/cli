@@ -31,6 +31,16 @@ priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { F
     } }
     let v = Vars.load()?
     let w = a.words
+    // `listen --as` names a mailbox, which people do too. A bad name stops neither a hook nor the service.
+    let serves = a.command == "hook" || (a.command == "daemon" && !a.has("install") && !a.has("uninstall"))
+    if !serves && or_else(if a.command == "listen" { .None } else { a.option("as") }, v.some(NAME_VAR)) is .Some(n) {
+        if !valid_name(n) || n == "terminal" || n == SPARK { fail Failed { why: "--as takes [A-Za-z0-9._-], 1 to 64 characters, and not terminal or $SPARK: \"${one_cell(n)}\"" } }
+        v.named = n
+    }
+    // Spark's app runs these two, and it has no terminal.
+    let unseen = a.command == "service start" || (a.command == "setup" && !a.has("remove"))
+    let seen = std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2) || (DEBUG && !v.has("LIGHTBULB_CONNECT_DEBUG_PIPED"))
+    v.agent = agent_here(v, unseen, seen)
     match a.command {
         "daemon" => {
             if a.has("install") { return cli_daemon_install(v)? }

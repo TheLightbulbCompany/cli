@@ -3,7 +3,8 @@
 /// `ensure_running` in `src/daemon/mod.rs`.
 namespace bloodline
 
-pub linear struct Conn { fd: End, next: u64, wait_ms: u64, rx: std.bytes.Bytes }
+/// `by_agent` goes with each request: the service sees who is above this program, not what it knows of itself.
+pub linear struct Conn { fd: End, next: u64, wait_ms: u64, rx: std.bytes.Bytes, by_agent: bool }
 
 pub fn no_answer(ms: u64) -> str {
     if std.os.target() is .Windows { return "The background service did not answer in ${ms / 1000} s. Try again." }
@@ -12,10 +13,14 @@ pub fn no_answer(ms: u64) -> str {
 
 
 /// A connection to a service that is known to run.
-pub fn open_conn(v: Vars) -> Conn needs { World } fails { Failed } { dial(v.sock(), 10_000)? }
+pub fn open_conn(v: Vars) -> Conn needs { World } fails { Failed } {
+    let c = dial(v.sock(), 10_000)?
+    c.by_agent = v.agent
+    move c
+}
 
 priv fn dial(sock: str, wait_ms: u64) -> Conn needs { World } fails { Failed } { conn_of(local_dial(sock)?, wait_ms) }
-pub fn conn_of(move fd: End, wait_ms: u64) -> Conn { Conn { fd: move fd, next: 1, wait_ms, rx: std.bytes.Bytes.new() } }
+pub fn conn_of(move fd: End, wait_ms: u64) -> Conn { Conn { fd: move fd, next: 1, wait_ms, rx: std.bytes.Bytes.new(), by_agent: false } }
 
 /// A connection, after starting the service if need be.
 pub fn connect(v: Vars) -> Conn needs { World } fails { Failed } {
@@ -48,7 +53,9 @@ pub fn Conn.line(mut c: Conn) -> Option<str> needs { World } fails { Failed } {
 }
 
 pub fn Conn.send(mut c: Conn, op: str, body: std.json.Value) needs { World } fails { Failed } {
-    let line = with(with(body, "id", jn(c.next.to_i64())), "op", js(op)).encode()
+    let v = with(with(body, "id", jn(c.next.to_i64())), "op", js(op))
+    if c.by_agent { v = with(v, "by_agent", jb(true)) }
+    let line = v.encode()
     c.next += 1
     c.fd.send("$line\n")?
 }
@@ -130,7 +137,7 @@ const RAISED: str = "The background service did not start, and Bloodline does no
 priv fn win_start_daemon(v: Vars, exe: str, secs: u64) needs { World } fails { Failed } {
     let until = std.sys.Clock.now() + secs * 1_000_000_000
     // The default folder needs no naming, and a service told its folder is not the installed one.
-    let env = ["${e.0}=${e.1}" for e in v.all.entries() if e.0 != "LIGHTBULB_CONNECT_HOME" && e.0 != DIRECT]
+    let env = ["${e.0}=${e.1}" for e in v.all.entries() if e.0 != "LIGHTBULB_CONNECT_HOME" && e.0 != DIRECT && !is_mark(e.0)]
     if v.has("LIGHTBULB_CONNECT_HOME") { env.push("LIGHTBULB_CONNECT_HOME=${v.dir}") }
     env.push("$DIRECT=1")
     env.sort_by { a, b => a.upper().cmp(b.upper()) }
@@ -203,7 +210,7 @@ pub fn start_daemon(v: Vars, exe: str, secs: u64) needs { World } fails { Failed
 
 priv fn spawn_daemon(v: Vars, exe: str) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
     let log = "${v.dir}/daemon.log"
-    let env = ["${e.0}=${e.1}" for e in v.all.entries() if e.0 != "LIGHTBULB_CONNECT_HOME"]
+    let env = ["${e.0}=${e.1}" for e in v.all.entries() if e.0 != "LIGHTBULB_CONNECT_HOME" && !is_mark(e.0)]
     env.push("LIGHTBULB_CONNECT_HOME=${v.dir}")
     let out: std.sys.Stream = .File { path: log, append: true }
     std.sys.spawn_io(std.sys.Command { program: exe.clone(), args: ["daemon"], cwd: "", env: .Some(env), stdout: out.clone(), stderr: out.clone(), timeout_ns: 0 },

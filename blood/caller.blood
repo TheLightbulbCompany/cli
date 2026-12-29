@@ -147,6 +147,25 @@ pub fn walked_to_a_person(v: Vars) -> bool needs { Os, Win } {
     false
 }
 
+/// Set in an agent's environment, the name it goes by: what `--as` says, for every command.
+pub const NAME_VAR: str = "BLOODLINE_AS"
+/// What agents that `classify` does not know set in the shells they run.
+const MARKS: [str; 5] = ["AI_AGENT", "GEMINI_CLI", "GOOSE_TERMINAL", "KILO", "AMP_CURRENT_THREAD_ID"]
+/// Whether a variable is about who runs this command, not about the service it may start.
+pub fn is_mark(k: str) -> bool { k == NAME_VAR || MARKS.any({ m => m == k }) }
+
+/// Whether an agent runs this command, as far as it says so itself: it gave a name, its shell is marked, or nobody
+/// sees what is printed (both outputs go to a program). `unseen` when that last one is fine: Spark's app runs it.
+/// An agent that hides on purpose is not stopped here.
+pub fn agent_here(v: Vars, unseen: bool, seen: bool) -> bool {
+    if v.named != "" { return true }
+    for k in MARKS {
+        // The agents `classify` knows are found by their process: their mark is also left on what they opened for the person.
+        if v.some(k) is .Some(x) && !starts_with_any(x.lower(), ["claude", "codex", "cursor", "grok", "opencode"]) { return true }
+    }
+    !unseen && !seen
+}
+
 /// Whether Cursor ran this program: it also runs the hooks set up for Claude.
 pub fn fired_by_cursor(v: Vars) -> bool needs { Os, Win } {
     let exe = match pinned_caller(v) {
@@ -175,6 +194,17 @@ test "agents are told apart by name and path" {
     assert classify("/x/@anthropic-ai/claude-agent-sdk/vendor/node") == "claude"
     assert classify("/Applications/Spark.app/Contents/MacOS/Spark") == ""
     assert classify("/bin/zsh") == ""
+}
+
+test "an agent nobody knows is told from the person" {
+    let v = test_vars("/x")
+    assert !agent_here(v, false, true) && agent_here(v, false, false) && !agent_here(v, true, false)
+    v.all.insert("AI_AGENT", "claude-code_2-1_agent")
+    assert !agent_here(v, false, true)
+    v.all.insert("AI_AGENT", "muse")
+    assert agent_here(v, false, true) && agent_here(v, true, true)
+    let n = Vars { named: "muse", ..test_vars("/x") }
+    assert agent_here(n, true, true)
 }
 
 test "Windows' agents, shells and WSL are told apart" {

@@ -130,6 +130,7 @@ hidden dialog command) with words after it: both refuse it with exit 2, in diffe
 
 ## Before any real use
 
-- Use `release.sh`. The default build listens to the tests' settings, one of which names the program a worker runs.
+- Use `release.sh` (Windows: `build-windows.ps1 -Release`, into `out-release`). Both stop unless the finished program is a release; a test build
+  says `TEST BUILD: not for people` at `--version`. The default build listens to the tests' settings, one of which names the program a worker runs.
 - A review of the C interface in `iroh-shim/` and of the admission rules as ported. Blood itself is pre-alpha.
 - The linker warns that some objects of the static library are for macOS 26 while the program is linked for 15. It was only run on 26.2.

@@ -331,7 +331,7 @@ priv fn Store.close_assignment(s: Store, a: Message, text: str, tag: str, reason
 }
 
 /// Who a receipt is written for: a person who typed `bloodline send` or `receipt`.
-pub struct ForPerson { to: Option<str>, rid: str, kind: Option<str>, check: bool }
+pub struct ForPerson { to: Option<str>, rid: str, kind: Option<str>, check: bool, named: str = "" }
 
 /// A receipt in words: for a person, or for an agent, who gets a sentence only where the fields do
 /// not say it.
@@ -384,7 +384,7 @@ priv fn for_person(r: std.json.Value, p: ForPerson) -> str needs { std.sys.Clock
     let (state, reason) = (text_of(r, "state"), text_of(r, "reason"))
     let (computer, who) = (one_cell(text_of(r, "where")), one_cell(text_of(r, "person")))
     let remote = field(r, "person") is .Some(_)
-    let check = if p.check { " Check: bloodline receipt ${p.rid}" } else { "" }
+    let check = if p.check { " Check: bloodline receipt ${p.rid}${if p.named != "" { " --as ${p.named}" } else { "" }}" } else { "" }
     let name: Option<str> = if p.to is .Some(t) { .Some(rest_of(t) ?? t.clone()) } else { .None }
     let mailbox: Option<str> = if name is .Some(n) && !n.contains(":") { .Some(plain(n, NO_MAX)) } else { .None }
     let to_spark = if p.to is .Some(t) { is_spark(t) } else { false }

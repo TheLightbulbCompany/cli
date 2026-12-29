@@ -52,6 +52,7 @@ priv fn memory_remember(d: Daemon, b: std.json.Value) -> std.json.Value needs { 
     if scope == "team" && !d.state.with({ mut s => s.config.memory_team }) { return obj([("stored", jb(false)), ("refused", js("team_off"))]) }
     let session = field(b, "session")
     let source = Source { harness: "unknown", session: session.clone() }
+    if rest_of(session ?? "") is .Some(name) && valid_name(name) { source.harness = name }
     if session is .Some(k) && live_sessions(d)?.find({ x => x.key == k }) is .Some(x) {
         source.harness = agent_name(x.provider)
         source.repo = x.repo.clone()

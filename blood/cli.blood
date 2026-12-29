@@ -20,6 +20,8 @@ pub fn refused(r: std.json.Value) -> str {
 }
 /// Prints why an operation failed: the text of its reason or error in `texts`, else `refused`.
 priv fn refuse(r: std.json.Value, texts: Vec<(str, str)>) -> u8 needs { World } {
+    // The error beside it is another's.
+    if text_of(r, "reason") == "not_a_person" { warn(NOT_A_PERSON); return 1 }
     for code in [field(r, "reason"), field(r, "error")] {
         let .Some(c) = code else { continue }
         for t in texts { if t.0 == c { warn(t.1); return 1 } }
@@ -178,19 +180,23 @@ pub fn cli_send(v: Vars, target: str, text: str, a: Args) -> u8 needs { World } 
     let group = target == "*" || target.ends_with("/*")
     let given = or_else(a.option("from"), v.get("LIGHTBULB_CONNECT_SESSION"))
     let identity = session_identity(v)
-    if group && (given is .Some(_) || identity) { fail Failed { why: "group sends are for people at a terminal" } }
+    if group && (given is .Some(_) || identity || v.agent) { fail Failed { why: "group sends are for people at a terminal" } }
     let c = connect(v)?
     defer c.close()
     let short = c.member()?
     let named: Option<str> = if given is .Some(f) { .Some(address_of(mut c, f)?) } else { .None }
     let to = if group && target == "*" { target.clone() } else { address_of(mut c, target)? }
     let from = "$short/terminal"
-    if identity {
+    if v.named != "" {
+        if calling_session(v, mut c) is .Some(own) { fail Failed { why: "This is the session $own: leave out --as (or $NAME_VAR)." } }
+        from = "$short/${v.named}"
+        say("Sent as $from. Replies: bloodline listen --as ${v.named} --once")
+    } else if identity {
         let own = calling_session(v, mut c) ?? ""
         if own == "" || (named is .Some(f) && f != own) { fail Failed { why: "send from an agent's shell must name --from <session_id>, your own session" } }
         say("Sent as this ${agent_name(split_once(rest_of(own) ?? "", ":").map_or("", { move p => p.0 }))} session.")
         from = own
-    } else if named is .Some(f) { from = f.clone() } else if !(Caller { pid: .Some(my_pid()) }).is_person(v) {
+    } else if named is .Some(f) { from = f.clone() } else if !(Caller { pid: .Some(my_pid()), agent: v.agent }).is_person(v) {
         say("Sent as $short/agent. Replies: bloodline listen --as agent")
         from = "$short/agent"
     }
@@ -212,7 +218,7 @@ pub fn cli_send(v: Vars, target: str, text: str, a: Args) -> u8 needs { World } 
         let r = get(ask(mut c, "send", obj([("from", js(from)), ("to", js(t.0)), ("text", js(text)), ("request_id", js(t.2)),
             ("reply_to", jo(a.option("reply-to"))), ("wait", jb(true))]))?, "receipt")
         if text_of(r, "state") == "refused" { code = 1 }
-        let line = receipt_note(r, .Some(ForPerson { to: .Some(t.0.clone()), rid: t.2.clone(), kind: .Some("message"), check: true })) ?? ""
+        let line = receipt_note(r, .Some(ForPerson { to: .Some(t.0.clone()), rid: t.2.clone(), kind: .Some("message"), check: true, named: v.named.clone() })) ?? ""
         say(if group { "$line (${one_cell(t.1)})" } else { line })
     }
     code
@@ -240,7 +246,7 @@ priv fn listen_on(v: Vars, name: str, once: bool) needs { World } fails { Failed
         let messages = list_of(ask(mut c, "inbox", obj([("key", js(key)), ("wait_secs", jn(60))]))?, "messages")
         for m in messages {
             say("From ${cell_at(m, "label")}: ${std.text.join([one_cell(l) for l in text_of(m, "text").split("\n")], "\n  ")}")
-            say("Reply: bloodline send ${cell_at(m, "from")} \"…\" --reply-to ${cell_at(m, "request_id")}")
+            say("Reply: bloodline send ${cell_at(m, "from")} \"…\" --reply-to ${cell_at(m, "request_id")}${if v.agent && name != "terminal" { " --as $name" } else { "" }}")
         }
         if once && !messages.is_empty() { return }
     }
@@ -249,7 +255,7 @@ priv fn listen_on(v: Vars, name: str, once: bool) needs { World } fails { Failed
 pub fn cli_receipt(v: Vars, rid: str, from: Option<str>, as_json: bool) -> u8 needs { World } fails { Failed } {
     let c = connect(v)?
     defer c.close()
-    let key = if from is .Some(f) { address_of(mut c, f)? } else { "${c.member()?}/terminal" }
+    let key = if from is .Some(f) { address_of(mut c, f)? } else { "${c.member()?}/${if v.named != "" { v.named } else if v.agent { "agent" } else { "terminal" }}" }
     let r = c.call("receipt", obj([("from", js(key)), ("request_id", js(rid))]))?
     if !is_true(r, "ok") {
         if text_of(r, "error") != "not_found" { fail Failed { why: refused(r) } }
