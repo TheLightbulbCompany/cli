@@ -99,7 +99,8 @@ pub fn pid_files(home: str, member: str) -> Vec<Filed> needs { std.sys.Fs, Os, W
         let .Some(began) = int_of(v, "startedAt") else { continue }
         let p = process(pid.to_u32()) catch { Failed { .. } => continue }
         // The number belongs to another program now.
-        let off = (p.birth_micros / 1000).to_i64() - began
+        let .Some(started) = started_ms(p.pid) else { continue }
+        let off = started.to_i64() - began
         if off > 10_000 || off < -10_000 { continue }
         // Whose socket it is cannot be checked on Windows: mail waits there for the next hook.
         let socket = field(v, "messagingSocketPath").filter({ s => !(std.os.target() is .Windows) && is_there(s) })

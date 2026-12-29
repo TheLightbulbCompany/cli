@@ -60,6 +60,11 @@ impl Drop for Env {
     fn drop(&mut self) {
         // The person stops the service: it is this test's own.
         let _ = self.run(&["daemon", "--uninstall"], &[]);
+        // Linux has no such command.
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = lightbulb::os::proc::lock_holder(self.state.path()) {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
     }
 }
 fn said(o: &Output) -> String {
@@ -126,7 +131,14 @@ fn a_person_in_a_terminal_is_not_an_agent() {
         c.args(["-q", "/dev/null"]);
         c
     };
-    c.arg(ours.get_program()).args(ours.get_args());
+    if cfg!(target_os = "linux") {
+        // Its `script` takes the command as one text; no word here has a space.
+        let words = std::iter::once(ours.get_program()).chain(ours.get_args());
+        let words: Vec<_> = words.map(|w| w.to_str().unwrap()).collect();
+        c.args(["-c", &words.join(" ")]);
+    } else {
+        c.arg(ours.get_program()).args(ours.get_args());
+    }
     for (k, v) in ours.get_envs() {
         match v {
             Some(v) => c.env(k, v),

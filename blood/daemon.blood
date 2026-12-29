@@ -321,7 +321,7 @@ const LOOK_NS: u64 = 5_000_000_000
 const LOOKS: u64 = 12
 
 /// Serves until `stop`, a stop signal or a broken listener.
-priv fn serve(d: Daemon, listener: End, team: std.os.Fd, sock: str) needs { Cli, std.sys.Signals } {
+priv fn serve(d: Daemon, listener: End, team: std.os.Fd, sock: str, signals: std.sys.SignalWatcher) needs { Cli, std.sys.Signals } {
     let slot = std.sync.IoSlot.new()
     defer close_slot(move slot)
     let bell = slot.inbox()
@@ -333,8 +333,6 @@ priv fn serve(d: Daemon, listener: End, team: std.os.Fd, sock: str) needs { Cli,
     }
     let .Some(sig) = slot.inbox_signal(bell) else { return }
     defer sig.release()
-    let signals = std.sys.Signals.open(if std.os.target() is .Windows { [.Term, .Int, .Quit] } else { [.Term, .Int] }) catch { std.sys.IoError { .. } => return }
-    defer std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
     let calling = slot.io(team.borrow(), std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return }
     let sources: Vec<std.sync.WaitSource> = [bell, coming, calling]
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
@@ -505,6 +503,9 @@ pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
     note_holder(v.dir, lock) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
     // At once on Windows: it names a pipe that is gone, and anyone may make one of that name by now.
     if win { let _ = remove_file(v.sock()) }
+    // Before any thread: on Linux each one that began earlier would still end us at a stop signal.
+    let signals = std.sys.Signals.open(if win { [.Term, .Int, .Quit] } else { [.Term, .Int] }) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    defer std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
     let config = Config.load(v)?
     let b = boot(v, move config)?
     let sock = v.sock()
@@ -530,7 +531,7 @@ pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
     open_net(d)?
     // Before anyone is answered: who hears us may look for it at once.
     publish_here(d)
-    serve(d, l, team, sock)
+    serve(d, l, team, sock, signals)
 }
 
 /// Ends the rows of what no longer runs, though nobody asks. `beacon.blood` also tells the others.

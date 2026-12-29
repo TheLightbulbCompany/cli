@@ -162,8 +162,10 @@ priv fn win_start_daemon(v: Vars, exe: str, secs: u64) needs { World } fails { F
 /// update, as the old program.
 pub const DIRECT: str = "LIGHTBULB_CONNECT_DIRECT"
 
+/// Once an update put another program there, Linux says so in the path: what is there now is meant.
 pub fn self_exe() -> str needs { World } fails { Failed } {
-    std.sys.Process.self_path() catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let p = std.sys.Process.self_path() catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    if std.os.target() is .Linux { without_end(p, " (deleted)") } else { p }
 }
 
 /// The engine binary the hooks, tool entries and launchd job run.

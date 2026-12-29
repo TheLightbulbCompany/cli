@@ -16,7 +16,7 @@ mkdir "$home/state"
 echo 'lan = false' > "$home/state/config.toml"
 $cpu blood/out/bloodline daemon > "$home/log" 2>&1 &
 i=0
-until said=$($cpu blood/out/bloodline sessions 2>&1) && [ -S "$home/state/sock" ]; do
+until said=$($cpu blood/out/bloodline who 2>&1) && [ -S "$home/state/sock" ]; do
   i=$((i + 1))
   [ $i -lt 60 ] || { echo "no service on '$cpu': $said"; cat "$home/log"; exit 1; }
   sleep 1

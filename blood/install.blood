@@ -223,8 +223,8 @@ pub fn cli_daemon_install(v: Vars) -> u8 needs { World } fails { Failed } {
     install_job(v, canonical_exe(v.home))?
 }
 pub fn cli_daemon_uninstall(v: Vars) -> u8 needs { World } fails { Failed } {
-    if !HAS_JOB { warn(NO_JOB); return 2 }
     require_person(v)?
+    if !HAS_JOB { warn(NO_JOB); return 2 }
     job_uninstall(v)?
     stop_daemon(v)?
     let shown = if v.home != "" && v.dir.starts_with("${v.home}$SEP") { "~${v.dir[v.home.len()..]}" } else { v.dir.clone() }
