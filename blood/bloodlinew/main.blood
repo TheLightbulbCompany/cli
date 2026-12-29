@@ -1,7 +1,7 @@
-/// Starts the background service on Windows with no window: `lightbulbw.exe <args>` runs
-/// `lightbulb.exe <args>` beside it, ends with its exit code, and takes it down when it is ended
+/// Starts the background service on Windows with no window: `bloodlinew.exe <args>` runs
+/// `bloodline.exe <args>` beside it, ends with its exit code, and takes it down when it is ended
 /// itself. Port of `src/bin/lightbulbw.rs`. Nothing on other systems.
-namespace lightbulbw
+namespace bloodlinew
 
 bundle Start = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv }
 
@@ -16,6 +16,15 @@ priv fn cut(x: str) -> (str, str) {
     (if x.len() > name.len() { x[0..x.len() - name.len() - 1].clone() } else { "" }, name)
 }
 
+priv fn without_exe(name: str) -> str { if name.lower().ends_with(".exe") { name[..name.len() - 4].clone() } else { name.clone() } }
+/// The program the starter at `me` runs: its own name without the `w`. A release for computers with an
+/// older version carries both under their old names.
+priv fn program_of(me: str) -> str {
+    let (dir, name) = cut(me)
+    let n = without_exe(name)
+    "$dir\\${if n.len() > 1 && n.lower().ends_with("w") { n[..n.len() - 1].clone() } else { "bloodline" }}.exe"
+}
+
 /// The service's log, where there is a state folder.
 priv fn log_file() -> std.sys.Stream needs { Start } {
     let set = std.sys.Env.var("LIGHTBULB_CONNECT_HOME") ?? ""
@@ -25,7 +34,7 @@ priv fn log_file() -> std.sys.Stream needs { Start } {
     .File { path: "$dir\\daemon.log", append: true }
 }
 
-/// Puts back a program that an update cut short left only aside (`lightbulb.exe.old-3`). One between its
+/// Puts back a program that an update cut short left only aside (`bloodline.exe.old-3`). One between its
 /// two renames looks the same, so it is given 2 s to finish.
 priv fn restore_missing(exe: str) needs { Start } {
     if (try std.sys.Fs.stat(exe)).is_ok() { return }
@@ -43,7 +52,7 @@ priv fn let_number(s: str, start: str) -> Option<u64> { if s.starts_with(start) 
 priv fn run(args: Vec<str>) -> u8 needs { Start } {
     let log = log_file()
     try {
-        let exe = "${cut(std.sys.Process.self_path()?).0}\\lightbulb.exe"
+        let exe = program_of(std.sys.Process.self_path()?)
         restore_missing(exe)
         let c = std.sys.Command { program: exe, args: args.clone(), cwd: "", stdout: log.clone(), stderr: .MergeStdout, timeout_ns: 0 }
         // Its job ends with this process, however that ends.
@@ -54,7 +63,8 @@ priv fn run(args: Vec<str>) -> u8 needs { Start } {
         // There is no window to say it in.
         if log is .File { path, .. } {
             let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return 1 }
-            let _ = try std.sys.Fs.write_all(fd, "lightbulbw: lightbulb.exe did not start: $why\n")
+            let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bloodlinew.exe" }
+            let _ = try std.sys.Fs.write_all(fd, "${without_exe(cut(me).1)}: ${cut(program_of(me)).1} did not start: $why\n")
             std.sys.Fs.close_quiet(move fd)
         }
         1
@@ -62,6 +72,7 @@ priv fn run(args: Vec<str>) -> u8 needs { Start } {
 }
 
 test "a path is cut at its last backslash, and only our copies count" {
-    assert cut("C:\\a b\\lightbulbw.exe") == ("C:\\a b", "lightbulbw.exe")
-    assert let_number("lightbulb.exe.old-12", "lightbulb.exe.old-") == .Some(12) && let_number("lightbulb.exe.old-x", "lightbulb.exe.old-") is .None && let_number("a", "b") is .None
+    assert cut("C:\\a b\\bloodlinew.exe") == ("C:\\a b", "bloodlinew.exe")
+    assert program_of("C:\\a b\\bloodlinew.exe") == "C:\\a b\\bloodline.exe" && program_of("C:\\lightbulbw.exe") == "C:\\lightbulb.exe"
+    assert let_number("bloodline.exe.old-12", "bloodline.exe.old-") == .Some(12) && let_number("bloodline.exe.old-x", "bloodline.exe.old-") is .None && let_number("a", "b") is .None
 }

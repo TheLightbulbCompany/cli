@@ -2,12 +2,15 @@
 //! Not on Windows: nobody has read Claude's messaging pipe or its sign-in on a signed-in Windows
 //! computer, so there no session is push tier and mail waits for the next hook.
 
+#[cfg(unix)]
+#[path = "common/name.rs"]
+mod name;
 #[path = "common/serve.rs"]
 mod serve;
-#[cfg(unix)]
 use lightbulb::frame;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{os, paths};
+use name::named;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -141,10 +144,10 @@ async fn claude_push_posts_a_user_frame_to_the_inbox_socket_and_marks_delivered(
     let framed = frame::framed("Your Codex", "r1", "hello claude");
     assert_eq!(
         got,
-        format!(
+        named(&format!(
             "{{\"from\":\"lightbulb-teammate\",\"message\":{{\"content\":{},\"role\":\"user\"}},\"type\":\"user\"}}\n",
             serde_json::to_string(&framed).unwrap()
-        )
+        ))
     );
 
     let mut state = Value::Null;
@@ -201,7 +204,7 @@ async fn claude_push_frames_an_assignment_as_one() {
             };
             frame::framed_kind("assign", "Your Codex", "as1", None, &meta, "run the tests")
         })
-        .find(|f| f == content);
+        .find(|f| named(f) == content);
     assert!(framed.is_some(), "{content}");
 }
 

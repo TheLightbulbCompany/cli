@@ -1,6 +1,6 @@
 /// What sessions did: tool calls, turns and tokens. Port of `src/capture.rs` and the `capture.*` and
 /// `sessions.*` ops; `search_turns` is in `memory_ops.blood`.
-namespace lightbulb
+namespace bloodline
 
 const SUMMARY_MAX: u64 = 200
 pub const TURN_MAX: u64 = 4096

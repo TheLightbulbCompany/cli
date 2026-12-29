@@ -1,6 +1,6 @@
 /// The socket operations, `docs/socket.md`. Port of `src/daemon/ipc.rs` and the local half of
 /// `src/daemon/net_ops.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// The program that asks, by its process.
 pub struct Caller { pid: Option<u32> }

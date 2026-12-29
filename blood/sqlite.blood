@@ -1,6 +1,6 @@
 /// The system SQLite, through its C API. One `Db` is one connection; the daemon keeps it behind
 /// `Daemon.state`'s lock.
-namespace lightbulb
+namespace bloodline
 
 @repr(C)
 struct Handle { p: u64 = 0 }

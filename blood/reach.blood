@@ -1,6 +1,6 @@
 /// Where a teammate's computer can be dialed: addresses it told us, kept in `addrs.json`, other
 /// services of this user on this computer, and the relays. Part of `src/net/mod.rs`, and `src/relay.rs`.
-namespace lightbulb
+namespace bloodline
 
 const ADDRS: str = "addrs.json"
 const MAX_ADDRS: u64 = 8

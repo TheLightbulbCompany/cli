@@ -1,7 +1,7 @@
 /// The question the service asks the person on Windows, shown by this same program: the service starts
-/// `lightbulb ask-person` and reads what that child prints. Nobody else's `ask-person` is heard. Port of
+/// `bloodline ask-person` and reads what that child prints. Nobody else's `ask-person` is heard. Port of
 /// `src/os/windows/dialog.rs`.
-namespace lightbulb
+namespace bloodline
 
 @target(os: "windows")
 pub shareable extern service WinUi {
@@ -41,7 +41,7 @@ const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
 /// The dialog with a manifest of its own, that names the version of Windows' controls which has it.
 const CONTROLS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency></assembly>"
 
-/// `lightbulb ask-person -- <title> <text> <button>..`: prints the answer as `answer_of` reads it. The
+/// `bloodline ask-person -- <title> <text> <button>..`: prints the answer as `answer_of` reads it. The
 /// exit code: 0 with an answer or when nobody gave one in time, 1 where nobody can be asked.
 pub fn ask_person_here(args: Vec<str>) -> u8 needs { World, WinUi } {
     if args.len() < 3 { return 2 }

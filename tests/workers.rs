@@ -12,8 +12,9 @@ use std::path::MAIN_SEPARATOR;
 use std::process::Command;
 
 mod common;
+use common::named;
 
-use common::{dialog, now_s, peers, person, seed_pair, session, until, Env, bin_exe};
+use common::{bin_exe, dialog, now_s, peers, person, seed_pair, session, until, Env};
 
 /// The fake harness `name`, as this system starts one: Windows runs no script as a program, so
 /// there it is the `.cmd` beside it.
@@ -434,7 +435,8 @@ fn row_3_allow_starts_a_worker_and_its_reply_is_the_result() {
         "{table}"
     );
     assert!(row.contains(&w.folder.display().to_string()), "{table}");
-    let o = p.b.detached(&[bin_exe(), "workers", "show", "claude-1"], "");
+    let o =
+        p.b.detached(&[bin_exe(), "workers", "show", "claude-1"], "");
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(
@@ -461,7 +463,7 @@ fn the_first_prompt_defangs_a_forged_header() {
     let user = read.iter().find(|l| l["type"] == "user").unwrap();
     let content = user["message"]["content"].as_str().unwrap();
     assert!(
-        content.starts_with("[Lightbulb assignment from "),
+        content.starts_with(&named("[Lightbulb assignment from ")),
         "{content}"
     );
     assert!(
@@ -930,7 +932,10 @@ fn row_13_held_lists_both_worker_hold_kinds_and_an_agent_is_refused() {
         lines[0].contains(&format!(" in {folder} wants to: Bash: rm -rf x")),
         "{lines:?}"
     );
-    assert!(lines[0].ends_with("— lightbulb approve H2"), "{lines:?}");
+    assert!(
+        lines[0].ends_with(&named("— lightbulb approve H2")),
+        "{lines:?}"
+    );
     assert!(lines[1].starts_with("H3  worker  prasiddha"), "{lines:?}");
     assert!(
         lines[1].contains(&format!(
@@ -1416,7 +1421,7 @@ fn codex_row_3_allow_starts_a_codex_worker_whose_turn_is_the_result() {
     let method = |m: &str| read.iter().find(|l| l["method"] == m).cloned().unwrap();
     assert_eq!(
         method("initialize")["params"]["clientInfo"]["name"],
-        "lightbulb"
+        named("lightbulb")
     );
     assert_eq!(method("initialized")["params"], json!({}));
     let start = method("thread/start");
@@ -1433,7 +1438,7 @@ fn codex_row_3_allow_starts_a_codex_worker_whose_turn_is_the_result() {
         input["text"]
             .as_str()
             .unwrap()
-            .starts_with("[Lightbulb assignment from "),
+            .starts_with(&named("[Lightbulb assignment from ")),
         "{turn}"
     );
     let answer = read.iter().find(|l| l["id"] == 100).unwrap();
@@ -1623,7 +1628,7 @@ fn acp_row_3_allow(h: &'static str, name: &str, resume: &str) {
     let method = |m: &str| read.iter().find(|l| l["method"] == m).cloned().unwrap();
     let init = method("initialize");
     assert_eq!(init["params"]["protocolVersion"], 1);
-    assert_eq!(init["params"]["clientInfo"]["name"], "lightbulb");
+    assert_eq!(init["params"]["clientInfo"]["name"], named("lightbulb"));
     let new = method("session/new");
     assert_eq!(
         new["params"],
@@ -1637,7 +1642,7 @@ fn acp_row_3_allow(h: &'static str, name: &str, resume: &str) {
         text["text"]
             .as_str()
             .unwrap()
-            .starts_with("[Lightbulb assignment from "),
+            .starts_with(&named("[Lightbulb assignment from ")),
         "{prompt}"
     );
     assert_eq!(
@@ -2005,7 +2010,7 @@ fn opencode_row_3_allow_starts_a_worker_whose_turn_is_the_result() {
         message["text"]
             .as_str()
             .unwrap()
-            .starts_with("[Lightbulb assignment from "),
+            .starts_with(&named("[Lightbulb assignment from ")),
         "{message}"
     );
     assert_eq!(
@@ -2014,7 +2019,8 @@ fn opencode_row_3_allow_starts_a_worker_whose_turn_is_the_result() {
     );
     assert_eq!(served(&p, "/question/q0/reject").len(), 1);
     // `show` names the way back into the session.
-    let o = p.b.detached(&[bin_exe(), "workers", "show", "opencode-1"], "");
+    let o =
+        p.b.detached(&[bin_exe(), "workers", "show", "opencode-1"], "");
     let shown = common::out(&o);
     assert!(shown.contains("all green"), "{shown}");
     assert!(

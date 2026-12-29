@@ -1,5 +1,5 @@
 name: blood-windows
-# Builds the Blood version on a real Windows machine, and runs the repo's Rust suites there against
+# Builds the Blood version on a real Windows machine of each processor, and runs the repo's Rust suites there against
 # the Rust program and the Blood one. Nothing is released.
 on:
   push:
@@ -8,7 +8,15 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both are standard runners: not charged for a public repo.
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -22,7 +30,7 @@ jobs:
         shell: pwsh
         run: |
           irm https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
-          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25
+          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25 -Arch x64 # it has no arm64 one; this one runs there
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Build
         id: build
@@ -30,7 +38,7 @@ jobs:
         run: blood/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: lightbulb-blood-windows
+          name: bloodline-windows-${{ matrix.arch }}
           path: blood/out/*.exe
       - name: Tests
         shell: pwsh
@@ -59,5 +67,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: suite-logs
+          name: suite-logs-${{ matrix.arch }}
           path: ${{ runner.temp }}/suites

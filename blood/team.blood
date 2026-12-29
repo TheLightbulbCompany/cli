@@ -1,6 +1,6 @@
 /// The team: installing a new roster, invites, joining, removing and leaving. Port of
 /// `src/daemon/net_ops.rs`, `src/ticket.rs` and `src/admission.rs`.
-namespace lightbulb
+namespace bloodline
 
 const APP_LINK: str = "lightbulb://join/"
 const WEB_LINK: str = "https://thelightbulb.company/j#"
@@ -207,7 +207,7 @@ pub fn invite_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value ne
         let ticket = if mode == "reusable" && live is .Some(l) { signed_ticket(d, s, l.ticket_id, l.secret, l.expires_at) } else { new_link(d, mut s, mode == "once", mode == "new", ttl)? }
         let e = encoded(ticket)
         if agent { d.net.asks.with { mut a => a.invites.push((text_of(ticket, "ticket_id"), by.clone())) } }
-        obj([("line", js("lightbulb join '$e'")), ("app_link", js("$APP_LINK$e")), ("link", js(web_link(e))), ("ticket", js(e)), ("invite_id", get(ticket, "ticket_id")),
+        obj([("line", js("bloodline join '$e'")), ("app_link", js("$APP_LINK$e")), ("link", js(web_link(e))), ("ticket", js(e)), ("invite_id", get(ticket, "ticket_id")),
             ("expires_at", get(ticket, "expires_at")), ("replaced", jb(mode == "new" && own.len() > 0)), ("mode", js(mode))])
     }
     offer_code(d, v)
@@ -239,7 +239,7 @@ pub fn remove_teammate(d: Daemon, who: str) -> std.json.Value needs { World } fa
         if m.founder { fail nope("founder") }
         let _ = write_entry(d, mut s, "remove", obj([("member", js(m.key))]))?
         let link = new_link(d, mut s, false, false, .None)?
-        obj([("name", js(m.name)), ("line", js("lightbulb join '${encoded(link)}'"))])
+        obj([("name", js(m.name)), ("line", js("bloodline join '${encoded(link)}'"))])
     }
 }
 

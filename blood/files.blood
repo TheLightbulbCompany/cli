@@ -1,5 +1,5 @@
 /// Files and folders, private ones above all. Port of `os::files` in `src/os/unix.rs`.
-namespace lightbulb
+namespace bloodline
 
 const O_WRONLY: i32 = 1
 const O_CREAT: i32 = 512

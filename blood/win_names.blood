@@ -1,7 +1,7 @@
 /// What Windows' names and texts look like: nothing here calls Windows, so all of it is tested on any
 /// computer. Port of `src/os/{hook_line,local_name}.rs` and the pure parts of
 /// `src/os/windows/{service,ipc,tools}.rs`, `src/agents/caller.rs` and `src/hook.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// `path` with Windows' own slashes there, as people and programs expect it.
 pub fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
@@ -190,7 +190,7 @@ pub fn npm_target(shim: str, folder: str) -> str {
 }
 
 test "the line for Windows' shells is exact" {
-    for x in [("C:\\Users\\Ana María O'Neil\\.lightbulb\\connect\\bin\\lightbulb.exe", "C:/Users/\"Ana María O'Neil\"/.lightbulb/connect/bin/lightbulb.exe"),
+    for x in [("C:\\Users\\Ana María O'Neil\\.lightbulb\\connect\\bin\\bloodline.exe", "C:/Users/\"Ana María O'Neil\"/.lightbulb/connect/bin/bloodline.exe"),
         ("C:\\Users\\Ana\\x.exe", "C:/Users/Ana/x.exe"), ("C:/Users/Ana/x.exe", "C:/Users/Ana/x.exe"), ("C:\\tmp\\Maria-é_1.x~\\x.exe", "C:/tmp/Maria-é_1.x~/x.exe"),
         ("C:\\tmp\\Ольга\\李雷\\x.exe", "C:/tmp/Ольга/李雷/x.exe"), ("C:\\two words\\and more\\x.exe", "C:/\"two words\"/\"and more\"/x.exe"),
         ("D:\\a&b\\c;d\\x.exe", "D:/\"a&b\"/\"c;d\"/x.exe"), ("C:\\a–b\\c’d\\x.exe", "C:/\"a–b\"/\"c’d\"/x.exe")] {
@@ -231,8 +231,8 @@ test "PATH, programs and shims" {
     assert win_names("C:\\X\\Claude.exe.old.1").0 == "claude" && win_names("C:\\X\\Node.EXE").1 == "c:/x/node.exe"
     assert win_tool_paths(home, "L", "R", "codex").len() == 4 && win_tool_paths(home, "L", "R", "opencode") == ["R\\npm\\opencode.cmd"]
     assert loose("Mar?a é") == "Mar*a *" && loose("MarÃ­a") == loose("Mar?a")
-    let x = task_xml("C:\\a&b\\lightbulbw.exe", "S-1-5-21-7")
-    assert x.contains("<Command>C:\\a&amp;b\\lightbulbw.exe</Command><Arguments>daemon</Arguments>") && x.split("<UserId>S-1-5-21-7</UserId>").len() == 3 && !x.contains("@S")
+    let x = task_xml("C:\\a&b\\bloodlinew.exe", "S-1-5-21-7")
+    assert x.contains("<Command>C:\\a&amp;b\\bloodlinew.exe</Command><Arguments>daemon</Arguments>") && x.split("<UserId>S-1-5-21-7</UserId>").len() == 3 && !x.contains("@S")
 }
 
 /// The length of the command line made for `program` and `args`, in UTF-16 units: the program in quotes,

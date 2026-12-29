@@ -4,7 +4,7 @@ compares them test by test. Run from the repo's root:
     python blood/windows-suites.py LOGDIR compare
 `compare` exits 1 when Blood fails a test that Rust passes. A test that failed is run again by itself;
 the table says when that passed. blood/WINDOWS.md has the numbers."""
-import glob, json, os, re, shutil, subprocess, sys
+import glob, json, os, re, subprocess, sys
 
 LIMIT = 600  # seconds a suite
 out = os.path.abspath(sys.argv[1])
@@ -16,7 +16,7 @@ starter = "target/debug/lightbulbw.exe"
 def sweep():
     """No suite inherits what an earlier one left running. Only for a machine of its own."""
     if os.environ.get("CI"):
-        for exe in ("lightbulb.exe", "lightbulbw.exe"):
+        for exe in ("lightbulb.exe", "lightbulbw.exe", "bloodline.exe", "bloodlinew.exe"):
             subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True)
 
 
@@ -47,11 +47,13 @@ def program(who):
     env = dict(os.environ)
     env.pop("LIGHTBULB_TEST_BIN", None)
     if who == "blood":
-        env["LIGHTBULB_TEST_BIN"] = os.path.abspath("blood/out/lightbulb.exe")
-        shutil.copyfile("blood/out/lightbulbw.exe", starter)
+        env["LIGHTBULB_TEST_BIN"] = os.path.abspath("blood/out/bloodline.exe")
     os.makedirs(f"{out}/{who}", exist_ok=True)
     all_ = {}
     for s in suites:
+        if who == "blood":  # beside the Rust program; `upgrade` starts from that program, with its own
+            with open(starter, "wb") as f:
+                f.write(rust_starter if s == "upgrade" else open("blood/out/bloodlinew.exe", "rb").read())
         got = run(f"{out}/{who}/{s}.log", env, s)
         for name in [n for n, r in got.items() if r == "FAILED" and not n.startswith("(")]:
             again = run(f"{out}/{who}/{s}.{re.sub(r'[^a-z0-9_]', '-', name)}.again.log", env, s, "--exact", name)

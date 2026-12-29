@@ -10,8 +10,9 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 mod common;
+use common::named;
 
-use common::{out, peers, person, seed_pair, session, until, Env, bin_exe};
+use common::{bin_exe, out, peers, person, seed_pair, session, until, Env};
 
 /// A relay server on the loopback, at `port` (0: any), and its URL.
 /// A fixed port can stay held for a moment after the last server on it shut down: retry.
@@ -281,9 +282,11 @@ async fn relay_clear_returns_to_the_default() {
     let o = e.detached(&[bin_exe(), "relay"], "");
     assert_eq!(
         out(&o),
-        "default  the iroh project's public relays (aps1-1.relay.n0.iroh.link, \
-         euc1-1.relay.n0.iroh.link, use1-1.relay.n0.iroh.link, usw1-1.relay.n0.iroh.link)\n\
-         Set your own: lightbulb relay <url>\n"
+        named(
+            "default  the iroh project's public relays (aps1-1.relay.n0.iroh.link, \
+             euc1-1.relay.n0.iroh.link, use1-1.relay.n0.iroh.link, usw1-1.relay.n0.iroh.link)\n\
+             Set your own: lightbulb relay <url>\n"
+        )
     );
     let o = e.detached(&[bin_exe(), "doctor"], "");
     assert!(

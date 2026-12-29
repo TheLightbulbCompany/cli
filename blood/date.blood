@@ -1,5 +1,5 @@
 /// Times as people read them. Port of `src/date.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub struct Tm { year: i64, mon: i64, day: i64, hour: i64, min: i64, yday: i64 }
 

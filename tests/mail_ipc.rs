@@ -1,7 +1,10 @@
+#[path = "common/name.rs"]
+mod name;
 #[path = "common/serve.rs"]
 mod serve;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{os, paths};
+use name::named;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
@@ -377,7 +380,7 @@ async fn an_assignment_is_delivered_with_its_fields_and_its_reply_is_its_result(
     assert!(m["framed"]
         .as_str()
         .unwrap()
-        .starts_with("[Lightbulb assignment from "));
+        .starts_with(&named("[Lightbulb assignment from ")));
     let at = m["deadline_at"].as_i64().unwrap();
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -401,7 +404,7 @@ async fn an_assignment_is_delivered_with_its_fields_and_its_reply_is_its_result(
     assert_eq!(m["reply_to"], assign_id);
     assert_eq!(m["reply_to_request"], "as1");
     let f = m["framed"].as_str().unwrap();
-    assert!(f.starts_with("[Lightbulb result from "), "{f}");
+    assert!(f.starts_with(&named("[Lightbulb result from ")), "{f}");
     assert!(f.contains("\"replyTo\":\"as1\""), "{f}");
 
     let r = call(

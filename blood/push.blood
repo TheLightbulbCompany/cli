@@ -1,6 +1,6 @@
 /// Handing a message to a session at once: Claude through its socket, Codex through its queue.
 /// Port of `src/agents/claude.rs` and `src/agents/codex.rs`.
-namespace lightbulb
+namespace bloodline
 
 const SOL_LOCAL: i32 = 0
 const LOCAL_PEERPID: i32 = 2
@@ -21,7 +21,7 @@ pub fn push_claude(s: Session, text: str) needs { World } fails { Failed } {
     let fd = std.os.unix_connect(path) catch { std.os.Errno { .. } => fail Failed { why: "endpoint unavailable" } }
     defer std.os.close_quiet(move fd)
     if peer_pid(fd) != .Some(s.pid) || !is_alive(s.pid, s.birth_micros) { fail Failed { why: "endpoint generation mismatch" } }
-    let wire = obj([("type", js("user")), ("from", js("lightbulb-teammate")), ("message", obj([("role", js("user")), ("content", js(text))]))]).encode()
+    let wire = obj([("type", js("user")), ("from", js("bloodline-teammate")), ("message", obj([("role", js("user")), ("content", js(text))]))]).encode()
     std.sys.Net.send(fd, "$wire\n") catch { std.sys.IoError { .. } => fail Failed { why: "native admission unknown" } }
 }
 

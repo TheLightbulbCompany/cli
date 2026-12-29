@@ -1,6 +1,6 @@
 /// Files a person sends to a Spark: kept in `files/` under their hash, fetched by the teammate's
 /// computer, copied to where Spark asks. Port of `src/files.rs` and the waiting half of `src/spark.rs`.
-namespace lightbulb
+namespace bloodline
 
 const MAX_FILES: u64 = 10
 const MAX_FILE_BYTES: u64 = 104_857_600
@@ -355,7 +355,7 @@ priv fn hex_of(n: u64) -> str { if n < 16 { "0123456789abcdef"[n..n + 1].clone()
 /// As a browser does, so the system asks before it runs.
 priv fn mark_downloaded(path: str) -> bool needs { World } {
     if std.os.target() is .Windows { return (try write_private("$path:Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n")).is_ok() }
-    let mark = "0081;${hex_of(now().to_u64())};Lightbulb;"
+    let mark = "0081;${hex_of(now().to_u64())};Bloodline;"
     Os.setxattr(c_str(path), c_str("com.apple.quarantine"), mark, mark.len(), 0, 0) == 0
 }
 /// A name's length as the disk counts it.

@@ -6,6 +6,10 @@
 //! the other test files keep their own copies.
 #![allow(dead_code)]
 
+pub mod name;
+#[allow(unused_imports)]
+pub use name::{canonical, named, version};
+
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use lightbulb::daemon::net_ops;
@@ -28,7 +32,8 @@ use std::time::{Duration, Instant};
 pub fn bin_exe() -> &'static str {
     static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
-        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
     })
 }
 

@@ -1,9 +1,12 @@
 //! The background service on Windows: the starter, and the real Scheduled Task.
 #![cfg(windows)]
 
+#[path = "common/name.rs"]
+mod name;
 use lightbulb::os;
+use name::{canonical, named};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -11,7 +14,8 @@ use std::time::{Duration, Instant};
 fn bin_exe() -> &'static str {
     static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
-        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
     })
 }
 const STARTER: &str = env!("CARGO_BIN_EXE_lightbulbw");
@@ -70,15 +74,11 @@ fn tasks() -> Vec<String> {
     // One line a trigger: the name is the first field.
     let mut names: Vec<_> = (all.lines())
         .filter_map(|l| l.split('"').nth(1))
-        .filter(|n| n.starts_with(r"\Lightbulb S-1-"))
+        .filter(|n| n.starts_with(&named(r"\Lightbulb S-1-")))
         .map(String::from)
         .collect();
     names.dedup();
     names
-}
-
-fn canonical(home: &Path) -> PathBuf {
-    home.join(r".lightbulb\connect\bin\lightbulb.exe")
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn the_starter_says_why_the_program_did_not_start() {
 #[test]
 fn setup_puts_back_a_missing_starter() {
     let home = tempfile::tempdir().unwrap();
-    let program = canonical(home.path());
+    let program = lightbulb::cli::canonical(home.path());
     let starter = program.with_file_name("lightbulbw.exe");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
     std::fs::copy(bin_exe(), &program).unwrap();
@@ -166,7 +166,7 @@ fn the_real_task() {
     assert!(o.status.success(), "{}", words(&o));
     assert!(began.elapsed() < Duration::from_secs(60));
     assert_eq!(tasks().len(), 1);
-    assert!(installed.is_file() && installed.with_file_name("lightbulbw.exe").is_file());
+    assert!(installed.is_file() && installed.with_file_name(named("lightbulbw.exe")).is_file());
     let mut first = serves(&state).expect("a daemon answers after setup");
     let runs = os::process(first).unwrap().executable;
     let same = |a: &Path, b: &Path| os::resolve(a).unwrap() == os::resolve(b).unwrap();
@@ -222,8 +222,8 @@ fn the_real_task() {
     });
 
     // With the starter only aside, as a cut short update leaves it, any command puts it back.
-    let starter = installed.with_file_name("lightbulbw.exe");
-    let aside = installed.with_file_name("lightbulbw.exe.old-1");
+    let starter = installed.with_file_name(named("lightbulbw.exe"));
+    let aside = installed.with_file_name(named("lightbulbw.exe.old-1"));
     std::fs::rename(&starter, &aside).unwrap();
     kill(serves(&state).unwrap());
     let o = run(&installed, None, &["who"]);
@@ -247,7 +247,11 @@ fn a_test_home_never_touches_the_real_task() {
         c.output().unwrap().stdout
     };
     let before = path();
-    let o = run(Path::new(bin_exe()), Some(home.path()), &["setup", "--no-model"]);
+    let o = run(
+        Path::new(bin_exe()),
+        Some(home.path()),
+        &["setup", "--no-model"],
+    );
     assert!(o.status.success(), "{}", words(&o));
     assert!(
         words(&o).contains("Task Scheduler skipped"),
@@ -257,7 +261,11 @@ fn a_test_home_never_touches_the_real_task() {
     assert!(canonical(home.path()).is_file());
     assert!(tasks().is_empty());
     assert_eq!(path(), before);
-    let o = run(Path::new(bin_exe()), Some(home.path()), &["setup", "--remove"]);
+    let o = run(
+        Path::new(bin_exe()),
+        Some(home.path()),
+        &["setup", "--remove"],
+    );
     assert!(o.status.success(), "{}", words(&o));
     assert_eq!(serves(&home.path().join(r".lightbulb\connect")), None);
 }

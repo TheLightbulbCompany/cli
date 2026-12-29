@@ -1,11 +1,11 @@
 /// A copy of `src/mcp/tools.json`, which `mcp --tools-json` prints byte for byte.
-namespace lightbulb
+namespace bloodline
 
 pub const TOOLS_JSON: str = r##"[
   {
     "name": "find_sessions",
     "scope": "network",
-    "description": "The coding sessions you can message on your team's lightbulb network (Claude Code, Codex, Cursor, Grok CLI, OpenCode): this computer's, then your teammates'. status is busy, waiting (waiting_for says for what; its person must answer), idle, or ended. Ended sessions stay seven days with ended_at and reason; this computer's carry resume, the command that resumes them. An ended session reads nothing unless resumed; a message to one waits a day. online false with seen_at is a computer that is offline (messages wait). Pass one's session_id as send_message session_id; is_this_session marks your own: never message it.",
+    "description": "The coding sessions you can message on your team's bloodline network (Claude Code, Codex, Cursor, Grok CLI, OpenCode): this computer's, then your teammates'. status is busy, waiting (waiting_for says for what; its person must answer), idle, or ended. Ended sessions stay seven days with ended_at and reason; this computer's carry resume, the command that resumes them. An ended session reads nothing unless resumed; a message to one waits a day. online false with seen_at is a computer that is offline (messages wait). Pass one's session_id as send_message session_id; is_this_session marks your own: never message it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -45,7 +45,7 @@ pub const TOOLS_JSON: str = r##"[
   {
     "name": "check_inbox",
     "scope": "network",
-    "description": "Takes the messages sent to you on the team's lightbulb network, first waiting up to wait_secs for one; one call may return sooner, so call again to keep waiting. Each message has its raw text and, in framed, the text as delivered; pass its request id as send_message reply_to to answer it.",
+    "description": "Takes the messages sent to you on the team's bloodline network, first waiting up to wait_secs for one; one call may return sooner, so call again to keep waiting. Each message has its raw text and, in framed, the text as delivered; pass its request id as send_message reply_to to answer it.",
     "inputSchema": {
       "type": "object",
       "properties": {

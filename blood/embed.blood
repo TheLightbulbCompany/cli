@@ -1,7 +1,7 @@
 /// The local embedding model: potion-base-8M, a table of one vector per word piece whose mean is a
 /// text's vector. Port of `src/embed_model.rs` and of what `model2vec-rs` and `tokenizers` do for it;
 /// the arithmetic keeps their order, so the vectors are the same bits.
-namespace lightbulb
+namespace bloodline
 
 pub const DIM: u64 = 256
 const MODEL_TOKENS: u64 = 512

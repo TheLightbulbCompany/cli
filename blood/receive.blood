@@ -1,6 +1,6 @@
 /// A message that came from a teammate's computer: checked, stored and answered.
 /// Port of `receive` in `src/mail.rs` and of the envelope half of `src/net/mod.rs`.
-namespace lightbulb
+namespace bloodline
 
 struct Answer { state: str, reason: Option<str> = .None, limit: Option<str> = .None, fresh: bool = false, release: bool = false }
 

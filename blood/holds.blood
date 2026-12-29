@@ -1,6 +1,6 @@
 /// What waits for the person's answer, and the system dialogs that ask for it. Port of
 /// `src/holds.rs` and `src/dialog.rs`. `workers.blood` starts the worker a hold allows.
-namespace lightbulb
+namespace bloodline
 
 const PERMISSION_S: i64 = 600
 
@@ -72,12 +72,12 @@ pub fn show_dialogs(d: Daemon) needs { World } {
 }
 priv fn show_one(d: Daemon, id: str, text: str, buttons: Vec<str>) -> Option<str> needs { World } {
     let items = std.text.join(["item ${i + 3} of argv" for i in 0..buttons.len()], ", ")
-    let args: Vec<str> = ["-e", "on run argv", "-e", "display dialog (item 2 of argv) with title (item 1 of argv) buttons {$items} default button 1 giving up after 600", "-e", "end run", "--", "Lightbulb", text.clone()]
+    let args: Vec<str> = ["-e", "on run argv", "-e", "display dialog (item 2 of argv) with title (item 1 of argv) buttons {$items} default button 1 giving up after 600", "-e", "end run", "--", "Bloodline", text.clone()]
     args.append_cloned(buttons)
     let program = "/usr/bin/osascript"
     if std.os.target() is .Windows {
         program = (try self_exe()).unwrap_or("")
-        args = ["ask-person", "--", "Lightbulb", text.clone()]
+        args = ["ask-person", "--", "Bloodline", text.clone()]
         args.append_cloned(buttons)
     }
     let child = std.sys.spawn_io(command(d.v.some("LIGHTBULB_CONNECT_DEBUG_OSASCRIPT") ?? program, args, 0), .{ stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {

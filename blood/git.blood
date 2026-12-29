@@ -1,5 +1,5 @@
 /// The repository and branch of a folder, from its `.git`. Port of `src/mcp.rs` (`git_in`, `repo_key`).
-namespace lightbulb
+namespace bloodline
 
 const GIT_FILE_MAX: u64 = 65536
 

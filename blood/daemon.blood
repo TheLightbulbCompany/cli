@@ -3,7 +3,7 @@
 ///
 /// Every connection and job runs on a runner task. All shared data is in `Daemon.state`, behind one
 /// lock that is held for short, never across a wait. `ring` wakes every waiting connection.
-namespace lightbulb
+namespace bloodline
 
 /// Work for a runner task.
 pub linear enum Job { Conn(End), Pipes(u64), Deliver(str), Listing, Look, Housekeep, Embed, Net(i64), Dial(str), Part(i64), NetLoop, Presence, Dialogs, Fetch(str), Worker(Launch), Adopted(Worker), EndTree(u32, Vec<i32>) }
@@ -406,7 +406,7 @@ priv fn closed(move d: Daemon) needs { World } {
     jobs.close_drain() { move j => drop_job(move j) }
 }
 
-pub const KEY_MISMATCH: str = "identity.key does not match this computer's team record. Run lightbulb leave, then join again with a new invite."
+pub const KEY_MISMATCH: str = "identity.key does not match this computer's team record. Run bloodline leave, then join again with a new invite."
 
 priv fn mismatched(me: str, r: Roster) -> bool {
     if r.has(me) { return false }
@@ -494,7 +494,7 @@ pub fn run_daemon(v: Vars) needs { Cli, std.sys.Signals } fails { Failed } {
     let exe = (try self_exe()).unwrap_or("")
     if win && win_file_id(exe) != was {
         // An update put a new program there while we waited: it runs in our place, as our child, which
-        // what watches us (`lightbulbw`) watches too.
+        // what watches us (`bloodlinew`) watches too.
         std.sys.Fs.close_quiet(move lock)
         let code = run_here(exe, ["daemon"])?
         std.sys.Process.exit(code)

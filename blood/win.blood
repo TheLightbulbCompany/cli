@@ -3,7 +3,7 @@
 ///
 /// A struct that holds addresses is built by hand at its 64-bit offsets. An address is a `u64`; a
 /// call std also makes has std's shape (a pointer where std has one).
-namespace lightbulb
+namespace bloodline
 
 @target(os: "windows")
 pub shareable extern service Win {
@@ -544,7 +544,7 @@ pub fn unseal(b: [u8]) -> Vec<u8> needs { Win } fails { Failed } {
         if b.len() < 4 || !std.bytes.eq(b[0..4], std.bytes.of_str(SEAL_MARK)) { fail Failed { why: "not a sealed key" } }
         dpapi(b[4..], true)?
     } catch {
-        Failed { why } => fail Failed { why: "Windows could not open this computer's key. It opens only for the Windows account that made it. Run lightbulb leave, then join again with a new invite. ($why)" },
+        Failed { why } => fail Failed { why: "Windows could not open this computer's key. It opens only for the Windows account that made it. Run bloodline leave, then join again with a new invite. ($why)" },
     }
 }
 

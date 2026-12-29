@@ -1,14 +1,14 @@
 /// What only Windows does, third part: the scheduled task that keeps the background service running,
 /// this user's PATH, changing a program that runs, and what the firewall says. Port of
 /// `src/os/windows/{service,firewall}.rs` and of the last part of `proc.rs` there.
-namespace lightbulb
+namespace bloodline
 
 /// The task as it was last given to Task Scheduler, which gives back only its own wording of it.
 priv fn definition(v: Vars) -> str { "${v.home}\\.lightbulb\\connect\\task.xml" }
-/// The starter beside `exe`: started by a task, `lightbulb.exe` itself would open a window.
-pub fn starter_of(exe: str) -> str { "${parent_of(exe)}\\lightbulbw.exe" }
+/// The starter beside `exe`: started by a task, `bloodline.exe` itself would open a window.
+pub fn starter_of(exe: str) -> str { "${parent_of(exe)}\\bloodlinew.exe" }
 /// Everyone on the computer shares the names, so it holds this user's SID.
-priv fn task_name() -> str needs { Win } fails { Failed } { "Lightbulb ${user_sid()?}" }
+priv fn task_name(product: str) -> str needs { Win } fails { Failed } { "$product ${user_sid()?}" }
 
 /// Whether the task and PATH may be touched: this account's own home, not one a test made.
 priv fn use_tasks(v: Vars) -> bool needs { World } { !v.has("LIGHTBULB_CONNECT_NO_LAUNCHCTL") && real_home(v) }
@@ -24,8 +24,11 @@ const DENIED_CODE: u8 = 5
 priv enum TaskSaid { Did(str), NoTask, Denied(str), Not(str) }
 
 /// `schtasks verb /TN <our task> more`.
-priv fn ask_tasks(ns: u64, verb: str, more: Vec<str>) -> TaskSaid needs { World } {
-    let name = task_name() catch { Failed { why } => return .Not(why) }
+priv fn ask_tasks(ns: u64, verb: str, more: Vec<str>) -> TaskSaid needs { World } { ask_task("Bloodline", ns, verb, more) }
+/// The same of the task an earlier version made.
+priv fn ask_old_task(verb: str, more: Vec<str>) -> TaskSaid needs { World } { ask_task("Lightbulb", TASK_NS, verb, more) }
+priv fn ask_task(product: str, ns: u64, verb: str, more: Vec<str>) -> TaskSaid needs { World } {
+    let name = task_name(product) catch { Failed { why } => return .Not(why) }
     let args: Vec<str> = [verb.clone(), "/TN", name.clone()]
     args.append_cloned(more)
     let cmd = command(system_program("schtasks"), args.clone(), ns)
@@ -86,6 +89,23 @@ priv fn write_task(v: Vars, exe: str) needs { World } fails { Failed } {
     }
 }
 
+pub fn old_task_left(v: Vars) -> bool needs { World } { use_tasks(v) && ask_old_task("/Query", []) is .Did(_) }
+/// The old task starts nothing more; what it runs now goes on.
+pub fn old_task_off(v: Vars) needs { World } { if old_task_left(v) { let _ = ask_old_task("/Change", ["/DISABLE"]) } }
+/// Ends and deletes the old task, and its starter.
+pub fn old_task_delete(v: Vars) needs { World } {
+    if old_task_left(v) {
+        let _ = ask_old_task("/End", [])
+        if ask_old_task("/Delete", ["/F"]) is .Denied(why) { warn("Background service: $why"); return }
+    }
+    let starter = "${parent_of(canonical_exe(v.home))}\\lightbulbw.exe"
+    // Windows holds the file for a moment after the program has ended.
+    for _ in 0..20 {
+        if remove_file(starter) || !is_there(starter) { return }
+        sleep_ms(100)
+    }
+}
+
 /// Whether the task was made (a person may have deleted it since).
 pub fn task_installed(v: Vars) -> bool needs { std.sys.Fs } { is_there(definition(v)) }
 /// Whether the last task made is the one that runs `exe`.
@@ -103,6 +123,7 @@ pub fn task_load(v: Vars) needs { World } {
 pub fn task_install(v: Vars, exe: str) -> bool needs { World } fails { Failed } {
     write_task(v, exe)?
     end_task(v)
+    old_task_delete(v)
     stop_daemon(v)?
     if !use_tasks(v) {
         say("Background service: Task Scheduler skipped (not this account's home folder)")
@@ -130,6 +151,7 @@ pub fn task_kick(v: Vars) -> bool needs { World } { use_tasks(v) && ask_tasks(HO
 /// Deletes the task; the service may still run. Nothing to delete is fine.
 pub fn task_uninstall(v: Vars) needs { World } fails { Failed } {
     end_task(v)
+    old_task_delete(v)
     if use_tasks(v) {
         match ask_tasks(TASK_NS, "/Delete", ["/F"]) {
             .Did(_) | .NoTask => {}

@@ -3,7 +3,7 @@
 /// network, routers, relays) and nothing more; every rule is in this program.
 ///
 /// A connection is a number, a stream a socket. On a stream go frames: u32 length, then JSON.
-namespace lightbulb
+namespace bloodline
 
 shareable extern service Iroh {
     fn events() -> i32 = "lb_events";

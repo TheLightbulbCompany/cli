@@ -1,7 +1,7 @@
 /// Workers this computer runs for others: taking an assignment, the start, the folder, the
 /// person's answers, stopping, and the result each sends. Port of `src/workers.rs`; what is
 /// said to each harness is in `drivers.blood`.
-namespace lightbulb
+namespace bloodline
 
 const NO_WORKTREE: str = "no worktree: no clone of that repo here could check it out; the worker ran in an empty folder"
 

@@ -1,13 +1,13 @@
 /// One blocking connection to the background service, one JSON object a line each way, and
 /// starting that service when it does not run. Port of `Conn` in `src/hook.rs` and of
 /// `ensure_running` in `src/daemon/mod.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub linear struct Conn { fd: End, next: u64, wait_ms: u64, rx: std.bytes.Bytes }
 
 pub fn no_answer(ms: u64) -> str {
     if std.os.target() is .Windows { return "The background service did not answer in ${ms / 1000} s. Try again." }
-    "The background service did not answer in ${ms / 1000} s. If macOS is asking whether lightbulb may read a folder, click Allow, then try again."
+    "The background service did not answer in ${ms / 1000} s. If macOS is asking whether bloodline may read a folder, click Allow, then try again."
 }
 
 
@@ -122,7 +122,7 @@ priv fn win_ensure_running(v: Vars, secs: u64, installed: bool) needs { World } 
     start_daemon(v, exe, if past + 1 < secs { secs - past } else { 1 })?
 }
 /// What an administrator terminal reads when the scheduled task started no service.
-const RAISED: str = "The background service did not start, and Lightbulb does not start it with administrator rights. Run this again in a normal PowerShell window. Over SSH, sign in at that computer's screen first."
+const RAISED: str = "The background service did not start, and Bloodline does not start it with administrator rights. Run this again in a normal PowerShell window. Over SSH, sign in at that computer's screen first."
 
 /// Runs `exe daemon` apart from this program until it answers. The starter runs it when it is there: it
 /// writes what the service says in `daemon.log`. One that finds another service serving gives up by itself
@@ -160,7 +160,12 @@ pub fn self_exe() -> str needs { World } fails { Failed } {
 }
 
 /// The engine binary the hooks, tool entries and launchd job run.
-pub fn canonical_exe(home: str) -> str { if std.os.target() is .Windows { "$home\\.lightbulb\\connect\\bin\\lightbulb.exe" } else { "$home/.lightbulb/connect/bin/lightbulb" } }
+pub fn canonical_exe(home: str) -> str { if std.os.target() is .Windows { "$home\\.lightbulb\\connect\\bin\\bloodline.exe" } else { "$home/.lightbulb/connect/bin/bloodline" } }
+/// `exe` under the name it had before 0.12.0. Hooks of sessions that run, Spark and people still use it.
+pub fn old_exe(exe: str) -> str {
+    for end in ["bloodline", "bloodline.exe"] { if exe.ends_with(end) { return "${exe[..exe.len() - end.len()]}${end.replace("bloodline", "lightbulb")}" } }
+    exe.clone()
+}
 
 /// Runs `exe daemon` apart from this program until it answers.
 pub fn start_daemon(v: Vars, exe: str, secs: u64) needs { World } fails { Failed } {
@@ -233,7 +238,7 @@ pub fn stop_daemon(v: Vars) needs { World } fails { Failed } {
         if !is_locked(lock) { return }
     }
     let pid = if lock_holder(v.dir) is .Some(p) { "$p" } else { "" }
-    fail Failed { why: "The old background service did not stop (pid $pid). Run: ${if std.os.target() is .Windows { "taskkill /F /PID" } else { "kill" }} $pid, then lightbulb setup again." }
+    fail Failed { why: "The old background service did not stop (pid $pid). Run: ${if std.os.target() is .Windows { "taskkill /F /PID" } else { "kill" }} $pid, then bloodline setup again." }
 }
 
 /// Git Bash's window hides what started its shell, so the service cannot tell there.

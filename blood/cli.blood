@@ -1,6 +1,6 @@
 /// The commands a person types. Port of `src/cli.rs`; installing itself, `setup` and `doctor` are in
 /// `install.blood`.
-namespace lightbulb
+namespace bloodline
 
 const RECENT: u64 = 10
 const DAY: i64 = 86_400
@@ -15,7 +15,7 @@ pub fn refused(r: std.json.Value) -> str {
     match or_else(field(r, "reason"), field(r, "error")) ?? "failed" {
         "not_member" => "This computer is not in the network.",
         "not_a_person" => NOT_A_PERSON,
-        code => "Lightbulb could not do that (${code.replace("_", " ")}).",
+        code => "Bloodline could not do that (${code.replace("_", " ")}).",
     }
 }
 /// Prints why an operation failed: the text of its reason or error in `texts`, else `refused`.
@@ -71,7 +71,7 @@ priv fn address_of(mut c: Conn, addr: str) -> str needs { World } fails { Failed
         let r = c.call("sessions", obj([("handle", js(addr))]))?
         let found = list_of(r, "sessions")
         if !found.is_empty() && field(found[0], "key") is .Some(k) { return k.clone() }
-        if text_of(r, "error") == "not_found" { fail Failed { why: "No session \"$addr\" is open right now. Run lightbulb who to see the current ones." } }
+        if text_of(r, "error") == "not_found" { fail Failed { why: "No session \"$addr\" is open right now. Run bloodline who to see the current ones." } }
         return addr.clone()
     }
     let members = list_of(ask(mut c, "team.get", obj([]))?, "members")
@@ -80,7 +80,7 @@ priv fn address_of(mut c: Conn, addr: str) -> str needs { World } fails { Failed
     if named.len() == 1 { return "${text_of(named[0], "short")}/${p.1}" }
     if named.is_empty() {
         let names = std.text.join([cell_at(m, "name") for m in members], ", ")
-        fail Failed { why: "No teammate called \"${one_cell(p.0)}\". Teammates: $names (see lightbulb team)." }
+        fail Failed { why: "No teammate called \"${one_cell(p.0)}\". Teammates: $names (see bloodline team)." }
     }
     let ids = std.text.join(["${one_cell(p.0)} on ${cell_at(m, "computer")}: ${text_of(m, "short")}/${p.1}" for m in named], "; ")
     fail Failed { why: "More than one teammate is called \"${one_cell(p.0)}\". Use one of: $ids" }
@@ -141,7 +141,7 @@ pub fn cli_who(v: Vars, as_json: bool, all: bool) -> u8 needs { World } fails { 
             folder, ago(since(int_of(s, "ended_at"))), cell_at(s, "resume")]))
     }
     table(rows)
-    if ended.len() > RECENT { say("… ${ended.len() - RECENT} more: lightbulb who --json") }
+    if ended.len() > RECENT { say("… ${ended.len() - RECENT} more: bloodline who --json") }
     0
 }
 /// Without the person and computer when only this computer is listed.
@@ -191,7 +191,7 @@ pub fn cli_send(v: Vars, target: str, text: str, a: Args) -> u8 needs { World } 
         say("Sent as this ${agent_name(split_once(rest_of(own) ?? "", ":").map_or("", { move p => p.0 }))} session.")
         from = own
     } else if named is .Some(f) { from = f.clone() } else if !(Caller { pid: .Some(my_pid()) }).is_person(v) {
-        say("Sent as $short/agent. Replies: lightbulb listen --as agent")
+        say("Sent as $short/agent. Replies: bloodline listen --as agent")
         from = "$short/agent"
     }
     let rid = a.option("request-id") ?? ulid()
@@ -240,7 +240,7 @@ priv fn listen_on(v: Vars, name: str, once: bool) needs { World } fails { Failed
         let messages = list_of(ask(mut c, "inbox", obj([("key", js(key)), ("wait_secs", jn(60))]))?, "messages")
         for m in messages {
             say("From ${cell_at(m, "label")}: ${std.text.join([one_cell(l) for l in text_of(m, "text").split("\n")], "\n  ")}")
-            say("Reply: lightbulb send ${cell_at(m, "from")} \"…\" --reply-to ${cell_at(m, "request_id")}")
+            say("Reply: bloodline send ${cell_at(m, "from")} \"…\" --reply-to ${cell_at(m, "request_id")}")
         }
         if once && !messages.is_empty() { return }
     }
@@ -306,8 +306,8 @@ pub fn cli_memory(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
         return 1
     }
     if !is_true(r, "ok") {
-        return refuse(r, [("not_found", "No entry starts with that id. `lightbulb memory list` shows them."),
-            ("team_off", "Team memory is off on this computer. Turn it on with `lightbulb memory team on`."),
+        return refuse(r, [("not_found", "No entry starts with that id. `bloodline memory list` shows them."),
+            ("team_off", "Team memory is off on this computer. Turn it on with `bloodline memory team on`."),
             ("not_mine", "Only an entry of yours that is not shared yet can be shared.")])
     }
     match what {
@@ -348,13 +348,13 @@ pub fn cli_sessions(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
             if !is_true(r, "ok") { return refuse(r, []) }
         }
         say(if Config.load(v)?.capture_turns {
-            "Your prompts and the agent's replies are kept on this computer only, never uploaded. Turn off: lightbulb sessions turns off"
-        } else { "Your prompts and the agent's replies are not kept. Turn on: lightbulb sessions turns on" })
+            "Your prompts and the agent's replies are kept on this computer only, never uploaded. Turn off: bloodline sessions turns off"
+        } else { "Your prompts and the agent's replies are not kept. Turn on: bloodline sessions turns on" })
         return 0
     }
     let r = c.call("sessions.$what", if a.words.is_empty() { obj([]) } else { obj([("session", js(a.words[0]))]) })?
     if !is_true(r, "ok") {
-        return refuse(r, [("not_found", "No session starts with that id. `lightbulb sessions list` shows them."), ("ambiguous", "More than one session starts with that id. Give more of it.")])
+        return refuse(r, [("not_found", "No session starts with that id. `bloodline sessions list` shows them."), ("ambiguous", "More than one session starts with that id. Give more of it.")])
     }
     match what {
         "list" => {
@@ -388,7 +388,7 @@ pub fn cli_sessions(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
 priv fn count_of(v: std.json.Value, k: str) -> str { if int_of(v, k) is .Some(n) { "$n" } else { "-" } }
 
 pub fn cli_config(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
-    if a.words.len() != 3 || a.words[0] != "set" { warn("Usage: lightbulb config set <key> <value>"); return 2 }
+    if a.words.len() != 3 || a.words[0] != "set" { warn("Usage: bloodline config set <key> <value>"); return 2 }
     let (key, value) = (a.words[1].clone(), a.words[2].clone())
     if unsettable(key) is .Some(why) { warn(why); return 2 }
     let c = connect(v)?
@@ -411,11 +411,11 @@ pub fn cli_invite(v: Vars, mode: str) -> u8 needs { World } fails { Failed } {
     defer c.close()
     c.wait_ms = 660_000
     let r = c.call("team.invite", obj([("mode", js(mode))]))?
-    if !is_true(r, "ok") { return refuse(r, [("not_a_person", "${refused(r)} Ask your person to run lightbulb invite themselves.")]) }
+    if !is_true(r, "ok") { return refuse(r, [("not_a_person", "${refused(r)} Ask your person to run bloodline invite themselves.")]) }
     if mode == "once" { say("One-time invite, expires ${utc(int_of(r, "expires_at") ?? 0)}.") } else if is_true(r, "replaced") { say("Every earlier invite from this computer stopped working.") }
     if field(r, "code") is .Some(code) {
-        say("New to Lightbulb? This installs it and joins:  $INSTALL join $code")
-        say("Already have it:  lightbulb join $code   (the code works for ${((int_of(r, "code_secs") ?? 600) + 59) / 60} minutes)")
+        say("New to Bloodline? This installs it and joins:  $INSTALL join $code")
+        say("Already have it:  bloodline join $code   (the code works for ${((int_of(r, "code_secs") ?? 600) + 59) / 60} minutes)")
     }
     say("Or send this link:  ${text_of(r, "link")}")
     say("If the code doesn't work, send this line (or paste it on your other computer):")
@@ -434,19 +434,19 @@ pub fn cli_join(v: Vars, link: str, given: Option<str>) -> u8 needs { World } fa
     if state == "admitted" {
         let me = ask(mut c, "identity.get", obj([]))?
         say("Connected as $name (${text_of(me, "computer")}). Team \"$team\": ${int_of(r, "online") ?? 1} computers online.")
-        say("Your agents here can now see and message the team's agents. Try: lightbulb who --all")
+        say("Your agents here can now see and message the team's agents. Try: bloodline who --all")
         return 0
     }
     warn(if state == "waiting" { "No one has answered yet. Run the same command again to keep asking." } else {
         match text_of(r, "reason") {
-            "already_in_team" => "You are in \"$team\". Leave it first: lightbulb leave",
+            "already_in_team" => "You are in \"$team\". Leave it first: bloodline leave",
             "name_taken" => "The name \"$name\" is already used in this network. Run the same command again with: --name $name-2",
             "no_code" => "That code did not work. Check the words. Ask them to open their computer, or send the full line instead. A code works once.",
             "unreachable" => "No one from this network is online right now. Ask them to open their laptop, then run the same command again. Your key is ready; nothing was lost.",
-            "needs_a_person" => "Lightbulb could not get an answer from your person on this computer. Ask your person to run lightbulb join in their own terminal.",
+            "needs_a_person" => "Bloodline could not get an answer from your person on this computer. Ask your person to run bloodline join in their own terminal.",
             "person_said_no" => "Your person chose not to join this network.",
             "declined" => "Your request to join was declined.",
-            "bad_name" => "That name has characters Lightbulb cannot show. Use letters, numbers, spaces and punctuation.",
+            "bad_name" => "That name has characters Bloodline cannot show. Use letters, numbers, spaces and punctuation.",
             "bad_ticket" => "This invite link does not work. Ask for a new one.",
             "expired_ticket" => "This invite link has expired. Ask for a new one.",
             other => "The team refused this computer (${if other == "" { "refused" } else { other.replace("_", " ") }}).",
@@ -481,7 +481,7 @@ pub fn cli_held(v: Vars) -> u8 needs { World } fails { Failed } {
     for h in holds {
         let id = cell_at(h, "id")
         let shown = cell_at(h, "shown")
-        say(if shown == "" { "$id  ${cell_at(h, "target_session")}  \"${cell_at(h, "preview")}\" — lightbulb approve $id" } else { "$id  ${cell_at(h, "kind")}  $shown  — lightbulb approve $id" })
+        say(if shown == "" { "$id  ${cell_at(h, "target_session")}  \"${cell_at(h, "preview")}\" — bloodline approve $id" } else { "$id  ${cell_at(h, "kind")}  $shown  — bloodline approve $id" })
     }
     if holds.is_empty() { say("Nothing is waiting for your answer.") }
     0
@@ -497,7 +497,7 @@ pub fn cli_workers(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
         for x in list_of(ask(mut c, "workers.list", obj([]))?, "workers") {
             rows.push([cell_at(x, "handle"), cell_at(x, "asker"), cell_at(x, "provider"), cell_at(x, "folder"), take_chars(utc(int_of(x, "started_at") ?? 0), 16), cell_at(x, "state")])
         }
-        if rows.len() == 1 { say("No workers have run here. Turn them on with: lightbulb workers on") } else { table(rows) }
+        if rows.len() == 1 { say("No workers have run here. Turn them on with: bloodline workers on") } else { table(rows) }
         return 0
     }
     if verb == "show" && w.len() == 2 { return worker_show(mut c, w[1])? }
@@ -529,7 +529,7 @@ pub fn cli_workers(v: Vars, a: Args) -> u8 needs { World } fails { Failed } {
         return 0
     }
     if verb == "clean" && w.len() == 1 { return workers_clean(v, mut c)? }
-    warn("Usage: lightbulb workers [show <name> | stop <name> | on | off | policy | clean]")
+    warn("Usage: bloodline workers [show <name> | stop <name> | on | off | policy | clean]")
     2
 }
 priv fn worker_show(mut c: Conn, handle: str) -> u8 needs { World } fails { Failed } {
@@ -551,7 +551,7 @@ priv fn workers_on(v: Vars, mut c: Conn, w: Vec<str>) -> u8 needs { World } fail
     let i: u64 = 1
     while i < w.len() {
         let known = w[i] == "--offer" || w[i] == "--folder" || (w[i] == "--max" && i + 1 < w.len() && parse_n(w[i + 1]) is .Some(_))
-        if !known || i + 1 == w.len() { warn("Usage: lightbulb workers on [--offer claude,codex] [--folder <path>] [--max <n>]"); return 2 }
+        if !known || i + 1 == w.len() { warn("Usage: bloodline workers on [--offer claude,codex] [--folder <path>] [--max <n>]"); return 2 }
         given.insert(w[i].clone(), w[i + 1].clone())
         i += 2
     }
@@ -565,7 +565,7 @@ priv fn workers_on(v: Vars, mut c: Conn, w: Vec<str>) -> u8 needs { World } fail
     let _ = ask(mut c, "workers.policy", obj([]))?
     let cfg = Config.load(v)?
     if !cfg.network_workers {
-        warn("Network workers are off on this computer. Turn them on with: lightbulb config set network_workers true")
+        warn("Network workers are off on this computer. Turn them on with: bloodline config set network_workers true")
         return 1
     }
     let offer = given.lookup("--offer") ?? (if cfg.workers_offer == "" { "claude" } else { cfg.workers_offer.clone() })
@@ -623,7 +623,7 @@ pub fn cli_team(v: Vars) -> u8 needs { World } fails { Failed } {
         if [o.clone() for o in members if text_of(o, "name") == text_of(m, "name")].len() > 1 { line = "$line · address: ${cell_at(m, "short")}" }
         say(line)
     }
-    say("Invite someone: lightbulb invite")
+    say("Invite someone: bloodline invite")
     0
 }
 
@@ -715,7 +715,7 @@ pub fn cli_relay(v: Vars, set: Option<str>, local: bool) -> u8 needs { World } f
     if source == "default" {
         let hosts = [without_end(without_end(split_once(u, "://").map_or(u.clone(), { move p => p.1 }), "/"), ".") for u in urls]
         say("default  the iroh project's public relays (${std.text.join(hosts, ", ")})")
-        say("Set your own: lightbulb relay <url>")
+        say("Set your own: bloodline relay <url>")
         return 0
     }
     if urls.is_empty() { say("none (direct connections only)") }

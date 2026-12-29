@@ -3,7 +3,10 @@
 //! an agent. That override is compiled out of release builds, so `cargo test --release`
 //! fails the pinned tests here; run them in a debug build.
 
+#[path = "common/name.rs"]
+mod name;
 use lightbulb::{os, paths};
+use name::named;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -14,7 +17,8 @@ use std::time::Duration;
 fn bin_exe() -> &'static str {
     static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
-        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
     })
 }
 
@@ -234,7 +238,7 @@ impl Drop for Net {
 }
 
 fn frame_of(text: &str) -> String {
-    format!("[Lightbulb teammate contribution from Your Codex {{\"requestId\":\"{text}\"}}]\nReply with send_message(reply_to=\"{text}\") to answer this message.\n\nbody {text}")
+    named(&format!("[Lightbulb teammate contribution from Your Codex {{\"requestId\":\"{text}\"}}]\nReply with send_message(reply_to=\"{text}\") to answer this message.\n\nbody {text}"))
 }
 
 const CLAUDE_CONV: &str = "00000000-0000-4000-8000-0000000000c1";

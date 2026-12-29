@@ -1,7 +1,7 @@
 /// Every session here and at teammates, live and ended: Port of the session half of
 /// `src/daemon/ipc.rs`, the listing cache of `src/daemon/mod.rs` and the reading half of
 /// `src/presence.rs`; sending it to others is in `beacon.blood`.
-namespace lightbulb
+namespace bloodline
 
 pub const MAX_ROWS: u64 = 100
 pub const WEEK: i64 = 604_800

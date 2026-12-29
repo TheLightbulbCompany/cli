@@ -3,10 +3,11 @@
 //! daemons; a test that needs a hand-built request plays the candidate over its own endpoint.
 
 mod common;
+use common::named;
 
 use common::{
-    addr, computer, dialog, err, identity, invite, members, out, peers, person, seed_pair, until,
-    Env, bin_exe,
+    addr, bin_exe, computer, dialog, err, identity, invite, members, out, peers, person, seed_pair,
+    until, Env,
 };
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, SecretKey};
@@ -237,7 +238,7 @@ fn link_replaced_on_removal_no_longer_joins() {
     assert!(o.status.success(), "{}", err(&o));
     // "send this line instead: lightbulb join '<ticket>' --name NAME" -> the ticket.
     let line = out(&o)
-        .split("send this line instead: lightbulb join '")
+        .split(&named("send this line instead: lightbulb join '"))
         .nth(1)
         .unwrap()
         .split('\'')
@@ -266,7 +267,7 @@ fn join_from_a_multi_member_network_is_refused() {
     assert!(!o.status.success());
     assert_eq!(
         err(&o),
-        "You are in \"acme\". Leave it first: lightbulb leave\n"
+        named("You are in \"acme\". Leave it first: lightbulb leave\n")
     );
     assert_eq!(b.heads(), heads);
     assert_eq!(members(&c).len(), 1);
@@ -403,7 +404,7 @@ fn with_no_dialog_an_agent_is_refused_and_told_what_to_do() {
         .output()
         .unwrap();
     assert!(
-        err(&o).contains(admission::NEEDS_A_PERSON_TEXT),
+        err(&o).contains(&named(admission::NEEDS_A_PERSON_TEXT)),
         "{}",
         err(&o)
     );
@@ -453,7 +454,8 @@ fn an_agents_join_waits_for_the_person() {
         dir.path(),
         &format!(
             "printf '%s\\n' \"$@\" >>{d}/log\n\
-             while [ ! -e {d}/Lightbulb.answer ]; do sleep 0.02; done\ncat {d}/Lightbulb.answer"
+             while [ ! -e {d}/{name}.answer ]; do sleep 0.02; done\ncat {d}/{name}.answer",
+            name = named("Lightbulb")
         ),
         &[],
     );
@@ -480,7 +482,7 @@ fn an_agents_join_waits_for_the_person() {
         assert_eq!((members(&a).len(), members(&b).len()), (1, 1));
         let new = dir.path().join("new");
         std::fs::write(&new, "button returned:Join, gave up:false").unwrap();
-        std::fs::rename(&new, dir.path().join("Lightbulb.answer")).unwrap();
+        std::fs::rename(&new, dir.path().join(named("Lightbulb.answer"))).unwrap();
         let r = joining.join().unwrap();
         assert_eq!(r["state"], "admitted", "{r}");
     });
@@ -595,7 +597,7 @@ async fn an_unprintable_name_is_refused_as_bad_name() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         err(&o),
-        "That name has characters Lightbulb cannot show. Use letters, numbers, spaces and punctuation.\n"
+        named("That name has characters Lightbulb cannot show. Use letters, numbers, spaces and punctuation.\n")
     );
 }
 
@@ -719,8 +721,10 @@ fn joining_says_nothing_of_asking_and_the_commands_know_no_join_requests() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o),
-        "Connected as bob (mbp). Team \"prasiddha\": 2 computers online.\n\
-         Your agents here can now see and message the team's agents. Try: lightbulb who --all\n"
+        named(
+            "Connected as bob (mbp). Team \"prasiddha\": 2 computers online.\n\
+             Your agents here can now see and message the team's agents. Try: lightbulb who --all\n"
+        )
     );
     converged(&a, &b, 2);
     let o = a.detached(&[bin_exe(), "held"], "");

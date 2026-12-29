@@ -1,6 +1,6 @@
 /// Messages between sessions: sending, receipts, waiting and reading. Port of `src/mail.rs`; its
 /// `receive` (mail from another computer) is in `receive.blood`, on the same functions.
-namespace lightbulb
+namespace bloodline
 
 pub const LOOP_LIMIT: i64 = 12
 const LOOP_WINDOW_S: i64 = 600
@@ -330,7 +330,7 @@ priv fn Store.close_assignment(s: Store, a: Message, text: str, tag: str, reason
     m.id
 }
 
-/// Who a receipt is written for: a person who typed `lightbulb send` or `receipt`.
+/// Who a receipt is written for: a person who typed `bloodline send` or `receipt`.
 pub struct ForPerson { to: Option<str>, rid: str, kind: Option<str>, check: bool }
 
 /// A receipt in words: for a person, or for an agent, who gets a sentence only where the fields do
@@ -384,7 +384,7 @@ priv fn for_person(r: std.json.Value, p: ForPerson) -> str needs { std.sys.Clock
     let (state, reason) = (text_of(r, "state"), text_of(r, "reason"))
     let (computer, who) = (one_cell(text_of(r, "where")), one_cell(text_of(r, "person")))
     let remote = field(r, "person") is .Some(_)
-    let check = if p.check { " Check: lightbulb receipt ${p.rid}" } else { "" }
+    let check = if p.check { " Check: bloodline receipt ${p.rid}" } else { "" }
     let name: Option<str> = if p.to is .Some(t) { .Some(rest_of(t) ?? t.clone()) } else { .None }
     let mailbox: Option<str> = if name is .Some(n) && !n.contains(":") { .Some(plain(n, NO_MAX)) } else { .None }
     let to_spark = if p.to is .Some(t) { is_spark(t) } else { false }
@@ -407,7 +407,7 @@ priv fn for_person(r: std.json.Value, p: ForPerson) -> str needs { std.sys.Clock
         }
         "held" => "Not yet sent: held until $who allows it.$check",
         "queued" => if remote {
-            "Not delivered yet: $computer ${if is_true(r, "online") { "has not confirmed it yet" } else { "is offline" }}. Lightbulb keeps trying until ${until_text(r)}.$check"
+            "Not delivered yet: $computer ${if is_true(r, "online") { "has not confirmed it yet" } else { "is offline" }}. Bloodline keeps trying until ${until_text(r)}.$check"
         } else { "Not delivered yet.$check" },
         "stored" => if remote {
             if mailbox is .Some(n) { "Sent. Stored on $computer in the \"$n\" mailbox.$check" } else if name is .Some(_) {

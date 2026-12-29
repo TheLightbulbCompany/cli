@@ -1,5 +1,5 @@
 /// What every file here shares: the service bundles, the one failure type and JSON building.
-namespace lightbulb
+namespace bloodline
 
 /// What code on any task may use. `std.sys.Env`, `std.sys.Unix` and `std.sys.Signals` cannot be
 /// shared with a forked task, so they are only in `Cli`.

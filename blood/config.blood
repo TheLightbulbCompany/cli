@@ -1,5 +1,5 @@
 /// Where state lives, the environment, and `config.toml`. Port of `src/paths.rs` and `src/config.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// The environment as it was at the start, and the two folders all else hangs from. Tasks cannot
 /// read the environment, so the main task reads it once and hands this on.
@@ -67,7 +67,7 @@ priv fn kind_of(key: str) -> Option<Kind> {
     .None
 }
 
-/// Why `lightbulb config` cannot set `key`; `None` when it can.
+/// Why `bloodline config` cannot set `key`; `None` when it can.
 pub fn unsettable(key: str) -> Option<str> {
     let k = kind_of(key)
     if k is .None { return .Some("No setting $key.") }
@@ -194,7 +194,7 @@ pub fn Config.set(v: Vars, key: str, value: str) needs { World } fails { Failed 
 pub fn write_file(path: str, text: str) needs { World } fails { Failed } {
     let real = resolved(path)
     try {
-        let tmp = "$real.lightbulb-${my_pid()}"
+        let tmp = "$real.bloodline-${my_pid()}"
         write_mode(tmp, text, mode_of(real) ?? 384)?
         errdefer { let _ = remove_file(tmp) }
         rename_file(tmp, real)?

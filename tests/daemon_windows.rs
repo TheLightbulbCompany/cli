@@ -1,9 +1,12 @@
 //! The daemon as a Windows process: what ends it, what must not, and what nobody sees.
 #![cfg(windows)]
 
+#[path = "common/name.rs"]
+mod name;
 use lightbulb::os::ipc::connect_blocking;
 use lightbulb::os::proc::{exists, lock_holder};
 use lightbulb::{daemon, paths};
+use name::named;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -32,7 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 fn bin_exe() -> &'static str {
     static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
-        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
     })
 }
 const WAIT: Duration = Duration::from_secs(20);
@@ -303,12 +307,12 @@ fn a_caller_ended_halfway_leaves_no_waiting_daemon() {
 fn a_directly_started_daemon_in_the_default_folder_is_the_installed_one() {
     let home = tempfile::tempdir().unwrap();
     let state = home.path().join(".lightbulb").join("connect");
-    let program = lightbulb::cli::canonical(home.path());
+    let program = name::canonical(home.path());
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
     std::fs::copy(bin_exe(), &program).unwrap();
     // Only an installed daemon clears what an update left; with no setup before it, that is all
     // it does.
-    let left = program.with_file_name("lightbulb.exe.old-1");
+    let left = program.with_file_name(named("lightbulb.exe.old-1"));
     std::fs::copy(bin_exe(), &left).unwrap();
     let o = Command::new(&program)
         .arg("who")

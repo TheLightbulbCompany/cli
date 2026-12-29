@@ -1,6 +1,6 @@
 /// The coding sessions on this computer, from their rows, Claude's own files and its listing.
 /// Port of `src/sessions.rs` and `src/doing.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub struct Session {
     key: str

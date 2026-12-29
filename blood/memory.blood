@@ -3,7 +3,7 @@
 /// and `search` replay what is held into current, contested and replaced values. Port of
 /// `src/memory.rs`; the SQL is copied from it. Nothing here reads the embedding model: the caller
 /// makes the vectors (`embed`) before it takes `d.state`.
-namespace lightbulb
+namespace bloodline
 
 pub struct Source {
     harness: str

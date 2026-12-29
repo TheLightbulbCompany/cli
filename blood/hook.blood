@@ -1,6 +1,6 @@
 /// `hook <agent> <event>`: what an agent's hook runs. Registers the session, records the turn, hands
 /// over waiting mail. Port of `src/hook.rs` and `src/agents/cursor_grok.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub enum Event { SessionStart, UserPromptSubmit, PostToolUse, Stop, SessionEnd, PermissionRequest, Notification }
 
@@ -271,7 +271,7 @@ priv fn capture(v: Vars, h: Hook, p: std.json.Value, session: std.json.Value) ->
     defer c.close()
     c.wait_ms = wait
     record(mut c, h, p, session) catch { Failed { why } => {
-        if why == no_answer(wait) { warn("lightbulb hook ${h.provider} ${h.event.arg()}: capture took over $wait ms; not waiting for it") }
+        if why == no_answer(wait) { warn("bloodline hook ${h.provider} ${h.event.arg()}: capture took over $wait ms; not waiting for it") }
         false
     } }
 }

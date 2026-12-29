@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 mod common;
+use common::named;
 
 use common::{dialog, endpoint, now_s, person, seed_team, ulid, until, Env, Peer};
 
@@ -262,7 +263,10 @@ async fn a_permission_hold_expires_with_its_session_and_its_dialog_goes() {
     let key = register(&a, "claude", "c1", "/tmp/app");
     let mut events = Events::on(&a);
     let h = file(&a, &key, "ok?");
-    assert!(a.detached(&[common::bin_exe(), "held"], "").status.success());
+    assert!(a
+        .detached(&[common::bin_exe(), "held"], "")
+        .status
+        .success());
     let (pid, argv) = the_dialog(dir.path());
     assert_eq!(argv[1], "Claude Code asks: \"ok?\"");
     a.ask(json!({"id": 1, "op": "end", "key": key}));
@@ -303,7 +307,10 @@ async fn a_dialog_that_gave_up_is_shown_again_by_held() {
     let key = register(&a, "claude", "c1", "/tmp/app");
     file(&a, &key, "ok?");
     let pids = || std::fs::read_to_string(dir.path().join("pids")).unwrap_or_default();
-    assert!(a.detached(&[common::bin_exe(), "held"], "").status.success());
+    assert!(a
+        .detached(&[common::bin_exe(), "held"], "")
+        .status
+        .success());
     until(10, "the first dialog gives up", || {
         pids().lines().next().is_some_and(|p| gone(p.trim()))
     });
@@ -636,7 +643,7 @@ async fn lightbulb_held_prints_the_dialog_text_and_the_kind() {
     let o = a.detached(&[common::bin_exe(), "held"], "");
     assert_eq!(
         common::out(&o),
-        "H1  permission  Claude Code asks: \"ok?\"  — lightbulb approve H1\n"
+        named("H1  permission  Claude Code asks: \"ok?\"  — lightbulb approve H1\n")
     );
 }
 

@@ -1,6 +1,6 @@
 /// What only Windows does, second part: processes. Port of `src/os/windows/{process,proc}.rs`; std
 /// makes the jobs (`own_group`: a child and all it starts, ended with this process).
-namespace lightbulb
+namespace bloodline
 
 /// Opens `pid` to ask about it, or gives Windows' error; while the handle lives, Windows gives that
 /// pid to no other process.

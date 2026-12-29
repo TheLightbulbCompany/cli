@@ -1,7 +1,7 @@
 /// This computer's signing key, and signatures over canonical JSON. Port of `src/identity.rs`.
 /// The key is in the Keychain; a debug build (`DEBUG`) keeps it in a file, so tests never touch the
 /// login keychain. On Windows it is always in a file, sealed to the Windows account.
-namespace lightbulb
+namespace bloodline
 
 pub struct Identity {
     seed: [u8; 32]
@@ -51,7 +51,7 @@ const KEYCHAIN_SERVICE: str = "lightbulb-identity"
 const NO_ITEM: i32 = -25300
 
 priv fn keychain_failed(code: i32) -> Failed {
-    Failed { why: "Could not use the Keychain for this computer's key (error $code). Unlock your login keychain, then run: lightbulb doctor" }
+    Failed { why: "Could not use the Keychain for this computer's key (error $code). Unlock your login keychain, then run: bloodline doctor" }
 }
 
 /// The login keychain; `None`: the file (a debug build, or not a Mac).

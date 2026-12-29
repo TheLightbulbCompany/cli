@@ -1,5 +1,5 @@
 /// `claude agents --json --all`: what Claude itself says is running. Port of `src/agents/listing.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub struct Listed {
     conversation: str

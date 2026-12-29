@@ -1,6 +1,6 @@
 /// Connections between this computer and its teammates' (`wire.blood`): who is let in, what is
 /// sent when, and what a frame that comes in does. Port of `src/net/mod.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// Frames one connection may have waiting. A full queue ends it: the peer dials and syncs again.
 const SEND_QUEUE: u64 = 256

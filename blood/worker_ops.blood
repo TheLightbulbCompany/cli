@@ -1,6 +1,6 @@
 /// The `workers.*` operations: the list, one worker, stopping, and who may start one here.
 /// Port of `op` in `src/workers.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// What `member` may do on this computer `me`: "always", "ask" or "refused". Its latest standing
 /// record decides, else this computer's own key may and any other must ask.

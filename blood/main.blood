@@ -1,5 +1,5 @@
-/// The command `lightbulb`. Port of `src/main.rs`.
-namespace lightbulb
+/// The command `bloodline`. Port of `src/main.rs`.
+namespace bloodline
 
 pub fn main() -> u8 {
     if std.os.target() is .Windows {
@@ -18,6 +18,10 @@ pub fn main() -> u8 {
 }
 
 priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { Failed } {
+    if !given.is_empty() && (given[0] == "-V" || given[0] == "--version" || (given.len() == 1 && given[0] == "version")) {
+        say("${called()} $VERSION")
+        return 0
+    }
     let a = parse_args(given) catch { Usage { text, code } => {
         if code == 0 { say(without_end(text, "\n")) } else { warn(without_end(text, "\n")) }
         // A hook never fails its agent.
@@ -26,7 +30,6 @@ priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { F
     let v = Vars.load()?
     let w = a.words
     match a.command {
-        "version" => say("lightbulb $VERSION"),
         "daemon" => {
             if a.has("install") { return cli_daemon_install(v)? }
             if a.has("uninstall") { return cli_daemon_uninstall(v)? }
@@ -35,7 +38,7 @@ priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { F
         }
         "hook" => {
             let done = try hook_from_stdin(v, w[0], w[1])
-            if done is .Err(e) { warn("lightbulb hook ${w[0]} ${w[1]}: ${e.why}") }
+            if done is .Err(e) { warn("bloodline hook ${w[0]} ${w[1]}: ${e.why}") }
         }
         "who" => return cli_who(v, a.has("json"), a.has("all"))?,
         "send" => return cli_send(v, w[0], std.text.join([w[i].clone() for i in 1..w.len()], " "), a)?,
@@ -68,12 +71,20 @@ priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { F
         }
         // Windows' way to show a dialog: `main` runs it.
         "ask-person" => {
-            warn("Unknown command: ask-person. Run lightbulb --help.")
+            warn("Unknown command: ask-person. Run bloodline --help.")
             return 2
         }
         c => return if c.starts_with("memory ") { cli_memory(v, a)? } else { cli_sessions(v, a)? },
     }
     0
+}
+
+/// The name this program goes by here. An older `lightbulb` reads this line of the copy that kept its
+/// name, to see that a newer one is installed.
+priv fn called() -> str needs { Cli } {
+    let me = if std.sys.Env.arg0_bytes() is .Some(b) { std.text.from_utf8_lossy(b).lower() } else { "" }
+    let p = slashed(me).split("/")
+    if p[p.len() - 1] == "lightbulb" || p[p.len() - 1] == "lightbulb.exe" { "lightbulb" } else { "bloodline" }
 }
 
 priv fn hook_from_stdin(v: Vars, agent: str, event: str) needs { Cli } fails { Failed } {

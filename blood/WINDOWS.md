@@ -1,7 +1,7 @@
 # The Blood CLI on Windows
 
 Built from the same package as the Mac program. `.github/workflows/blood-windows.yml` builds and tests it on
-GitHub's `windows-latest` (x64) at each push to this branch, and keeps the programs and all logs. It has not
+GitHub's `windows-latest` (x64) and `windows-11-arm` (ARM64) at each push to this branch, and keeps the programs and all logs. It has not
 run on a person's PC with real agents: the steps below are for that.
 
 ## What is built
@@ -15,7 +15,7 @@ run on a person's PC with real agents: the steps below are for that.
 | Scheduled task, install and replace while running, `PATH`, firewall check | `win_service.blood` |
 | The question window for held prompts | `win_dialog.blood` |
 | Editing agents' settings without changing their line ends | `win_keep.blood` |
-| `lightbulbw.exe`, which starts the service with no window | `lightbulbw/` |
+| `bloodlinew.exe`, which starts the service with no window | `bloodlinew/` |
 | Windows branches in the shared files (setup, hooks, callers, tool locations, attachments, network) | the other `.blood` files |
 | iroh for Windows (the same small Rust library as on the Mac) | `iroh-shim/` |
 | SQLite, compiled in (Windows has none a program may link) | `vendor/sqlite/sqlite3.c`, from `libsqlite3-sys` 0.40.0 |
@@ -118,7 +118,7 @@ cd C:\lb\blood
 powershell -ExecutionPolicy Bypass -File build-windows.ps1 2>&1 | Tee-Object "$out\1-build.txt"
 ```
 
-It ends with `lightbulb 0.11.3` and the two programs in `C:\lb\blood\out`. Lines in red are often only progress. If it
+It ends with `bloodline 0.12.0` and the two programs in `C:\lb\blood\out`. Lines in red are often only progress. If it
 stops before that, stop here and send `1-build.txt`. If you open a new window later, run the
 `$out = ...` line again.
 
@@ -139,7 +139,7 @@ Nothing here touches your real setup: it uses its own folder, and makes no sched
 ```powershell
 $env:LIGHTBULB_CONNECT_HOME = "$env:TEMP\lb-trial"
 $env:LIGHTBULB_CONNECT_NO_LAUNCHCTL = '1'
-$lb = 'C:\lb\blood\out\lightbulb.exe'
+$lb = 'C:\lb\blood\out\bloodline.exe'
 & {
   & $lb who
   & $lb team
@@ -147,7 +147,7 @@ $lb = 'C:\lb\blood\out\lightbulb.exe'
   Get-Content "$env:LIGHTBULB_CONNECT_HOME\daemon.log" -Tail 40
   Get-Acl "$env:LIGHTBULB_CONNECT_HOME" | Format-List Owner, AccessToString
 } 2>&1 | Tee-Object "$out\3-trial.txt"
-Get-Process lightbulb* | Where-Object Path -like 'C:\lb\*' | Stop-Process
+Get-Process bloodline* | Where-Object Path -like 'C:\lb\*' | Stop-Process
 Remove-Item Env:LIGHTBULB_CONNECT_HOME, Env:LIGHTBULB_CONNECT_NO_LAUNCHCTL
 ```
 
@@ -160,8 +160,8 @@ to the trial; that is expected.
 ```powershell
 cd C:\lb
 cargo test --no-run
-Copy-Item blood\out\lightbulbw.exe target\debug\lightbulbw.exe -Force
-$env:LIGHTBULB_TEST_BIN = 'C:\lb\blood\out\lightbulb.exe'
+Copy-Item blood\out\bloodlinew.exe target\debug\lightbulbw.exe -Force
+$env:LIGHTBULB_TEST_BIN = 'C:\lb\blood\out\bloodline.exe'
 cargo test --no-fail-fast -- --test-threads 4 2>&1 | Tee-Object "$out\4-rust-tests.txt"
 Remove-Item Env:LIGHTBULB_TEST_BIN
 ```
@@ -174,22 +174,22 @@ This replaces the Lightbulb installed on the PC, if there is one. Keep a copy fi
 Copy-Item "$env:USERPROFILE\.lightbulb" "$env:USERPROFILE\.lightbulb-before" -Recurse -ErrorAction SilentlyContinue
 cd C:\lb\blood
 powershell -ExecutionPolicy Bypass -File build-windows.ps1 -Release
-.\out\lightbulb.exe setup
+.\out\bloodline.exe setup
 ```
 
 Open a new PowerShell and check, in this order:
 
-1. `lightbulb doctor` shows no failures.
-2. Start Claude Code and Codex in two folders. `lightbulb who` lists both.
+1. `bloodline doctor` shows no failures.
+2. Start Claude Code and Codex in two folders. `bloodline who` lists both.
 3. In one, ask: "send the other session a message saying hi". It arrives in the other.
-4. `lightbulb invite` on the Mac, run the line it prints on the PC, then `lightbulb who --all` on both.
+4. `bloodline invite` on the Mac, run the line it prints on the PC, then `bloodline who --all` on both.
    Send a message each way, one with a file attached.
-5. Sign out of Windows and in again: `lightbulb who` answers, and no black window stays open.
+5. Sign out of Windows and in again: `bloodline who` answers, and no black window stays open.
 6. Then, for the record:
 
 ```powershell
 $out = "$env:USERPROFILE\Desktop\lightbulb-test"
-& { lightbulb doctor; schtasks /Query /FO LIST | Select-String Lightbulb } 2>&1 | Tee-Object "$out\5-real.txt"
+& { bloodline doctor; schtasks /Query /FO LIST | Select-String Bloodline } 2>&1 | Tee-Object "$out\5-real.txt"
 Copy-Item "$env:USERPROFILE\.lightbulb\connect\daemon.log" $out
 ```
 

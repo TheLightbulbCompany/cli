@@ -1,7 +1,7 @@
 /// What is said to each harness a worker runs: which program, why it may not run here, and its
 /// headless protocol over stdio (Claude Code, Codex, and Cursor and Grok by ACP) or loopback
 /// HTTP (OpenCode). Port of `src/workers/*.rs`.
-namespace lightbulb
+namespace bloodline
 
 const NO_PERSON: str = "no person is attached to this worker; decide yourself or report what you need"
 const NOT_ASKED: str = "the person could not be asked"
@@ -619,7 +619,7 @@ pub fn acp_asks(p: std.json.Value) -> str {
 /// One session and one turn with `codex app-server`, or with an ACP harness.
 priv fn rpc_talk(d: Daemon, harness: str, mut c: std.sys.IoChild, mut k: Talk, prompt: str) -> Outcome needs { World } fails { Failed } {
     let acp = harness != "codex"
-    let me = obj([("name", js("lightbulb")), ("version", js(VERSION))])
+    let me = obj([("name", js("bloodline")), ("version", js(VERSION))])
     let hello = if acp {
         obj([("protocolVersion", jn(1)), ("clientInfo", me), ("clientCapabilities", obj([("fs", obj([("readTextFile", jb(false)), ("writeTextFile", jb(false))])), ("terminal", jb(false))]))])
     } else { obj([("clientInfo", me)]) }
@@ -882,7 +882,7 @@ priv fn opencode_end(status: i64, v: std.json.Value, last: str) -> Outcome {
 /// A session on its server and one message as the turn, its events followed meanwhile.
 priv fn opencode_talk(d: Daemon, h: Harness, mut c: std.sys.IoChild, mut k: Talk, prompt: str) -> Outcome needs { World } fails { Failed } {
     opencode_ready(d, h, mut c, mut k)?
-    let made = h.request("POST", "/session", obj([("title", js("Lightbulb worker"))]).encode(), 30_000) catch { _ => fail Failed { why: OC_SILENT } }
+    let made = h.request("POST", "/session", obj([("title", js("Bloodline worker"))]).encode(), 30_000) catch { _ => fail Failed { why: OC_SILENT } }
     if made.0 != 200 { fail Failed { why: "the worker's OpenCode refused a session: HTTP ${made.0}" } }
     let session = text_of(made.1, "id")
     if !is_word(session, 128) || session == "new" { fail Failed { why: "the worker's OpenCode named no valid session" } }

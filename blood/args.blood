@@ -1,6 +1,6 @@
 /// The command line: what each command takes is read from its own help text, and errors read as the
 /// Rust version's (clap) do.
-namespace lightbulb
+namespace bloodline
 
 pub struct Args { command: str, words: Vec<str>, options: Map<str, str> }
 
@@ -108,21 +108,20 @@ pub fn parse_args(given: Vec<str>) -> Args fails { Usage } {
     let first = if given.is_empty() { "" } else { given[0].clone() }
     if first == "" { fail Usage { text: help_of(""), code: 2 } }
     if first == "-h" || first == "--help" || (first == "help" && given.len() == 1) { fail Usage { text: help_of(""), code: 0 } }
-    if first == "-V" || first == "--version" { fail Usage { text: "lightbulb $VERSION\n", code: 0 } }
     let at: u64 = 1
     if first == "help" {
         let of = std.text.join([g.clone() for g in given[1..]], " ")
         let h = help_of(of)
-        if h == "" { fail bad("unrecognized subcommand '$of'", "lightbulb <COMMAND>") }
+        if h == "" { fail bad("unrecognized subcommand '$of'", "bloodline <COMMAND>") }
         fail Usage { text: h, code: 0 }
     }
     if first.starts_with("-") {
         let t = tip("argument", first, ["--help", "--version"])
-        fail bad("unexpected argument '$first' found$t", if t == "" { "lightbulb <COMMAND>" } else { "lightbulb ${between(t, "exists: '", "'")} <COMMAND>" })
+        fail bad("unexpected argument '$first' found$t", if t == "" { "bloodline <COMMAND>" } else { "bloodline ${between(t, "exists: '", "'")} <COMMAND>" })
     }
     let command = first.clone()
     let help = help_of(command)
-    if help == "" || command.contains(" ") { fail Usage { text: "Unknown command: $first. Run lightbulb --help.", code: 2 } }
+    if help == "" || command.contains(" ") { fail Usage { text: "Unknown command: $first. Run bloodline --help.", code: 2 } }
     if usage_line(help).ends_with("<COMMAND>") {
         if given.len() < 2 { fail Usage { text: help, code: 2 } }
         let sub = given[1].clone()
@@ -132,7 +131,7 @@ pub fn parse_args(given: Vec<str>) -> Args fails { Usage } {
         }
         if sub.starts_with("-") {
             let t = tip("argument", sub, ["--help"])
-            fail bad("unexpected argument '$sub' found$t", if t == "" { usage_line(help) } else { "lightbulb $command --help <COMMAND>" })
+            fail bad("unexpected argument '$sub' found$t", if t == "" { usage_line(help) } else { "bloodline $command --help <COMMAND>" })
         }
         if help_of("$command $sub") == "" { fail bad("unrecognized subcommand '$sub'${tip("subcommand", sub, [x.name.clone() for x in section(help, "Commands:")])}", usage_line(help)) }
         command = "$command $sub"
@@ -205,7 +204,7 @@ pub fn parse_args(given: Vec<str>) -> Args fails { Usage } {
         if word && !word_first { both.reverse() }
         let (x, y) = (both[0].clone(), both[1].clone())
         used.retain { u => u != y }
-        if word && word_first { fail bad("the argument '$x' cannot be used with '$y'", "lightbulb $command <${between(x, "[", "]")}>") }
+        if word && word_first { fail bad("the argument '$x' cannot be used with '$y'", "bloodline $command <${between(x, "[", "]")}>") }
         fail bad("the argument '$x' cannot be used with '$y'", used_line(help, used))
     }
     let missing: Vec<str> = []
@@ -225,13 +224,13 @@ test "commands, options and errors read as clap's" {
     let raw = try parse_args(["workers", "on", "--offer", "claude"])
     assert raw is .Ok(c) && c.words == ["on", "--offer", "claude"]
     let none = try parse_args(["listen"])
-    assert none is .Err(e) && e.code == 2 && e.text == "error: the following required arguments were not provided:\n  --as <NAME>\n\nUsage: lightbulb listen --as <NAME>\n\nFor more information, try '--help'."
+    assert none is .Err(e) && e.code == 2 && e.text == "error: the following required arguments were not provided:\n  --as <NAME>\n\nUsage: bloodline listen --as <NAME>\n\nFor more information, try '--help'."
     let bad = try parse_args(["update", "--auto", "x"])
     assert bad is .Err(f) && f.text == "error: invalid value 'x' for '--auto <AUTO>'\n  [possible values: on, off]\n\nFor more information, try '--help'."
     let unknown = try parse_args(["frob"])
-    assert unknown is .Err(g) && g.text == "Unknown command: frob. Run lightbulb --help."
+    assert unknown is .Err(g) && g.text == "Unknown command: frob. Run bloodline --help."
     let slip = try parse_args(["memory", "lst"])
-    assert slip is .Err(h) && h.text.contains("\n\n  tip: some similar subcommands exist: 'list', 'last'\n\nUsage: lightbulb memory <COMMAND>\n")
+    assert slip is .Err(h) && h.text.contains("\n\n  tip: some similar subcommands exist: 'list', 'last'\n\nUsage: bloodline memory <COMMAND>\n")
     let flag = try parse_args(["send", "--form", "x", "a"])
-    assert flag is .Err(i) && i.text.contains("\n\n  tip: a similar argument exists: '--from'\n\nUsage: lightbulb send --from <FROM> <TARGET> <TEXT>...\n")
+    assert flag is .Err(i) && i.text.contains("\n\n  tip: a similar argument exists: '--from'\n\nUsage: bloodline send --from <FROM> <TARGET> <TEXT>...\n")
 }

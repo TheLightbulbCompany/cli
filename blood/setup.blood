@@ -1,13 +1,14 @@
 /// Wires the installed agents to this program: their hooks and tool server entries. Port of
 /// `src/setup/`. Edits keep what others wrote; each file is backed up
-/// once as `<file>.lightbulb-backup`.
-namespace lightbulb
+/// once as `<file>.bloodline-backup`.
+namespace bloodline
 
-pub const DEFAULT_SERVER: str = "lightbulb"
-/// The name an earlier version installed itself under.
-const OLD_SERVER: str = "lightbulb-network"
+pub const DEFAULT_SERVER: str = "bloodline"
+/// The names earlier versions installed themselves under.
+const OLD_NAMES: [str; 2] = ["lightbulb", "lightbulb-network"]
 const HOSTED: str = "https://api.thelightbulb.company/mcp"
-const PLUGIN: str = ".config/opencode/plugins/lightbulb.js"
+const PLUGIN: str = ".config/opencode/plugins/bloodline.js"
+const OLD_PLUGIN: str = ".config/opencode/plugins/lightbulb.js"
 
 /// Each agent and the folder in the home that says it is installed.
 pub const AGENTS: [(str, str); 5] = [("claude", ".claude"), ("codex", ".codex"), ("cursor", ".cursor"), ("grok", ".grok"), ("opencode", ".config/opencode")]
@@ -25,7 +26,8 @@ pub fn valid_server_name(s: str) -> bool { is_word(s, 1000) && !s.contains(".") 
 
 priv fn is_engine(command: str) -> bool {
     let p = slashed(command).split("/")
-    p[p.len() - 1] == "lightbulb" || p[p.len() - 1] == "lightbulb.exe"
+    let name = p[p.len() - 1]
+    name == "bloodline" || name == "bloodline.exe" || name == "lightbulb" || name == "lightbulb.exe"
 }
 priv fn plain_json(text: str) -> str { if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() } }
 
@@ -35,7 +37,7 @@ pub fn wired(home: str, agent: str) -> bool needs { std.sys.Fs } {
         "claude" => ".claude/settings.json",
         "codex" => ".codex/hooks.json",
         "cursor" => ".cursor/hooks.json",
-        "grok" => ".grok/hooks/lightbulb.json",
+        "grok" => ".grok/hooks/bloodline.json",
         _ => PLUGIN,
     }
     let text = read_opt("$home/$file") ?? ""
@@ -107,7 +109,7 @@ pub fn AgentReport.line(r: AgentReport) -> str {
     if r.trusted { "$line. Its hook prompt was answered for you." } else { line }
 }
 pub fn AgentReport.fix(r: AgentReport) -> Option<str> {
-    if r.state is .Failed { .. } { .Some("${agent_name(r.name)} is not connected: fix the file named above, then run lightbulb setup again.") } else { .None }
+    if r.state is .Failed { .. } { .Some("${agent_name(r.name)} is not connected: fix the file named above, then run bloodline setup again.") } else { .None }
 }
 pub fn AgentReport.short(r: AgentReport) -> str {
     match r.state {
@@ -123,9 +125,9 @@ pub fn setup_summary(connected: Vec<str>) -> str {
     let list = if connected.is_empty() { "none yet. Install Claude Code, Codex, Cursor, Grok CLI or OpenCode, then run setup again" } else { std.text.join(connected, ", ") }
     let first = if connected.is_empty() { "Claude Code" } else { connected[0].clone() }
     let opencode = if connected.contains("OpenCode") {
-        if std.os.target() is .Windows { "OpenCode loads Lightbulb when it starts: close OpenCode and open it again.\n" } else { "OpenCode loads Lightbulb when its background service starts: stop it once (pkill -f 'opencode.* serve') and open OpenCode again.\n" }
+        if std.os.target() is .Windows { "OpenCode loads Bloodline when it starts: close OpenCode and open it again.\n" } else { "OpenCode loads Bloodline when its background service starts: stop it once (pkill -f 'opencode.* serve') and open OpenCode again.\n" }
     } else { "" }
-    "Lightbulb is on.\n  Connected: $list\n\nTry it: open $first in any folder and ask \"list my other sessions\".\n${opencode}Add your other computer or a teammate: lightbulb invite\nCheck everything: lightbulb doctor"
+    "Bloodline is on.\n  Connected: $list\n\nTry it: open $first in any folder and ask \"list my other sessions\".\n${opencode}Add your other computer or a teammate: bloodline invite\nCheck everything: bloodline doctor"
 }
 
 /// Wires (or, with `remove`, unwires) every agent there is.
@@ -173,13 +175,17 @@ priv fn Ctx.no_hook_line(c: Ctx, agent: str) -> Option<str> {
 }
 /// A Windows path one way: `/`, no quotes, lowercase.
 priv fn same_spelling(path: str) -> str { slashed(path).replace("\"", "").lower() }
-priv fn Ctx.is_exe(c: Ctx, program: str) -> bool { program == c.exe || (c.windows && same_spelling(program) == same_spelling(c.exe)) }
+/// Under its old name too, here and in `is_ours`: what an earlier version wrote is replaced, not doubled.
+priv fn Ctx.is_exe(c: Ctx, program: str) -> bool {
+    [c.exe.clone(), old_exe(c.exe)].any({ e => program == e || (c.windows && same_spelling(program) == same_spelling(e)) })
+}
 /// Whether a hook is ours: our line, or (Claude Code on Windows) our program with `args`.
 priv fn Ctx.is_ours(c: Ctx, hook: std.json.Value) -> bool {
     let line = text_of(hook, "command")
-    if !c.windows { return line.starts_with("${shell_quoted(c.exe)} hook ") }
+    let exes = [c.exe.clone(), old_exe(c.exe)]
+    if !c.windows { return exes.any({ e => line.starts_with("${shell_quoted(e)} hook ") }) }
     let a = list_of(hook, "args")
-    same_spelling(line).starts_with("${same_spelling(c.exe)} hook ") || (!a.is_empty() && a[0].as_str() == .Some("hook") && c.is_exe(line))
+    exes.any({ e => same_spelling(line).starts_with("${same_spelling(e)} hook ") }) || (!a.is_empty() && a[0].as_str() == .Some("hook") && c.is_exe(line))
 }
 priv fn Ctx.mcp_args(c: Ctx) -> Vec<str> { if c.server == DEFAULT_SERVER { ["mcp"] } else { ["mcp", "--server-name", c.server.clone()] } }
 /// Whose an entry is: only one the desktop app or the retired hosted server wrote gives way.
@@ -211,8 +217,8 @@ pub fn put_file(path: str, text: str, backup: bool, mut r: AgentReport) needs { 
 }
 /// The file as it was before the first edit; one that is there is kept.
 priv fn backup_once(path: str) needs { World } fails { Failed } {
-    let to = "$path.lightbulb-backup"
-    if (try std.sys.Fs.stat(to)).is_ok() { return }
+    let to = "$path.bloodline-backup"
+    if is_there(to) || is_there("$path.lightbulb-backup") { return }
     let old = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
     try {
         write_mode("$to.tmp", old, mode_of(path) ?? 384)?
@@ -354,9 +360,12 @@ priv fn set_json_server(c: Ctx, doc: std.json.Value, key: str, move entry: std.j
     let all = get(doc, key)
     if !all.is_null() && !all.is_object() { fail Failed { why: "`$key` is not an object" } }
     let new = all.clone()
-    if c.server != OLD_SERVER && json_command(get(all, OLD_SERVER)) is .Some(x) && is_engine(x) { new = without(new, OLD_SERVER) }
+    for o in OLD_NAMES {
+        let e = get(all, o)
+        if o != c.server && !e.is_null() && (is_engine(json_command(e) ?? "") || json_owner(c, e) is .Absent) { new = without(new, o) }
+    }
     let owner = json_owner(c, get(new, c.server))
-    if owner is .Foreign || (c.remove && owner is .Absent) { return (if all.is_null() { doc.clone() } else { with(doc, key, new) }, owner) }
+    if owner is .Foreign || (c.remove && owner is .Absent) { return (if all.is_null() { doc.clone() } else if pairs(new).is_empty() && !pairs(all).is_empty() { without(doc, key) } else { with(doc, key, new) }, owner) }
     if c.remove {
         new = without(new, c.server)
         return (if pairs(new).is_empty() { without(doc, key) } else { with(doc, key, new) }, .Absent)
@@ -402,10 +411,14 @@ priv fn set_toml_server(c: Ctx, path: str, text: str, fields: Vec<(str, str)>) -
     let new = text.clone()
     let empty: toml.Value = .Table { entries: [] }
     let all = doc.get_table("mcp_servers") ?? empty
-    if c.server != OLD_SERVER && all.get_table(OLD_SERVER) is .Some(o) && is_engine(o.get_str("command") ?? "") { new = toml_del(new, "mcp_servers.${quoted(OLD_SERVER)}")? }
+    for n in OLD_NAMES {
+        if n == c.server { continue }
+        let .Some(o) = all.get_table(n) else { continue }
+        if is_engine(o.get_str("command") ?? "") || c.owner(true, o.get_str("command"), toml_strings(o, "args"), o.get_str("url")) is .Absent { new = toml_del(new, "mcp_servers.${quoted(n)}")? }
+    }
     let here = "mcp_servers.${quoted(c.server)}"
     let owner = if all.get(c.server) is .Some(e) { c.owner(true, e.get_str("command"), toml_strings(e, "args"), e.get_str("url")) } else { EntryOwner.Absent }
-    if owner is .Foreign || (c.remove && owner is .Absent) { return (new, owner) }
+    if owner is .Foreign || (c.remove && owner is .Absent && new == text) { return (new, owner) }
     if c.remove || owner is .Absent { new = toml_del(new, here)? }
     if c.remove {
         if empty_table(toml_doc(path, new)?, "mcp_servers") { new = toml_del(new, "mcp_servers")? }
@@ -431,16 +444,18 @@ priv fn drop_empty(dir: str) needs { std.sys.Fs } {
 
 /// What an agent is told about these tools, as a skill file.
 priv fn put_skill(c: Ctx, dir: str, mut r: AgentReport) needs { World } fails { Failed } {
-    let old = "$dir/skills/lightbulb-network/SKILL.md"
-    if remove_file(old) { drop_empty(parent_of(old)); r.wrote.push(old) }
-    let file = "$dir/skills/lightbulb/SKILL.md"
+    for o in OLD_NAMES {
+        let old = "$dir/skills/$o/SKILL.md"
+        if remove_file(old) { drop_empty(parent_of(old)); r.wrote.push(old) }
+    }
+    let file = "$dir/skills/bloodline/SKILL.md"
     if c.remove {
         if remove_file(file) { drop_empty(parent_of(file)); r.wrote.push(file) }
         return
     }
     if read_opt(file) == .Some(SKILL) { return }
     put_file(file, SKILL, false, mut r)?
-    r.notes.push("skill lightbulb")
+    r.notes.push("skill bloodline")
 }
 
 priv fn hook_timeout(e: Event) -> i64 { if e is .SessionEnd { 1 } else if e is .PermissionRequest { 2 } else { 5 } }
@@ -547,14 +562,15 @@ priv fn configure_cursor(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World
         let on = owner is .Ours
         if on && pairs(doc).is_empty() { doc = with(doc, "version", jn(1)) }
         doc = set_json_rule(doc, "permissions", "allow", "Mcp(${c.server}:*)", on)
-        if c.server != OLD_SERVER { doc = set_json_rule(doc, "permissions", "allow", "Mcp($OLD_SERVER:*)", false) }
+        let named = servers(c.home, "cursor")
+        for o in OLD_NAMES { if o != c.server && !named.any({ s => s.0 == o }) { doc = set_json_rule(doc, "permissions", "allow", "Mcp($o:*)", false) } }
         save_json(c, rules, before, doc, mut r)?
     }
     owner
 }
 
 priv fn configure_grok(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
-    let hooks = "${c.home}/.grok/hooks/lightbulb.json"
+    let hooks = "${c.home}/.grok/hooks/bloodline.json"
     if c.remove {
         if remove_file(hooks) { r.wrote.push(hooks.clone()) }
     } else {
@@ -569,6 +585,8 @@ priv fn configure_grok(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World }
         let text = "${std.json.encode_pretty(obj([("hooks", obj(move all))]))}\n"
         if read_opt(hooks) != .Some(text.clone()) { put_file(hooks, text, false, mut r)? }
     }
+    let old = "${c.home}/.grok/hooks/lightbulb.json"
+    if remove_file(old) { r.wrote.push(old) }
     let path = "${c.home}/.grok/config.toml"
     let all = read_for_edit(path, !c.remove)? ?? return .Absent
     let (mark, text) = c.mark_of(all)
@@ -581,7 +599,9 @@ priv fn configure_grok(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World }
         toml_strings(p, "allow")
     } else { [] }
     let rule = "MCPTool(${c.server}__*)"
-    let kept = [x.clone() for x in allow if !(c.server != OLD_SERVER && x == "MCPTool(${OLD_SERVER}__*)") && !(owner is .Absent && x == rule)]
+    let named = doc.get_table("mcp_servers")
+    let gone = ["MCPTool(${o}__*)" for o in OLD_NAMES if o != c.server && !(named is .Some(t) && t.get(o) is .Some(_))]
+    let kept = [x.clone() for x in allow if !gone.contains(x) && !(owner is .Absent && x == rule)]
     if owner is .Ours && !kept.contains(rule) { kept.push(rule) }
     if kept != allow { new = toml_set(new, "permission.allow", toml_list(kept))? }
     if new != text { put_file(path, "$mark${if c.windows { keep_line_ends(text, new) } else { new }}", true, mut r)? }
@@ -600,6 +620,8 @@ priv fn configure_opencode(c: Ctx, mut r: AgentReport) -> EntryOwner needs { Wor
     if c.remove {
         if remove_file(plugin) { r.wrote.push(plugin.clone()) }
     } else if read_opt(plugin) != .Some(plugin_js(c.exe, c.windows)) { put_file(plugin, plugin_js(c.exe, c.windows), false, mut r)? }
+    let old = "${c.home}/$OLD_PLUGIN"
+    if remove_file(old) { r.wrote.push(old) }
     let command: Vec<str> = [c.exe.clone()]
     command.append_move(c.mcp_args())
     let entry = obj([("type", js("local")), ("command", jstrs(command)), ("enabled", jb(true))])
@@ -610,8 +632,14 @@ priv fn configure_opencode(c: Ctx, mut r: AgentReport) -> EntryOwner needs { Wor
         let doc = parse_json(strip_jsonc(text)) ?? fail Failed { why: "$path has a syntax error" }
         let current = get(get(doc, "mcp"), c.server)
         let ours = json_command(current) is .Some(x) && c.is_exe(x)
-        if c.remove && !ours { return .Absent }
-        if c.remove { fail Failed { why: "$path has comments, so setup left it alone; take \"${c.server}\" out of \"mcp\" yourself" } }
+        let old = [o.clone() for o in OLD_NAMES if json_command(get(get(doc, "mcp"), o)) is .Some(x) && c.is_exe(x)]
+        if c.remove && !ours && old.is_empty() { return .Absent }
+        if c.remove { fail Failed { why: "$path has comments, so setup left it alone; take \"${if ours { c.server.clone() } else { old[0].clone() }}\" out of \"mcp\" yourself" } }
+        // The old name still runs this program.
+        if !ours && !old.is_empty() && current.is_null() {
+            r.notes.push("its tools keep the name \"${old[0]}\": $path has comments, so setup left it alone")
+            return .Ours
+        }
         if ours && sorted(current).encode() == entry.encode() { return .Ours }
         fail Failed { why: "$path has comments, so setup left it alone; add this inside its \"mcp\" object yourself: \"${c.server}\": ${entry.encode()}" }
     }
@@ -630,14 +658,14 @@ test "setup wires every agent, a second run changes nothing, and removing leaves
         write_mode("$h/.codex/config.toml", codex, 420)?
         write_mode("$h/.grok/config.toml", grok, 420)?
         write_mode("$h/.claude/settings.json", claude, 420)?
-        let c = Ctx { home: h.clone(), exe: "/x/lightbulb", server: DEFAULT_SERVER, remove: false, windows: false }
+        let c = Ctx { home: h.clone(), exe: "/x/bloodline", server: DEFAULT_SERVER, remove: false, windows: false }
         for r in wire_agents(c) { assert r.connected() }
         let now = read_opt("$h/.codex/config.toml") ?? ""
         assert now.starts_with(codex) && now.contains("trusted_hash = \"sha256:")
-        assert read_opt("$h/.codex/config.toml.lightbulb-backup") == .Some(codex.clone())
+        assert read_opt("$h/.codex/config.toml.bloodline-backup") == .Some(codex.clone())
         for a in AGENTS { assert wiring(h, a.0, a.1) is .Connected(_) }
         for r in wire_agents(c) { assert r.wrote.is_empty() }
-        for r in wire_agents(Ctx { home: h.clone(), exe: "/x/lightbulb", server: DEFAULT_SERVER, remove: true, windows: false }) { assert !r.wrote.is_empty() }
+        for r in wire_agents(Ctx { home: h.clone(), exe: "/x/bloodline", server: DEFAULT_SERVER, remove: true, windows: false }) { assert !r.wrote.is_empty() }
         assert std.text.trim(read_opt("$h/.codex/config.toml") ?? "") == std.text.trim(codex)
         assert (parse_json(read_opt("$h/.claude/settings.json") ?? "") ?? jnull()).encode() == claude
     }

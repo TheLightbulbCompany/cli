@@ -1,7 +1,7 @@
 /// Edits to a settings file that leave the rest of it as the person wrote it, byte for byte: spacing, key
 /// order, how numbers and escapes are spelt, and line ends. Used on Windows, as in the Rust version. Port of
 /// `src/setup/keep.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// How new text is laid out: the file's line end, and one step of its indent.
 priv struct Style { newline: str, step: str }

@@ -1,6 +1,6 @@
 /// Tells the team what runs on this computer, and keeps what they tell. Port of the sending and
 /// storing halves of `src/presence.rs`.
-namespace lightbulb
+namespace bloodline
 
 
 /// This computer's presence without its `seq`: what runs, what still has mail, what ended lately.

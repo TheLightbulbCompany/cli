@@ -1,6 +1,6 @@
 /// What teammates' computers say to each other, as JSON (`docs/wire.md`), and the checks on what
 /// comes in. Port of `src/net/frames.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub const PROTOCOL: i64 = 1
 const PAGE_BYTES: u64 = 524_288

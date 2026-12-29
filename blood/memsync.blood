@@ -1,6 +1,6 @@
 /// Shared memory between teammates: each says how far it has read each author, and is sent what it
 /// lacks. Port of `src/net/memsync.rs`; the memory itself is `memory.blood`.
-namespace lightbulb
+namespace bloodline
 
 pub fn memory_heads_json(s: Store) -> std.json.Value needs { Sqlite } fails { Failed } { obj([(h.0.clone(), jn(h.1)) for h in s.memory_heads()?]) }
 

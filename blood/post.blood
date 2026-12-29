@@ -1,6 +1,6 @@
 /// Mail between the socket and the store: `send`, `receipt`, `inbox` and pushing to a session.
 /// Port of the mail half of `src/daemon/ipc.rs`.
-namespace lightbulb
+namespace bloodline
 
 const KINDS: [str; 5] = ["message", "assign", "result", "cancel", "progress"]
 const MAX_DEADLINE_S: i64 = 14_400

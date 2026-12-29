@@ -7,7 +7,7 @@
 /// Windows waits for a pipe in no way std's `wait_any` knows, and a call that blocks keeps a runner's
 /// thread. So one task (`pipe_pump`) takes what every pipe did from a completion port, and rings the
 /// bell of the connection it is about.
-namespace lightbulb
+namespace bloodline
 
 /// A socket, or the address of a pipe's block (below).
 pub linear enum End { Sock(std.os.Fd), Pipe(u64) }
@@ -119,7 +119,7 @@ priv fn pipe_dial(sock: str) -> End needs { World } fails { Failed } {
         std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
         std.Malformed { .. } => "",
     }
-    let .Some(p) = read_sock(text) else { fail Failed { why: "$sock does not name a Lightbulb pipe" } }
+    let .Some(p) = read_sock(text) else { fail Failed { why: "$sock does not name a Bloodline pipe" } }
     let h = pipe_open(p.0)?
     // Nothing is written before this. SE_KERNEL_OBJECT
     let owner = try sid_owner(h, 6)

@@ -1,7 +1,7 @@
 /// The Mac's own calls: processes, the user, the computer's name. Port of `src/os/unix.rs` and
 /// `src/os/macos.rs`. Linux needs `process` from /proc before it can run; Windows' half is in the
 /// `win*.blood` files, which this calls.
-namespace lightbulb
+namespace bloodline
 
 shareable extern service Os {
     fn getpid() -> i32 = "getpid";

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 fn bin_exe() -> &'static str {
     static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
-        std::env::var("LIGHTBULB_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
     })
 }
 const NOTE: &str = "unread message(s) for this session; they arrive at your next step.";
@@ -133,7 +134,7 @@ impl Net {
         );
         assert_eq!(
             init["result"]["serverInfo"]["name"],
-            name.unwrap_or("lightbulb"),
+            name.unwrap_or(&named("lightbulb")),
             "{init}"
         );
         m.write(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
@@ -855,6 +856,7 @@ fn a_tool_call_after_a_delivery_marks_it_read() {
 // ---- across members ---------------------------------------------------------------------
 
 mod common;
+use common::named;
 
 /// The MCP server on `e`'s daemon, run as the agent process `as_`.
 fn mcp_on(e: &common::Env, as_: &os::Process) -> Mcp {

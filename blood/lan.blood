@@ -1,9 +1,9 @@
 /// Whether this program may use the local network, where iroh looks for the team's other computers
 /// (mDNS). Part of `src/net/mod.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// What macOS says to each multicast of a program without its Local Network permission.
-const LAN_BLOCKED: str = if std.os.target() is .Windows { "net: this program was refused a send to the local network, so computers on it may not find this one. Other routes still work." } else { "net: macOS refuses this program the local network, so computers on it cannot find this one. Allow lightbulb in System Settings > Privacy & Security > Local Network." }
+const LAN_BLOCKED: str = if std.os.target() is .Windows { "net: this program was refused a send to the local network, so computers on it may not find this one. Other routes still work." } else { "net: macOS refuses this program the local network, so computers on it cannot find this one. Allow bloodline in System Settings > Privacy & Security > Local Network." }
 
 /// "on", "blocked" (macOS refuses) or "no network". An mDNS head with no question: nobody answers it.
 priv fn lan_probe() -> str needs { World } {

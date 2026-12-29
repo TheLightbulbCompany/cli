@@ -1,5 +1,5 @@
 /// The `memory.*` socket operations, `docs/socket.md`. Port of the memory half of `src/daemon/ipc.rs`.
-namespace lightbulb
+namespace bloodline
 
 /// Something was remembered or forgotten here: `memsync.blood` sends it on.
 pub fn memory_changed(d: Daemon) { poke(d) }

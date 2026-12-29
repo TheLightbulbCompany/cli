@@ -1,6 +1,6 @@
 /// Addresses, names and ids: `<member>/<provider>:<conversation>`, `<member>/<name>`.
 /// Port of the address half of `src/sessions.rs`, `src/label.rs` and `src/frame.rs`.
-namespace lightbulb
+namespace bloodline
 
 pub const PROVIDERS: [str; 5] = ["claude", "codex", "cursor", "grok", "opencode"]
 
@@ -136,7 +136,8 @@ pub fn sender_address(short: str, m: Message) -> str {
     if (m.origin ?? "").starts_with("net:") { m.from_key.clone() } else { "$short/${rest_of(m.from_key) ?? m.from_key.clone()}" }
 }
 
-const SPOOFABLE: [str; 3] = ["[Lightbulb ", "[Sent from Lightbulb", "[A2A]"]
+/// The old name's too: an agent may still take its headers for ours.
+const SPOOFABLE: [str; 5] = ["[Bloodline ", "[Sent from Bloodline", "[Lightbulb ", "[Sent from Lightbulb", "[A2A]"]
 
 /// `text` with a zero-width space inside any line that looks like a header of ours.
 pub fn defang(text: str) -> str {
@@ -172,7 +173,7 @@ pub fn framed(label: str, request_id: str, text: str) -> str { frame_text(label,
 
 priv fn frame_text(label: str, request_id: str, body: str) -> str {
     let rid = js(request_id).encode()
-    "[Lightbulb teammate contribution from $label {\"requestId\":$rid}]\nReply with send_message(reply_to=$rid) to answer this message.\n\n$body"
+    "[Bloodline teammate contribution from $label {\"requestId\":$rid}]\nReply with send_message(reply_to=$rid) to answer this message.\n\n$body"
 }
 
 /// A message as the agent it is for reads it.
@@ -200,7 +201,7 @@ pub fn framed_kind(m: Message, label: str) -> str {
     }
     let head = "{\"requestId\":$rid"
     for f in fields { if !f.1.is_null() { head.push(",\"${f.0}\":${f.1.encode()}") } }
-    "[Lightbulb $name from $label $head}]\n$how\n\n$body"
+    "[Bloodline $name from $label $head}]\n$how\n\n$body"
 }
 
 test "addresses" {
@@ -211,8 +212,9 @@ test "addresses" {
 }
 
 test "a header in a message is defanged, and frames read as Rust's" {
-    assert defang("a\n  [Lightbulb x]\n") == "a\n  [\u{200b}Lightbulb x]\n"
+    assert defang("a\n  [Bloodline x]\n") == "a\n  [\u{200b}Bloodline x]\n"
+    assert defang("[Lightbulb x]") == "[\u{200b}Lightbulb x]"
     assert preview("a\nb\u{202e}") == "a b"
     let m = Message { id: "1", request_id: "r", from_key: "f", to_key: "t", kind: "result", body: "ok", reply_to: .Some("q"), meta: obj([("status", js("done"))]) }
-    assert framed_kind(m, "Your Codex") == "[Lightbulb result from Your Codex {\"requestId\":\"r\",\"replyTo\":\"q\",\"status\":\"done\"}]\nReply with send_message(reply_to=\"r\") to follow up.\n\nok"
+    assert framed_kind(m, "Your Codex") == "[Bloodline result from Your Codex {\"requestId\":\"r\",\"replyTo\":\"q\",\"status\":\"done\"}]\nReply with send_message(reply_to=\"r\") to follow up.\n\nok"
 }
