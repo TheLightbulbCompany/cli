@@ -44,12 +44,14 @@ jobs:
         shell: pwsh
         working-directory: blood
         timeout-minutes: 25
+        env:
+          BLOOD_NATIVE_TARGET: windows-${{ matrix.arch }} # else its x64 compiler tests x64 code on ARM
         run: blood test --timeout 120
       # Not in PowerShell 7, as in windows.yml.
       - name: Build the Rust program and its suites
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
-        run: cargo test --no-run --keep-going
+        run: cargo test --no-run
       - name: Rust suites, Rust program
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
