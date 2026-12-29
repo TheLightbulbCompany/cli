@@ -354,7 +354,7 @@ fn a_computer_outside_the_roster_is_told_so() {
     roster::accept(&store, &g, 10).unwrap();
     let o = e.run(&["remove", "aden"]);
     assert_eq!(o.status.code(), Some(1));
-    assert_eq!(err(&o).trim(), lightbulb::daemon::KEY_MISMATCH);
+    assert_eq!(err(&o).trim(), named(lightbulb::daemon::KEY_MISMATCH));
 }
 
 #[test]
