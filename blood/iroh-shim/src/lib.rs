@@ -6,7 +6,7 @@
 //! are the stream's, so the caller waits on it as on any socket; its end of file is the peer's
 //! finish, or the connection's end. (On Windows a socket cannot be handed over: a call that gives one
 //! gives a port of 127.0.0.1 instead; the caller connects to it and names its own port in `lb_took`.) Every call may block except `lb_close`, `lb_who`, `lb_direct`,
-//! `lb_addrs`, `lb_port`, `lb_home_up` `lb_public`, `lb_sign`, `lb_verify`,
+//! `lb_addrs`, `lb_port`, `lb_home_up`, `lb_public`, `lb_sign`, `lb_verify`,
 //! `lb_json` and `lb_lower`. Texts are UTF-8 with their length; lists are parted by commas.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};

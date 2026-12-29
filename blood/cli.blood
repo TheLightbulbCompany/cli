@@ -20,11 +20,11 @@ pub fn refused(r: std.json.Value) -> str {
 }
 /// Prints why an operation failed: the text of its reason or error in `texts`, else `refused`.
 priv fn refuse(r: std.json.Value, texts: Vec<(str, str)>) -> u8 needs { World } {
-    // The error beside it is another's.
-    if text_of(r, "reason") == "not_a_person" { warn(NOT_A_PERSON); return 1 }
     for code in [field(r, "reason"), field(r, "error")] {
         let .Some(c) = code else { continue }
         for t in texts { if t.0 == c { warn(t.1); return 1 } }
+        // The error beside it, `bad_request`, has a text for something else.
+        if c == "not_a_person" { break }
     }
     warn(refused(r))
     1

@@ -347,12 +347,9 @@ fn an_update_replaces_a_running_program() {
 }
 
 /// The signature names no version, so an old signed archive can be offered under a newer tag.
-/// The Rust version checks this on Windows only.
+/// The Rust version looks at this on Windows only.
 #[test]
 fn an_archive_of_another_version_changes_nothing() {
-    if cfg!(unix) && named("lightbulb") == "lightbulb" {
-        return;
-    }
     let env = Env::new();
     let canon = canonical(&env);
     fs::create_dir_all(canon.parent().unwrap()).unwrap();
@@ -361,6 +358,11 @@ fn an_archive_of_another_version_changes_nothing() {
     release(rel.path(), "v9.9.9", None);
     sign(rel.path(), "v9.9.10", None);
     let o = update(&env, rel.path(), &[]);
+    let looks = cfg!(windows) || named("lightbulb") != "lightbulb";
+    if !looks {
+        assert_eq!(installed(&env), "lightbulb 9.9.9", "{}", text(&o.stderr));
+        return;
+    }
     assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
     let said = text(&o.stderr);
     assert!(
