@@ -117,8 +117,9 @@ fn a_person_in_a_terminal_is_not_an_agent() {
     e.ok(&["who"], &[]);
     let ours = e.cmd(&["memory", "team", "off"], &[PIPED]);
     let mut c = if cfg!(windows) {
+        // No title: without quotes, which `Command` leaves out, it is taken for the program.
         let mut c = Command::new("cmd");
-        c.args(["/C", "start", "bloodline", "/MIN", "/WAIT"]);
+        c.args(["/C", "start", "/MIN", "/WAIT"]);
         c
     } else {
         let mut c = Command::new("script");
