@@ -181,7 +181,7 @@ fn setup_over_lightbulb_leaves_one_of_everything_and_the_old_command_works() {
     assert_eq!(e.identity().key, key);
     assert_eq!(e.status()["version"], version());
     let canon = canonical(home);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")] // unix only: Windows' is below
     {
         let jobs: Vec<_> = std::fs::read_dir(home.join("Library/LaunchAgents"))
             .unwrap()
@@ -352,7 +352,7 @@ fn the_old_ones_automatic_update_ends_in_the_new_one() {
 }
 
 /// The old job is taken out of launchd before the new one goes in.
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")] // unix only: there is no launchd on Windows, whose test is below
 #[test]
 fn the_old_launchd_job_is_booted_out() {
     use std::os::unix::fs::PermissionsExt;

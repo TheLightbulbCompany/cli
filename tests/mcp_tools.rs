@@ -1206,7 +1206,7 @@ fn check_inbox_defangs_a_teammate_name_and_verifies_this_computer() {
 const SPEC: &str = include_str!("../src/mcp/tools.json");
 
 fn spec() -> Vec<Value> {
-    serde_json::from_str(SPEC).unwrap()
+    serde_json::from_str(&named(SPEC)).unwrap()
 }
 
 fn names(tools: &[Value]) -> Vec<String> {
@@ -1255,7 +1255,7 @@ fn tools_json_flag_prints_the_spec() {
         .unwrap();
     assert!(!dir.path().join("none").exists());
     assert!(o.status.success());
-    assert_eq!(o.stdout, SPEC.as_bytes());
+    assert_eq!(o.stdout, named(SPEC).as_bytes());
 }
 
 #[test]

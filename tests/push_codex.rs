@@ -3,10 +3,13 @@
 //! On Windows the fake `codex` is a small program built once with `rustc`: a batch file cannot
 //! take the framed text (newlines, quotes) as an argument.
 
+#[path = "common/name.rs"]
+mod name;
 #[path = "common/serve.rs"]
 mod serve;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{frame, os, paths};
+use name::named;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -206,7 +209,7 @@ fn argv(dir: &Path, n: u32) -> Vec<Vec<u8>> {
 }
 
 fn expected_argv(thread: &str, framed: &str) -> Vec<Vec<u8>> {
-    ["queue", "--thread", thread, "--message", framed]
+    ["queue", "--thread", thread, "--message", &named(framed)]
         .map(|a| a.as_bytes().to_vec())
         .to_vec()
 }

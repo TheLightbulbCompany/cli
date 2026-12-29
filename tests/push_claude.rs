@@ -2,14 +2,15 @@
 //! Not on Windows: nobody has read Claude's messaging pipe or its sign-in on a signed-in Windows
 //! computer, so there no session is push tier and mail waits for the next hook.
 
-#[cfg(unix)]
 #[path = "common/name.rs"]
 mod name;
 #[path = "common/serve.rs"]
 mod serve;
+#[cfg(unix)]
 use lightbulb::frame;
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
 use lightbulb::{os, paths};
+#[cfg(unix)]
 use name::named;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
