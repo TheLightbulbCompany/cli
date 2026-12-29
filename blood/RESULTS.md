@@ -7,6 +7,25 @@ Compared with Rust 0.11.3.
 **Blood and Rust computers now work together.** iroh stays a dependency, as in the Rust CLI; everything that was ours is in Blood. Blood's
 own transport and the bridge the tests needed for it are gone.
 
+## 2026-12-29: it is called `bloodline`, 0.12.0
+
+| | Rust suites, Blood | Rust suites, Rust | `blood test` |
+| --- | --- | --- | --- |
+| Mac (arm64) | 534 of 534 | | 59 of 59 |
+| Windows x64 (`windows-latest`) | 550 of 550, 5 of them only by itself | 550 of 550 | 59 of 59 |
+| Windows ARM64 (`windows-11-arm`) | 550 of 550 | 550 of 550, 3 of them only by itself | 59 of 59 |
+
+- Windows: run 52569779776. "Only by itself": it failed among the others and passed when it was run again alone.
+- Four tests are new, `../tests/upgrade.rs`: a computer that Rust 0.11.3 set up gets `bloodline`. The other tests differ only where
+  they say the program's name or version: they expect `lightbulb` of the Rust program and `bloodline` of this one.
+- Mac: every suite passed with the final program, but not all in one run: six were run again after their names were corrected
+  (push_codex, mcp_tools, platform, push_claude, team_cli, upgrade). memory_store failed once in a test of the Rust library that looks for `yyy` in a text with
+  a random key, which had it; it passed after.
+- `net-e2e.sh`, Rust 0.11.3 with `bloodline`: 31 of 31, both ways round.
+- `bloodline.exe` is 11.1 MB for x64 and 9.8 MB for ARM64.
+
+What follows is from the day before, under the old name.
+
 ## Every suite: 530 of 530
 
 The repo's own Rust tests, one final binary, no bridge. No assertion differs from the repo; the tests are changed only to start the program
