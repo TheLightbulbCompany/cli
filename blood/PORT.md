@@ -13,7 +13,7 @@ behaviour. A test version: nothing is released, pushed or installed.
   `~/.blood/bin/blood guide <topic>`, package sources in `~/lab/blood-cli/ref/blood/pkg/`.
 
 ## Decisions
-- macOS first (Linux where free). Windows is ported too but has never been run there: `WINDOWS.md`.
+- macOS first (Linux where free). Windows is ported too and tested on GitHub's machines: `WINDOWS.md`.
 - SQLite: the system `libsqlite3` through FFI (has FTS5; Blood's `bsqlite` does not).
 - Networking: iroh stays a dependency, as in the Rust CLI. `iroh-shim/` is a small Rust static library with a C interface
   over it; frames, roster, admission and every other rule are in Blood. Same protocol as the Rust CLI. (Owner, 2026-12-28;

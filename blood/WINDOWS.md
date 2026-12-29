@@ -1,8 +1,8 @@
 # The Blood CLI on Windows
 
-Built from the same package as the Mac program. It has never run on Windows: this Mac cannot run or
-link Windows programs. Everything below "What was checked" was checked here; the rest is step by step
-for a PC.
+Built from the same package as the Mac program. `.github/workflows/blood-windows.yml` builds and tests it on
+GitHub's `windows-latest` (x64) at each push to this branch, and keeps the programs and all logs. It has not
+run on a person's PC with real agents: the steps below are for that.
 
 ## What is built
 
@@ -20,19 +20,66 @@ for a PC.
 | iroh for Windows (the same small Rust library as on the Mac) | `iroh-shim/` |
 | SQLite, compiled in (Windows has none a program may link) | `vendor/sqlite/sqlite3.c`, from `libsqlite3-sys` 0.40.0 |
 
-## What was checked, on the Mac
+## Results on Windows
 
-- The whole package passes `blood check`. Its tests pass on the Mac, with tables for Windows names, hook
-  lines, shells, WSL, settings edits and command lines.
-- Both programs were compiled for Windows x64: `blood build --target windows-x64`, then Clang with the
-  flags a release uses. No errors.
-- The iroh library compiled for Windows x64, with stand-in C headers for its cryptography.
-- A trial link of `lightbulb.exe` with that library: every Windows function was found. Only the C
-  runtime and SQLite were missing, which come from the PC's build tools and `sqlite3.c`.
+2026-12-28, run 52410492325, one machine for both programs, the test build of each. `windows-suites.py` runs
+every suite in `../tests` and compares them test by test.
 
-**Not checked:** a real link, SQLite's own compile for Windows, and anything at run time: the pipe, the
-ACLs, the sealed key, the scheduled task, the window, the firewall check, agents on Windows. The tests
-that touch Windows itself run only there (`blood test`, step 4). ARM64 was not built.
+| | Rust | Blood |
+|---|---|---|
+| The repo's Rust suites | 546 of 546 | **546 of 546** |
+| `blood test` | | **59 of 59** |
+
+| Suite | Rust | Blood | Suite | Rust | Blood |
+|---|---|---|---|---|---|
+| capture | 20/20 | 20/20 | mcp_tools | 33/33 | 33/33 |
+| cli | 73/73 | 73/73 | memory_store | 24/24 | 24/24 |
+| code | 4/4 | 4/4 | memory_sync | 13/13 | 13/13 |
+| daemon_ipc | 7/7 | 7/7 | memory_tools | 13/13 | 13/13 |
+| daemon_windows | 11/11 | 11/11 | net_two | 19/19 | 19/19 |
+| dialog | 4/4 | 4/4 | pipe_node | 3/3 | 3/3 |
+| directory | 12/12 | 12/12 | platform | 2/2 | 2/2 |
+| embed_model | 2/2 | 2/2 | push_claude | 1/1 | 1/1 |
+| embed_model_load | 1/1 | 1/1 | push_codex | 4/4 | 4/4 |
+| envelope | 21/21 | 21/21 | relay | 8/8 | 8/8 |
+| envelope_sig | 7/7 | 7/7 | service | 5/5 | 5/5 |
+| files_net | 10/10 | 10/10 | sessions_ipc | 22/22 | 22/22 |
+| holds | 18/18 | 18/18 | socket_owner | 6/6 | 6/6 |
+| hooks | 44/44 | 44/44 | spark | 24/24 | 24/24 |
+| identity_ipc | 1/1 | 1/1 | team_cli | 14/14 | 14/14 |
+| join | 39/39 | 39/39 | update | 9/9 | 9/9 |
+| mail_ipc | 10/10 | 10/10 | workers | 62/62 | 62/62 |
+
+- No test was changed, weakened or left out. `perf` and `bench_ops` have no tests on Windows; tests marked
+  `ignored` (helpers, and those that download the memory model) were not run, for either program.
+- Not all of it is evidence about Blood. dialog, platform, memory_store, identity_ipc, embed_model and
+  embed_model_load (34 tests) try the Rust library only, and so do some tests in other suites (on the Mac 53
+  of 530 pass with no program at all; not counted on Windows).
+- The first full run, before the fixes below: 466 of 546, and 53 of 58 of `blood test`.
+- Two tests failed once under load and passed by themselves, in the run before: one for each program (Blood: a
+  hook took 1.7 s in the first suite of a fresh machine, where 0.45 s is allowed; Rust: one in daemon_ipc).
+
+### What was wrong, and is fixed
+
+- **The service broke its own memory as it stopped**: the pipe it listened on was let go twice.
+- **No `.cmd` program started** unless it was npm's, so no such worker, listing or push. Others go through
+  `cmd.exe` now, quoted as Rust's std does it.
+- **Short folder names** (`RUNNER~1`) stayed as they were, so a folder that was turned off was still shown.
+- **Folders were compared with `/`**: capture kept what runs in hidden folders, mail was not pushed to Codex's
+  own service, `workers clean` found nothing.
+- Claude Code sessions were listed as reached at once, which Windows cannot do.
+- Ctrl-Break ended the service without its goodbye. One whose program was gone wrote its process id anyway.
+  What an update put aside was not cleared at the start.
+- A stopped OpenCode worker never ended. And a stopped worker's process id could be ended after another program
+  had it.
+- The five failing tests in `blood test` assumed Unix (`/`, file modes, `cd ... &&`). Each now checks the same
+  thing in Windows' terms, and the same as before on the Mac.
+
+### Not tried on Windows
+
+- Real Claude Code, Codex, Cursor, Grok or OpenCode, WSL, the question window with a person at it, a second
+  computer, the memory model, a real signed update.
+- `build-windows.ps1 -Release`, the build people would get, and ARM64.
 
 ## Try it on a PC
 
@@ -81,7 +128,7 @@ stops before that, stop here and send `1-build.txt`. If you open a new window la
 blood test 2>&1 | Tee-Object "$out\2-tests.txt"
 ```
 
-It ends with a line like `passed=58 failed=0`.
+It ends with a line like `passed=59 failed=0`.
 
 A command that never comes back is a finding too: press Ctrl+C and note which one.
 

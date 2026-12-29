@@ -1,7 +1,7 @@
 # Foundation of the Blood port: status
 
 Written 2026-12-28. A test version: nothing committed, pushed, released or installed. macOS arm64 only;
-Linux is untried, Windows is ported but untried (`WINDOWS.md`).
+Linux is untried, Windows passes the suites on a GitHub machine (`WINDOWS.md`).
 
 Build: `~/.blood/bin/blood build` here (about 8 s on a quiet machine, a 3 MB program). Helper scripts are in
 `~/lab/blood-cli/`: `ck.sh check|test` (short errors), `bld.sh` (builds to `bin/lightbulb-blood`),

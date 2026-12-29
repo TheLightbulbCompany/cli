@@ -1,6 +1,6 @@
 # Lightbulb CLI in Blood: results
 
-2026-12-28, macOS 26.2 arm64, one Mac, Blood 0.0.25. An experiment: nothing was committed, pushed, released or installed.
+2026-12-28, macOS 26.2 arm64, one Mac, Blood 0.0.25. An experiment: nothing was released or installed.
 Program: `~/lab/blood-cli/bin/lightbulb-blood`. 14,700 lines of Blood, and 363 lines of Rust (`iroh-shim/`) that let Blood call iroh.
 Compared with Rust 0.11.3.
 
@@ -52,6 +52,13 @@ that `LIGHTBULB_TEST_BIN` names. "Real" leaves out tests that also pass with `/u
 - `blood test`: 52 of 52 in the shared folder, 7 of them from the Windows files another lane is writing there. `blood lint`, without those
   files: no errors, 51 warnings, 47 pieces of advice.
 
+## Windows
+
+GitHub's `windows-latest` (x64), run 52410492325, both programs on one machine: the Rust suites pass **546 of 546 with Blood and 546 of 546 with
+Rust**, `blood test` 59 of 59. No test was changed for it. The first full run was 466 of 546; what was wrong, the count of each suite and what is
+still untried are in `WINDOWS.md`. After those fixes the Mac was run again: 530 of 530, `blood test` 59 of 59. `lightbulb.exe` is 11.1 MB (SQLite is
+in it there), `lightbulbw.exe` 0.4 MB.
+
 ## Real programs together
 
 Two or three services in temp homes on this Mac. "Mixed" is the Rust debug build on one side and Blood on the other, both ways round.
@@ -97,7 +104,7 @@ hidden dialog command) with words after it: both refuse it with exit 2, in diffe
 
 ## Not there, or never tried
 
-- **Windows: built since, never run: `WINDOWS.md`.** **Linux** was not tried.
+- **Linux** was not tried. **Windows**: not on a person's PC, nor with real agents (`WINDOWS.md`).
 - **Two separate computers, and two home networks.** Hole punching is iroh's own, as in the Rust CLI, but everything ran on one Mac.
 - A real Claude Code, Codex, Cursor, Grok or OpenCode as a worker: only the tests' stand-ins.
 - Real launchd, a real signed download, the memory model download, real approval dialogs, the automatic update from end to end.
