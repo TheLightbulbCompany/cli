@@ -904,7 +904,21 @@ fn setup_installs_the_canonical_binary_and_wires_everything_to_it() {
     assert!(codex_hooks["hooks"].get("Notification").is_none());
     // `current`: it is there, and runs `canon`.
     #[cfg(windows)]
-    assert!(os::service::current(h, &canon));
+    {
+        // It knows the task as the Rust program makes it: the rest of the text must be the same.
+        let made = std::fs::read(e.service_file()).unwrap();
+        let made: Vec<u16> = made
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let old = String::from_utf16(&made)
+            .unwrap()
+            .replace(&named("lightbulb"), "lightbulb")
+            .replace(&named("Lightbulb"), "Lightbulb");
+        let old: Vec<u8> = old.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(e.service_file(), old).unwrap();
+        assert!(os::service::current(h, &lightbulb::cli::canonical(h)));
+    }
     #[cfg(target_os = "macos")] // unix only: launchd's plist; Windows' task is above
     {
         let plist = std::fs::read_to_string(e.service_file()).unwrap();

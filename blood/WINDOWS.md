@@ -52,6 +52,7 @@ every suite in `../tests` and compares them test by test.
 
 - No test was changed, weakened or left out. `perf` and `bench_ops` have no tests on Windows; tests marked
   `ignored` (helpers, and those that download the memory model) were not run, for either program.
+- That was before the program was called `bloodline`. Since then tests expect that name of it, and `upgrade` was added.
 - Not all of it is evidence about Blood. dialog, platform, memory_store, identity_ipc, embed_model and
   embed_model_load (34 tests) try the Rust library only, and so do some tests in other suites (on the Mac 53
   of 530 pass with no program at all; not counted on Windows).
@@ -79,11 +80,12 @@ every suite in `../tests` and compares them test by test.
 
 - Real Claude Code, Codex, Cursor, Grok or OpenCode, WSL, the question window with a person at it, a second
   computer, the memory model, a real signed update.
-- `build-windows.ps1 -Release`, the build people would get, and ARM64.
+- `build-windows.ps1 -Release`, the build people would get, and an ARM PC of a person.
 
 ## Try it on a PC
 
-64-bit Windows 10 or 11 on Intel or AMD. Use PowerShell for every step.
+64-bit Windows 10 or 11 on Intel or AMD, or Windows 11 on ARM (install Blood with `-Arch x64` there, in step 1: it has no
+ARM64 compiler, and its x64 one runs there and builds ARM64). Use PowerShell for every step.
 
 ### 1. Install the tools (once, several GB)
 

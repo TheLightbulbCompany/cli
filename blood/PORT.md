@@ -20,6 +20,11 @@ behaviour. A test version: nothing is released, pushed or installed.
   before that it was an own transport over TCP.)
 - Lazy and small: stdlib and Blood packages first, no speculative abstraction.
 
+- The program is `bloodline` (owner, 2026-12-29); the Rust one stays `lightbulb`, and so does everything a team or a computer
+  already has: `~/.lightbulb/connect`, the Keychain entry, the protocol and invites, `LIGHTBULB_*`, `/tmp/lightbulb-<uid>` and the
+  pipe names, `~/lightbulb-work`. `setup` takes over from `lightbulb` and keeps that command: `../tests/upgrade.rs`.
+  In the tests `named()` (`../tests/common/name.rs`) gives a text as the program under test says it.
+
 ## Testing
 The Rust suite in `../tests` is the acceptance test: it drives the real program from outside.
 Point it at the Blood binary with `LIGHTBULB_TEST_BIN=/path` (patch `tests/*` so

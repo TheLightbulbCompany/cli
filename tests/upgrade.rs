@@ -78,30 +78,24 @@ fn settings(home: &Path) -> BTreeMap<String, String> {
     all
 }
 
-/// `settings` without the backups, as a set of lines each: where in a file an entry stands differs
-/// between a new and an upgraded one, and a trust hash is of a line with the home folder in it.
+/// `settings` without the backups, as a set of lines each, and without what may differ between a new
+/// and an upgraded one: where an entry stands, how it is spaced and quoted, and the trust hashes, which
+/// are of lines with the home folder in them.
 fn lines(home: &Path) -> BTreeMap<String, Vec<String>> {
-    let at = home.to_str().unwrap();
-    let spelled = [
-        at.replace('\\', r"\\\\"),
-        at.replace('\\', r"\\"),
-        at.replace('\\', "/"),
-        at.to_string(),
-    ];
+    let plain = |s: &str| s.replace(['\\', '/', '"', '\'', ' '], "");
+    let at = plain(home.to_str().unwrap());
     let mut all = BTreeMap::new();
-    for (name, mut text) in settings(home) {
+    for (name, text) in settings(home) {
         if name.ends_with("-backup") {
             continue;
-        }
-        for s in &spelled {
-            text = text.replace(s, "HOME");
         }
         let mut l: Vec<String> = text
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| match l.split_once("\"sha256:") {
-                Some((start, _)) => format!("{start}\"sha256:…\""),
-                None => l.trim().trim_end_matches(',').to_string(),
+            .map(|l| plain(l).replace(&at, "HOME"))
+            .map(|l| match l.split_once("sha256:") {
+                Some((start, _)) => format!("{start}sha256:"),
+                None => l.trim_end_matches(',').to_string(),
             })
             .collect();
         l.sort();
@@ -315,7 +309,10 @@ fn the_old_ones_automatic_update_ends_in_the_new_one() {
     let swap = |from: &Path, to: &Path| {
         let new = to.with_extension("new");
         std::fs::copy(from, &new).unwrap();
-        std::fs::rename(&new, to).unwrap();
+        // Windows can hold a program's file for a moment after it ended.
+        until(10, "the old program is replaced", || {
+            std::fs::rename(&new, to).is_ok()
+        });
     };
     swap(Path::new(bin_exe()), &old);
     #[cfg(windows)]
