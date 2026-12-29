@@ -24,6 +24,25 @@ own transport and the bridge the tests needed for it are gone.
 - `net-e2e.sh`, Rust 0.11.3 with `bloodline`: 31 of 31, both ways round.
 - `bloodline.exe` is 11.1 MB for x64 and 9.8 MB for ARM64.
 
+### After the security review, the same day
+
+| | Rust suites, Blood | Rust suites, Rust | `blood test` |
+| --- | --- | --- | --- |
+| Mac (arm64) | 539 of 539 | | 63 of 63 |
+| Windows x64 | 554 of 554 | 554 of 554 | 63 of 63 |
+| Windows ARM64 | 554 of 554 | 554 of 554 | 63 of 63 |
+
+- Windows: run 52590935411 (one `workers` test on x64 passed only when run again by itself), which also keeps the release build of each processor (`bloodline-windows-<arch>-release-unsigned`); the
+  test build is `TEST-ONLY-...`.
+- New: `../tests/named_agent.rs` (4; the Rust program has nothing to try there, so its 4 say nothing) and, on the Mac,
+  the version check of an update.
+- Mac: all in one run, with the final program.
+- `net-e2e.sh`, Rust 0.11.3 with `bloodline`: 31 of 31, both ways round, and 35 of 35 through a relay.
+- Fixed: dates and hop counts from a teammate that stopped the service; test settings in another case on Windows; a test build that could go out
+  as the release; Ed25519 is now the Rust version's own library; one farewell at a time for a removed member; roster entries,
+  repeated JSON keys and letters that the two programs read differently; the Mac's update looks at the version it got.
+- Agents nobody knows: `../docs/any-agent.md`.
+
 What follows is from the day before, under the old name.
 
 ## Every suite: 530 of 530

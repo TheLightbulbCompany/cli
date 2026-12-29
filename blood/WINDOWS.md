@@ -53,7 +53,7 @@ every suite in `../tests` and compares them test by test.
 - No test was changed, weakened or left out. `perf` and `bench_ops` have no tests on Windows; tests marked
   `ignored` (helpers, and those that download the memory model) were not run, for either program.
 - That was before the program was called `bloodline`. Since then: 550 of 550 for both programs, on x64 and on ARM64
-  (run 52569779776, 2026-12-29), 4 of them new in `upgrade`.
+  (run 52569779776, 2026-12-29), 4 of them new in `upgrade`. The latest numbers are in `RESULTS.md`.
 - Not all of it is evidence about Blood. dialog, platform, memory_store, identity_ipc, embed_model and
   embed_model_load (34 tests) try the Rust library only, and so do some tests in other suites (on the Mac 53
   of 530 pass with no program at all; not counted on Windows).
