@@ -6,6 +6,7 @@ set -eu
 case $1 in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
 cd "$(dirname "$0")"
 rm -f "$out"
+mkdir -p "$(dirname "$out")"
 # Built from a copy: a test run beside it never sees the release's mode.blood.
 copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
