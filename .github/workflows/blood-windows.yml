@@ -44,12 +44,12 @@ jobs:
       - name: Build the release
         shell: pwsh
         run: blood/build-windows.ps1 -Release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bloodline-windows-${{ matrix.arch }}-release-unsigned
           path: blood/out-release/*.exe
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: TEST-ONLY-bloodline-windows-${{ matrix.arch }}
           path: blood/out/*.exe
@@ -81,7 +81,7 @@ jobs:
         shell: bash
         run: |
           python blood/suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: suite-logs-${{ matrix.arch }}

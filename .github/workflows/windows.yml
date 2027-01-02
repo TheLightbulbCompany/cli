@@ -44,7 +44,7 @@ jobs:
       # The release script builds with crt-static and checks its own zips; no trial v* tag is ever pushed.
       - name: Package
         run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: |
