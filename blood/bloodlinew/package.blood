@@ -4,6 +4,7 @@ Package {
     entry: "bloodlinew.main"
     ffi: Ffi {
         symbols: []
-        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        // `libvcruntime`: as in ../package.blood, no Visual C++ runtime to install.
+        windows: Link { libs: ["libvcruntime"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
 }
