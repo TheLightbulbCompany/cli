@@ -15,7 +15,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{addr, endpoint, peers, seed_pair, start_pair, until, Env, Peer, bin_exe};
+use common::{addr, bin_exe, endpoint, peers, seed_pair, start_pair, until, Env, Peer};
 
 const PAGE_BYTES: usize = 512 * 1024;
 

@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 mod common;
 
+use common::{bin_exe, Env, Peer};
 use common::{endpoint, out, presence_with, remote, seed_pair, sees, start_pair, until};
-use common::{Env, Peer, bin_exe};
 
 /// `p` as `folder` writes it to `folders_off`: resolved, lowercased on macOS.
 fn stored_off(p: &std::path::Path) -> String {

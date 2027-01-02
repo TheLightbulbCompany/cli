@@ -247,7 +247,6 @@ fn tools(e: &Env, args: &[&str], calls: &[(&str, Value)]) -> Vec<String> {
                 .to_string(),
         );
     }
-    drop(ask);
     drop(to);
     child.wait().unwrap();
     out

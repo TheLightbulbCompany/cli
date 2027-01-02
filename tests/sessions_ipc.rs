@@ -1,6 +1,6 @@
+mod common;
 #[path = "common/serve.rs"]
 mod serve;
-mod common;
 
 use common::{fake_claude, in_folder, path_with, until, Env, PRINT};
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{endpoint, seed_pair, session, until, Env, Peer, bin_exe};
+use common::{bin_exe, endpoint, seed_pair, session, until, Env, Peer};
 
 const PAGE_BYTES: usize = 512 * 1024;
 
