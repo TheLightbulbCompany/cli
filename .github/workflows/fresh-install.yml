@@ -81,8 +81,11 @@ jobs:
           sent=$(HOME="$B" person "$LB" send "$me/inbox" "hello from a fresh install" | tr -d '\r')
           echo "$sent"
           rid=$(printf '%s\n' "$sent" | grep -oE 'receipt [0-9A-Z]{26}' | cut -d' ' -f2)
+          # From a terminal, as the send was: a command nobody sees is an agent's (docs/any-agent.md), and its
+          # receipts are another address's. `script` on a Mac puts "^D" and two backspaces before the first line.
+          receipt() { HOME="$B" person "$LB" receipt "$rid" | tr -d '\r\b' | sed 's/^\^D//'; }
           for _ in $(seq 1 60); do
-            HOME="$B" "$LB" receipt "$rid" | grep -qE '^(Delivered|Read)' && break
+            receipt | grep -qE '^(Delivered|Read)' && break
             sleep 1
           done
           read=$(person "$LB" listen --as inbox --once | tr -d '\r')
@@ -90,7 +93,7 @@ jobs:
           printf '%s\n' "$read" | grep -q 'hello from a fresh install'
           state=""
           for _ in $(seq 1 30); do
-            state=$(HOME="$B" "$LB" receipt "$rid" | tr -d '\r')
+            state=$(receipt)
             printf '%s\n' "$state" | grep -qE '^(Delivered|Read)' && break
             sleep 1
           done
@@ -164,8 +167,12 @@ jobs:
           # doctor may say something is wrong; this step is about what comes after it.
 
           $t0 = Get-Date
-          $inv = Lb invite 2>&1 | Out-Text
-          if ($LASTEXITCODE) { throw "invite failed (exit $LASTEXITCODE)" }
+          # `invite` is a person's, and a command nobody sees is an agent's (docs/any-agent.md): run in a console
+          # of its own, which its errors go to, with what it prints in a file.
+          $said = Join-Path $env:RUNNER_TEMP 'invite.txt'
+          $p = Start-Process $env:ComSpec -ArgumentList "/d /c `"`"$lb`" invite > `"$said`"`"" -Wait -PassThru
+          $inv = "$(Get-Content -Raw $said)"
+          if ($p.ExitCode) { throw "invite failed (exit $($p.ExitCode)): $inv" }
           $m = [regex]::Match($inv, 'join ([a-z]+-[a-z]+-[a-z]+-[a-z]+)')
           if (-not $m.Success) { throw 'no code in the invite output' }
           $code = $m.Groups[1].Value
