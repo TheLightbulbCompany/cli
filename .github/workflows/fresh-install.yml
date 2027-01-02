@@ -16,12 +16,18 @@ on:
         required: false
         default: ""
         type: string
+      from:
+        description: "An older release's tag to install first (e.g. v0.11.3): it then updates itself to `version`, as an installed copy does, before the rest; empty: a first install"
+        required: false
+        default: ""
+        type: string
   release:
     types: [published]
 
 # The release tried: the tag given by hand, else the latest.
 env:
   WANT: ${{ inputs.version }}
+  FROM: ${{ inputs.from }}
 
 permissions:
   contents: read
@@ -38,10 +44,28 @@ jobs:
       - name: Install from the public line
         run: |
           t0=$(date +%s)
-          curl -fsSL https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.sh | LIGHTBULB_VERSION="$WANT" sh
+          curl -fsSL https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.sh | LIGHTBULB_VERSION="${FROM:-$WANT}" sh
           echo "INSTALL_S=$(( $(date +%s) - t0 ))" >> "$GITHUB_ENV"
           echo "LB=$HOME/.lightbulb/connect/bin/lightbulb" >> "$GITHUB_ENV"
           echo "B=$RUNNER_TEMP/b" >> "$GITHUB_ENV"
+
+      # The older program's own `update`, from a terminal: what it downloads and checks is what its daily update
+      # does. After it the service is the new program, under the one job the old one made.
+      - name: Update from the older release
+        if: inputs.from != ''
+        run: |
+          set -euo pipefail
+          [ -n "$WANT" ] || { echo "from needs version"; exit 1; }
+          [ "$("$LB" --version)" = "lightbulb ${FROM#v}" ]
+          if [ "$(uname -s)" = Darwin ]; then script -q /dev/null "$LB" update --version "$WANT"; else script -qec "$LB update --version $WANT" /dev/null; fi
+          [ "$("$LB" --version)" = "lightbulb ${WANT#v}" ]
+          said=$("$LB" doctor || true)
+          printf '%s\n' "$said"
+          printf '%s\n' "$said" | grep -Eq 'Background service[[:space:]]+running[[:space:]]*$'
+          if [ "$(uname -s)" = Darwin ]; then
+            launchctl print "gui/$(id -u)/company.thelightbulb.connect" > /dev/null
+            [ "$(ls "$HOME/Library/LaunchAgents" | grep -c thelightbulb)" = 1 ] || { ls "$HOME/Library/LaunchAgents"; exit 1; }
+          fi
 
       - name: Invite, join by code, message, receipt
         run: |
@@ -133,13 +157,35 @@ jobs:
         shell: powershell
         run: |
           $t0 = Get-Date
-          if ($env:WANT) { $env:LIGHTBULB_VERSION = $env:WANT }
+          if ($env:FROM) { $env:LIGHTBULB_VERSION = $env:FROM } elseif ($env:WANT) { $env:LIGHTBULB_VERSION = $env:WANT }
           irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
           $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
           if (-not (Test-Path -LiteralPath $lb)) { throw "the install line left no $lb" }
           $s = [int]((Get-Date) - $t0).TotalSeconds
           # Not `>> $env:GITHUB_ENV`: 5.1 writes UTF-16 there. The next step, in 7, passes it on.
           [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'install_s'), "$s")
+
+      # As above. In a console of its own: a command nobody sees is an agent's, and starting the service is a person's.
+      - name: Update from the older release
+        if: inputs.from != ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WANT) { throw 'from needs version' }
+          $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
+          $was = (& $lb --version | Out-String).Trim()
+          if ($was -cne "lightbulb $($env:FROM.TrimStart('v'))") { throw "installed $was, not $($env:FROM)" }
+          $said = Join-Path $env:RUNNER_TEMP 'update.txt'
+          $p = Start-Process $env:ComSpec -ArgumentList "/d /c `"`"$lb`" update --version $($env:WANT) > `"$said`" 2>&1`"" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'update did not end in five minutes' }
+          Get-Content $said
+          if ($p.ExitCode) { throw "update failed (exit $($p.ExitCode))" }
+          $now = (& $lb --version | Out-String).Trim()
+          if ($now -cne "lightbulb $($env:WANT.TrimStart('v'))") { throw "after the update: $now" }
+          $doctor = (& $lb doctor | Out-String)
+          Write-Host $doctor
+          if ($doctor -cnotmatch '(?m)Background service\s+running\s*$') { throw 'the service is not the new program' }
+          exit 0
 
       - name: Invite, join by code, message, receipt
         run: |
