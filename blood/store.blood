@@ -3,7 +3,7 @@
 /// its own functions, on `Store.db`.
 namespace bloodline
 
-pub const VERSION: str = "0.12.0"
+pub const VERSION: str = "0.12.1"
 
 /// `user_version` counts these; none is ever changed, only added.
 const MIGRATIONS: [str; 15] = [

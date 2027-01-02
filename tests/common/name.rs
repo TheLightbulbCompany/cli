@@ -12,23 +12,15 @@ pub fn named(text: &str) -> String {
     if !is_blood() {
         return text.into();
     }
-    text.replace(
-        "company.thelightbulb.connect",
-        "company.thelightbulb.bloodline",
-    )
-    .replace("lightbulb", "bloodline")
-    .replace(".bloodline", ".lightbulb")
-    .replace("thebloodline", "thelightbulb")
-    .replace(
-        "company.thelightbulb.lightbulb",
-        "company.thelightbulb.bloodline",
-    )
-    .replace("Lightbulb", "Bloodline")
+    text.replace("lightbulb", "bloodline")
+        .replace(".bloodline", ".lightbulb")
+        .replace("thebloodline", "thelightbulb")
+        .replace("Lightbulb", "Bloodline")
 }
 
 pub fn version() -> &'static str {
     if is_blood() {
-        "0.12.0"
+        "0.12.1"
     } else {
         env!("CARGO_PKG_VERSION")
     }

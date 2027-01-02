@@ -1,6 +1,6 @@
 Package {
     name: "bloodlinew"
-    version: "0.12.0"
+    version: "0.12.1"
     entry: "bloodlinew.main"
     ffi: Ffi {
         symbols: []

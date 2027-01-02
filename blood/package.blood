@@ -1,6 +1,6 @@
 Package {
     name: "bloodline"
-    version: "0.12.0"
+    version: "0.12.1"
     entry: "bloodline.main"
     deps: [Dep { name: "toml", source: .Blood }, Dep { name: "regex", source: .Blood }]
     ffi: Ffi {

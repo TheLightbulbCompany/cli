@@ -23,7 +23,7 @@ behaviour. A test version: nothing is released, pushed or installed.
 - Lazy and small: stdlib and Blood packages first, no speculative abstraction.
 
 - The program is `bloodline` (owner, 2026-12-29); the Rust one stays `lightbulb`, and so does everything a team or a computer
-  already has: `~/.lightbulb/connect`, the Keychain entry, the protocol and invites, `LIGHTBULB_*`, `/tmp/lightbulb-<uid>` and the
+  already has: `~/.lightbulb/connect`, the Keychain entry, the launchd job (Spark's `lightbulb` writes its own again otherwise), the protocol and invites, `LIGHTBULB_*`, `/tmp/lightbulb-<uid>` and the
   pipe names, `~/lightbulb-work`. `setup` takes over from `lightbulb` and keeps that command: `../tests/upgrade.rs`.
   In the tests `named()` (`../tests/common/name.rs`) gives a text as the program under test says it.
 
