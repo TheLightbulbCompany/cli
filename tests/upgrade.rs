@@ -233,7 +233,7 @@ fn setup_over_lightbulb_leaves_one_of_everything_and_the_old_command_works() {
     assert_eq!(e.status()["version"], version());
 
     // That app also starts the service with the old program, each time it opens: still one job, the same one.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")] // unix only: launchd's job; Windows' task is below
     {
         let jobs = || {
             let dir = std::fs::read_dir(home.join("Library/LaunchAgents")).unwrap();
