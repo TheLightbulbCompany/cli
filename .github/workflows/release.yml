@@ -56,7 +56,7 @@ jobs:
       # Until it is done Gatekeeper quarantines a browser download, and an installed Mac refuses the update.
       - name: Package
         run: blood/package.sh macos-arm64 blood/out-release/bloodline "${{ needs.version.outputs.version }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -104,7 +104,7 @@ jobs:
         run: blood/build-linux.sh release
       - name: Package
         run: blood/package.sh linux-${{ matrix.arch }} blood/out-release/bloodline "${{ needs.version.outputs.version }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-${{ matrix.arch }}
           path: |
@@ -144,7 +144,7 @@ jobs:
       - name: Package
         shell: pwsh
         run: blood/package-windows.ps1 -Arch ${{ matrix.arch }} -Version ${{ needs.version.outputs.version }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-${{ matrix.arch }}
           path: |
