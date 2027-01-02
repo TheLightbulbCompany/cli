@@ -12,7 +12,7 @@ on:
 permissions:
   contents: write
 env:
-  BLOOD: 0.0.25
+  BLOOD_VERSION: 0.0.25 # not BLOOD: the build scripts read that as the compiler's path
   IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
 defaults:
   run:
@@ -45,8 +45,8 @@ jobs:
           workspaces: blood/iroh-shim
       - name: Install Blood
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build
         run: |
@@ -97,8 +97,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq musl-tools clang lld
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build
         run: blood/build-linux.sh release
@@ -138,8 +138,8 @@ jobs:
       - name: Install Blood
         shell: pwsh
         run: |
-          irm "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1" -OutFile "$env:TEMP\blood-install.ps1"
-          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version $env:BLOOD -Arch x64 # it has no arm64 one; this one runs there
+          irm "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:TEMP\blood-install.ps1"
+          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version $env:BLOOD_VERSION -Arch x64 # it has no arm64 one; this one runs there
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Package
         shell: pwsh
