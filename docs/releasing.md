@@ -6,8 +6,7 @@ released: it is what the tests in `tests/` compare the Blood program with.
 1. Set `VERSION` in `blood/store.blood` and `version` in `blood/package.blood` and `blood/bloodlinew/package.blood`,
    merge to `main`.
 2. Tag and push: `git tag v<x.y.z> && git push origin v<x.y.z>`. The tag must be the version of step 1, or the
-   first job stops. **The release is live for fresh installs as soon as the macOS job ends, and every installed Mac
-   and Windows copy takes it by itself within a day of its files being signed (step 4).**
+   first job stops. The release is made as a prerelease: `latest` stays the one before, so nobody gets it yet.
 3. `.github/workflows/release.yml` runs on the tag. Every program goes out twice, the same bytes under two names:
    `bloodline-<system>` and `lightbulb-<system>`. The `lightbulb` files are what an installed Rust `lightbulb`
    (0.11.3 and before), `install.sh`, `install.ps1`, npm, Homebrew and Spark ask for; run under that name the program
@@ -31,7 +30,12 @@ released: it is what the tests in `tests/` compare the Blood program with.
    `<asset>.sha256.sig`. Each `.sig` is the raw 64-byte Ed25519 signature over the `.sha256` file's exact bytes
    (`openssl pkeyutl -sign -rawin`). An installed Mac checks the program's signing team; Linux and Windows check the
    `.sig`. Until this is done they refuse the release (an unsigned release is refused, not installed).
-5. The brew job passes with `HOMEBREW_TAP_TOKEN not set; skipping brew bump` in its log when its
+5. Try it, then make it the latest. `gh workflow run fresh-install.yml -f version=v<x.y.z>` installs exactly that
+   release on clean Mac, Linux and Windows machines and sends a message between two people. Update one real computer:
+   `lightbulb update --version v<x.y.z>`. Then `gh release edit v<x.y.z> --prerelease=false --latest`.
+   **From that moment every install line gets it, and every installed Mac and Windows copy takes it by itself
+   within a day.** npm and Homebrew already point at it from step 3.
+6. The brew job passes with `HOMEBREW_TAP_TOKEN not set; skipping brew bump` in its log when its
    secret is missing; the npm job fails if the trusted publisher is not configured. Then do it by hand:
    - npm: `cd npm && npm version <x.y.z> --no-git-tag-version --allow-same-version && npm publish --access public`
      (from a logged-in machine; no provenance outside CI).

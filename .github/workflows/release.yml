@@ -63,12 +63,14 @@ jobs:
             *-macos-arm64.tar.gz
             *-macos-arm64.tar.gz.sha256
           if-no-files-found: error
+      # A prerelease: `latest` stays the release before, so no installed copy and no install line takes this one
+      # until it is signed, tried and made the latest by hand (docs/releasing.md).
       - name: Release
         if: env.IS_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --prerelease \
             bloodline-macos-arm64.tar.gz bloodline-macos-arm64.tar.gz.sha256 \
             lightbulb-macos-arm64.tar.gz lightbulb-macos-arm64.tar.gz.sha256 install.sh install.ps1
 
