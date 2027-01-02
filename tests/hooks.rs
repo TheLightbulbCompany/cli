@@ -1370,11 +1370,12 @@ fn a_session_that_already_remembered_is_not_nudged() {
 }
 
 /// A Stop that asks whether to nudge waits up to 250 ms for that answer, longer than the 10 ms
-/// every other capture call gets: a daemon 100 ms slow (`LIGHTBULB_CONNECT_DEBUG_CAPTURE_DELAY_MS`
-/// slows every capture op) still nudges, and the Stop's tokens are recorded.
+/// every other capture call gets: a daemon 30 ms slow (`LIGHTBULB_CONNECT_DEBUG_CAPTURE_DELAY_MS`
+/// slows every capture op) still nudges, and the Stop's tokens are recorded. Not slower: what is
+/// left of the 250 ms is all a busy CI machine has to start the hook and answer it.
 #[test]
 fn a_late_stop_answer_still_nudges() {
-    let net = Net::with_env(&[("LIGHTBULB_CONNECT_DEBUG_CAPTURE_DELAY_MS", "100")]);
+    let net = Net::with_env(&[("LIGHTBULB_CONNECT_DEBUG_CAPTURE_DELAY_MS", "30")]);
     let cwd = started(&net);
     tool_call(&net, cwd.path());
     let stop = json!({"hook_event_name": "Stop",

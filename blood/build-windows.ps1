@@ -19,6 +19,8 @@ $triple = if ($arm) { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc
 
 Run 'Blood packages' { blood pkg fetch }
 $target = Join-Path $PSScriptRoot 'iroh-shim\target'
+# The C runtime inside the library, as the Rust releases had it: nothing of it is asked of vcruntime140.dll.
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
 Push-Location iroh-shim
 try { Run 'transport library (Rust)' { cargo build --release --locked --target $triple --target-dir $target } } finally { Pop-Location }
 Copy-Item (Join-Path $target "$triple\release\lightbulb_iroh.lib") vendor\lib -Force

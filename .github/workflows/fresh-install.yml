@@ -10,8 +10,18 @@ name: fresh-install
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "A release's tag to try before it is the latest (e.g. v0.12.0); empty: the latest"
+        required: false
+        default: ""
+        type: string
   release:
     types: [published]
+
+# The release tried: the tag given by hand, else the latest.
+env:
+  WANT: ${{ inputs.version }}
 
 permissions:
   contents: read
@@ -28,7 +38,7 @@ jobs:
       - name: Install from the public line
         run: |
           t0=$(date +%s)
-          curl -fsSL https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.sh | sh
+          curl -fsSL https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.sh | LIGHTBULB_VERSION="$WANT" sh
           echo "INSTALL_S=$(( $(date +%s) - t0 ))" >> "$GITHUB_ENV"
           echo "LB=$HOME/.lightbulb/connect/bin/lightbulb" >> "$GITHUB_ENV"
           echo "B=$RUNNER_TEMP/b" >> "$GITHUB_ENV"
@@ -41,7 +51,7 @@ jobs:
           person() {
             if [ "$(uname -s)" = Darwin ]; then script -q /dev/null "$@"; else script -qec "$(printf '%q ' "$@")" /dev/null; fi
           }
-          latest=$(curl -fsSI https://github.com/TheLightbulbCompany/cli/releases/latest | tr -d '\r' | awk -F/ '/^location:/ {print $NF}')
+          latest=${WANT:-$(curl -fsSI https://github.com/TheLightbulbCompany/cli/releases/latest | tr -d '\r' | awk -F/ '/^location:/ {print $NF}')}
           version=$("$LB" --version)
           echo "version: $version (latest $latest)"
           [ "lightbulb ${latest#v}" = "$version" ]
@@ -120,6 +130,7 @@ jobs:
         shell: powershell
         run: |
           $t0 = Get-Date
+          if ($env:WANT) { $env:LIGHTBULB_VERSION = $env:WANT }
           irm https://github.com/TheLightbulbCompany/cli/releases/latest/download/install.ps1 | iex
           $lb = Join-Path $env:USERPROFILE '.lightbulb\connect\bin\lightbulb.exe'
           if (-not (Test-Path -LiteralPath $lb)) { throw "the install line left no $lb" }
@@ -144,7 +155,7 @@ jobs:
           }
           function Out-Text { param([Parameter(ValueFromPipeline)]$x) begin { $all = @() } process { $all += "$x" } end { ($all -join "`n") } }
 
-          $latest = (gh release view --repo TheLightbulbCompany/cli --json tagName --jq .tagName | Out-String).Trim()
+          $latest = if ($env:WANT) { $env:WANT } else { (gh release view --repo TheLightbulbCompany/cli --json tagName --jq .tagName | Out-String).Trim() }
           if ($LASTEXITCODE) { throw 'could not read the latest release' }
           $version = (Lb --version | Out-String).Trim()
           Write-Host "version: $version (latest $latest)"

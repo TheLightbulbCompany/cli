@@ -25,4 +25,9 @@ lto = true
 codegen-units = 1
 strip = "debuginfo"
 
+# The macro libraries stay whole: stripped, macOS 27's loader refuses them ("mis-aligned LINKEDIT string pool") and
+# the build stops at "can't find crate". They are not part of the program.
+[profile.release.build-override]
+strip = "none"
+
 [workspace]

@@ -1,105 +1,168 @@
 name: release
+# A `v*` tag releases bloodline, the CLI written in Blood (blood/), for the Mac, Linux and Windows. Each program goes out
+# twice, the same bytes: under its own name and under `lightbulb`, the name an installed Rust `lightbulb` (0.11.3 and
+# before), install.sh, install.ps1, npm and Homebrew ask for (blood/package.sh, blood/package-windows.ps1).
+# A pull request that touches this file or a packaging script builds and packs everything the same way and keeps the
+# files as artifacts: nothing is released, published to npm or pushed to Homebrew.
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'blood/package.sh', 'blood/package-windows.ps1', 'blood/release.sh']
 permissions:
   contents: write
+env:
+  BLOOD_VERSION: 0.0.25 # not BLOOD: the build scripts read that as the compiler's path
+  IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+defaults:
+  run:
+    shell: bash # it fails a step when any part of a pipe does
 jobs:
+  # The version the tag names; on a pull request, the one blood/store.blood says. Every program must say it too.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          is=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' blood/store.blood)
+          echo "$is" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          if [ "$IS_RELEASE" = true ] && [ "${GITHUB_REF_NAME#v}" != "$is" ]; then
+            echo "The tag is $GITHUB_REF_NAME, blood/store.blood says $is" >&2; exit 1
+          fi
+          echo "version=$is" >> "$GITHUB_OUTPUT"
+
   macos-arm64:
+    needs: version
     runs-on: macos-latest # Apple silicon (arm64)
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      # Not signed or notarized yet: that is a later step (Developer ID
-      # signing + notarytool), so Gatekeeper will quarantine a browser download.
-      - name: Package
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: blood/iroh-shim
+      - name: Install Blood
         run: |
-          tar -czf lightbulb-macos-arm64.tar.gz -C target/release lightbulb
-          shasum -a 256 lightbulb-macos-arm64.tar.gz > lightbulb-macos-arm64.tar.gz.sha256
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          blood/iroh-shim/build.sh
+          (cd blood && blood pkg fetch && ./release.sh out-release/bloodline)
+      # Not signed or notarized yet: that is a later step (Developer ID signing + notarytool, docs/releasing.md).
+      # Until it is done Gatekeeper quarantines a browser download, and an installed Mac refuses the update.
+      - name: Package
+        run: blood/package.sh macos-arm64 blood/out-release/bloodline "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            *-macos-arm64.tar.gz
+            *-macos-arm64.tar.gz.sha256
+          if-no-files-found: error
+      # A prerelease: `latest` stays the release before, so no installed copy and no install line takes this one
+      # until it is signed, tried and made the latest by hand (docs/releasing.md).
       - name: Release
+        if: env.IS_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --prerelease \
+            bloodline-macos-arm64.tar.gz bloodline-macos-arm64.tar.gz.sha256 \
             lightbulb-macos-arm64.tar.gz lightbulb-macos-arm64.tar.gz.sha256 install.sh install.ps1
 
-  # Static musl builds, uploaded to the release the macOS job creates (`--clobber` makes a
-  # rerun safe). Homebrew and npm stay macOS-only for now.
-  # A Linux or WSL `lightbulb update` also needs `<asset>.sha256.sig`, which no job here makes:
-  # the release key lives only on the signing Mac, whose `sign-cli-release.yml` (in the
-  # Lightbulb monorepo) signs and uploads them (docs/releasing.md). Until then a Linux update
-  # refuses the release.
-  linux-arm64:
-    needs: macos-arm64
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get install -y musl-tools
-      - run: rustup target add aarch64-unknown-linux-musl
-      - run: cargo build --release --target aarch64-unknown-linux-musl
-      - name: Package
-        run: |
-          tar -czf lightbulb-linux-arm64.tar.gz -C target/aarch64-unknown-linux-musl/release lightbulb
-          sha256sum lightbulb-linux-arm64.tar.gz > lightbulb-linux-arm64.tar.gz.sha256
-      - name: Upload
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" --clobber \
-            lightbulb-linux-arm64.tar.gz lightbulb-linux-arm64.tar.gz.sha256
-
-  linux-x86_64:
-    needs: macos-arm64
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get install -y musl-tools
-      - run: rustup target add x86_64-unknown-linux-musl
-      - run: cargo build --release --target x86_64-unknown-linux-musl
-      - name: Package
-        run: |
-          tar -czf lightbulb-linux-x86_64.tar.gz -C target/x86_64-unknown-linux-musl/release lightbulb
-          sha256sum lightbulb-linux-x86_64.tar.gz > lightbulb-linux-x86_64.tar.gz.sha256
-      - name: Upload
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" --clobber \
-            lightbulb-linux-x86_64.tar.gz lightbulb-linux-x86_64.tar.gz.sha256
-
-  # Windows zips (lightbulb.exe and lightbulbw.exe), built and checked by scripts/package-windows.ps1.
-  # Like Linux, a Windows `lightbulb update` also needs `<asset>.sha256.sig` from the signing Mac.
-  windows:
-    needs: macos-arm64
+  # Static musl builds, uploaded to the release the macOS job creates (`--clobber` makes a rerun safe).
+  # A Linux or Windows update also needs `<asset>.sha256.sig`, which no job here makes: the release key lives only on
+  # the signing Mac (docs/releasing.md). Until then an update there refuses the release.
+  linux:
+    needs: [version, macos-arm64]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            asset: lightbulb-windows-x86_64.zip
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            asset: lightbulb-windows-arm64.zip
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    name: linux-${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: blood/iroh-shim
+      - name: Install Blood and what it links with
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-tools clang lld
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: blood/build-linux.sh release
       - name: Package
-        run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }} -Asset ${{ matrix.asset }}
+        run: blood/package.sh linux-${{ matrix.arch }} blood/out-release/bloodline "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            *-linux-${{ matrix.arch }}.tar.gz
+            *-linux-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
       - name: Upload
+        if: env.IS_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:GITHUB_REF_NAME" --clobber ${{ matrix.asset }} ${{ matrix.asset }}.sha256
+        run: gh release upload "$GITHUB_REF_NAME" --clobber ./*-linux-${{ matrix.arch }}.tar.gz ./*-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  # Windows zips (the program and the starter that runs it with no window), built and checked by
+  # blood/package-windows.ps1.
+  windows:
+    needs: [version, macos-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x86_64 }
+          - { os: windows-11-arm, arch: arm64 }
+    name: windows-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: blood/iroh-shim
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          irm "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:TEMP\blood-install.ps1"
+          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version $env:BLOOD_VERSION -Arch x64 # it has no arm64 one; this one runs there
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Package
+        shell: pwsh
+        run: blood/package-windows.ps1 -Arch ${{ matrix.arch }} -Version ${{ needs.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: |
+            *-windows-${{ matrix.arch }}.zip
+            *-windows-${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
+      - name: Upload
+        if: env.IS_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --clobber ./*-windows-${{ matrix.arch }}.zip ./*-windows-${{ matrix.arch }}.zip.sha256
 
   # npm and Homebrew follow the release. npm publishes through trusted publishing (OIDC: the
   # package on npmjs.com trusts this repository's release.yml), so there is no npm token.
   # The brew job skips (green, with a log line) when its secret is not set.
   publish-npm:
     needs: macos-arm64
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -118,6 +181,7 @@ jobs:
 
   bump-brew:
     needs: macos-arm64
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
