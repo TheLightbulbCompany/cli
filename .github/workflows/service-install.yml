@@ -100,7 +100,7 @@ jobs:
           cargo build
           blood/iroh-shim/build.sh
           (cd blood && blood pkg fetch && blood build -o out/bloodline)
-      - name: bloodline takes over, then the older app starts the service
+      - name: The newer app's bloodline takes over, then the older app starts the service
         run: |
           set -euo pipefail
           OLD="$PWD/target/debug/lightbulb"
@@ -123,7 +123,11 @@ jobs:
           "$OLD" setup --no-model
           is "$old"
 
-          echo "--- bloodline takes over"
+          echo "--- the newer app opens: its own copy of bloodline starts the service, and no setup is run"
+          "$NEW" service start
+          one
+
+          echo "--- setup changes nothing"
           "$NEW" setup --no-model
           one
 

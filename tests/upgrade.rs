@@ -272,6 +272,49 @@ fn setup_over_lightbulb_leaves_one_of_everything_and_the_old_command_works() {
 }
 
 /// `setup --remove` of the new program over a computer only the old one set up.
+/// A newer Spark brings this program and, on a computer `lightbulb` set up, runs its `service start`
+/// and never its `setup`.
+#[test]
+fn service_start_alone_takes_over_from_lightbulb() {
+    if nothing_to_upgrade_to() {
+        return;
+    }
+    let e = Env::new();
+    let home = e.home.path();
+    agents(home);
+    person(&e, OLD, &["setup", "--no-model"]);
+    assert_eq!(e.status()["version"], env!("CARGO_PKG_VERSION"));
+    let (key, before) = (e.identity().key, settings(home));
+
+    let o = person(&e, bin_exe(), &["service", "start"]);
+    assert!(
+        out(&o).contains("Background service: running."),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    // One service, the new one; the same computer to its team; the coding tools as setup left them.
+    assert_eq!(e.status()["version"], version());
+    assert_eq!(e.identity().key, key);
+    assert_eq!(settings(home), before);
+    let old = beside(&canonical(home), "lightbulb");
+    assert_eq!(
+        out(&person(&e, old.to_str().unwrap(), &["--version"])).trim(),
+        format!("lightbulb {}", version())
+    );
+    #[cfg(target_os = "macos")] // unix only: launchd's job; Windows has a task
+    {
+        let jobs: Vec<_> = std::fs::read_dir(home.join("Library/LaunchAgents"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(jobs, ["company.thelightbulb.connect.plist"]);
+    }
+    // The older app opens after it: nothing for its copy to do.
+    person(&e, OLD, &["service", "start"]);
+    assert_eq!(e.status()["version"], version());
+}
+
 #[test]
 fn remove_takes_out_what_lightbulb_wrote() {
     if nothing_to_upgrade_to() {
