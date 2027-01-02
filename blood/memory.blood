@@ -1,0 +1,814 @@
+/// Team memory: facts a member's agents remember, as signed entries numbered per author. An entry
+/// stands on its author's signature alone; `Forget` drops another's text and keeps its id. `facts`
+/// and `search` replay what is held into current, contested and replaced values. Port of
+/// `src/memory.rs`; the SQL is copied from it. Nothing here reads the embedding model: the caller
+/// makes the vectors (`embed`) before it takes `d.state`.
+namespace bloodline
+
+pub struct Source {
+    harness: str
+    repo: Option<str> = .None
+    session: Option<str> = .None
+    on_behalf_of: Option<str> = .None
+    /// The `me` entry this `team` entry was copied from.
+    shared_from: Option<str> = .None
+}
+
+pub struct Remembered {
+    subject: str
+    fact: str
+    /// fact, decision, lesson or preference.
+    kind: str
+    /// me or team.
+    scope: str
+    when: Option<i64> = .None
+    source: Source
+    replaces: Vec<str> = []
+}
+
+pub enum MemOp { Remember(Remembered), Forget(str) }
+
+pub struct MemEntry { v: i64, id: str, author: str, seq: i64, op: MemOp, at: i64, sig: str }
+
+pub fn is_kind(s: str) -> bool { s == "fact" || s == "decision" || s == "lesson" || s == "preference" }
+pub fn is_scope(s: str) -> bool { s == "me" || s == "team" }
+
+pub fn Source.json(s: Source) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = [("harness", js(s.harness)), ("repo", jo(s.repo)), ("session", jo(s.session)), ("on_behalf_of", jo(s.on_behalf_of))]
+    if s.shared_from is .Some(f) { p.push(("shared_from", js(f))) }
+    obj(move p)
+}
+
+pub fn MemEntry.value(e: MemEntry) -> std.json.Value {
+    let op = match e.op {
+        .Remember(r) => obj([("t", js("remember")), ("subject", js(r.subject)), ("fact", js(r.fact)), ("kind", js(r.kind)), ("scope", js(r.scope)),
+            ("when", jon(r.when)), ("source", r.source.json()), ("replaces", jstrs(r.replaces))]),
+        .Forget(target) => obj([("t", js("forget")), ("target", js(target))]),
+    }
+    obj([("v", jn(e.v)), ("id", js(e.id)), ("author", js(e.author)), ("seq", jn(e.seq)), ("op", op), ("at", jn(e.at)), ("sig", js(e.sig))])
+}
+/// The text this entry's vector is made of; `None` for a `Forget`.
+pub fn MemEntry.about(e: MemEntry) -> Option<str> { if e.op is .Remember(r) { .Some("${r.subject}: ${r.fact}") } else { .None } }
+
+/// The entry `v` is; `None` when it is not one.
+pub fn mem_entry_of(v: std.json.Value) -> Option<MemEntry> {
+    let o = get(v, "op")
+    let op: MemOp = match text_of(o, "t") {
+        "forget" => .Forget(field(o, "target") ?? return .None),
+        "remember" => {
+            let s = get(o, "source")
+            for k in ["repo", "session", "on_behalf_of", "shared_from"] { if !get(s, k).is_null() && field(s, k) is .None { return .None } }
+            if !get(o, "when").is_null() && int_of(o, "when") is .None { return .None }
+            if o.get_view("replaces") is .Some(r) && !r.is_array() { return .None }
+            let replaces: Vec<str> = []
+            for x in list_of(o, "replaces") { replaces.push(x.as_str() ?? return .None) }
+            let kind = field(o, "kind") ?? return .None
+            let scope = field(o, "scope") ?? return .None
+            if !is_kind(kind) || !is_scope(scope) { return .None }
+            .Remember(Remembered {
+                subject: field(o, "subject") ?? return .None, fact: field(o, "fact") ?? return .None, kind, scope, when: int_of(o, "when"), replaces,
+                source: Source { harness: field(s, "harness") ?? return .None, repo: field(s, "repo"), session: field(s, "session"),
+                    on_behalf_of: field(s, "on_behalf_of"), shared_from: field(s, "shared_from") },
+            })
+        }
+        _ => return .None,
+    }
+    let seq = int_of(v, "seq") ?? return .None
+    if seq < 0 { return .None }
+    .Some(MemEntry { v: int_of(v, "v") ?? return .None, id: field(v, "id") ?? return .None, author: field(v, "author") ?? return .None, seq,
+        op: move op, at: int_of(v, "at") ?? return .None, sig: field(v, "sig") ?? return .None })
+}
+
+pub fn MemEntry.expected_id(e: MemEntry) -> str { std.enc.hex_str(std.crypto.sha256(unsigned(with(e.value(), "id", js(""))))) }
+
+/// The secret pattern any text of an entry matches; "" for none.
+priv fn MemOp.secret(op: MemOp) -> str fails { Failed } {
+    let .Remember(r) = op else { return "" }
+    let texts: Vec<str> = [r.subject.clone(), r.fact.clone(), r.source.harness.clone()]
+    for o in [r.source.repo.clone(), r.source.session.clone(), r.source.on_behalf_of.clone(), r.source.shared_from.clone()] {
+        if o is .Some(s) { texts.push(s.clone()) }
+    }
+    for x in texts {
+        let p = secret_in(x)?
+        if p != "" { return p }
+    }
+    ""
+}
+
+/// Signs `op` as `me`'s next entry and keeps it, with `vec`, its vector. Fails with `no_subject`,
+/// `secret:<pattern>` or `too_long`; a secret is refused, never cut out.
+pub fn Store.remember(s: Store, me: Identity, op: MemOp, vec: Option<Vec<f32>>, at: i64) -> MemEntry needs { Sqlite, Rust } fails { Failed } {
+    if op is .Remember(r) && blank(r.subject) { fail Failed { why: "no_subject" } }
+    let p = op.secret()?
+    if p != "" { fail Failed { why: "secret:$p" } }
+    s.db.tx() {
+        // Past what a peer said it holds of ours too: a restored state.db never uses a number again.
+        let seq = s.db.query("SELECT MAX(seq) AS seq FROM (SELECT seq FROM memory_heads WHERE author = ?1 UNION ALL SELECT seq FROM memory_seen WHERE author = ?1)", [t(me.key)])?.int(0, "seq")
+        if seq < 0 || seq == std.i64.MAX { fail Failed { why: "memory seq out of range" } }
+        let e = MemEntry { v: 1, id: "", author: me.key.clone(), seq: seq + 1, op: op.clone(), at, sig: "" }
+        e.id = e.expected_id()
+        e.sig = me.sign(e.value())
+        if canonical(e.value()).len() > MAX_ENTRY_BYTES { fail Failed { why: "too_long" } }
+        let _ = s.insert_entry(e, vec, at)?
+        e
+    }?
+}
+
+/// Keeps another member's `e` once it is checked; false when it was held already. One that looks
+/// like it carries a secret is held without its text, so it is not asked for again. `roster` is the
+/// team as it is now. `vec` may be `None`: the next pass of `embed_missing` makes it.
+pub fn Store.accept_memory(s: Store, roster: Roster, e: MemEntry, vec: Option<Vec<f32>>, at: i64) -> bool needs { Sqlite, Rust } fails { Failed } {
+    let v = e.value()
+    if canonical(v).len() > MAX_ENTRY_BYTES { fail Failed { why: "memory entry is too large" } }
+    if !verify(e.author, v, e.sig) || e.id != e.expected_id() { fail Failed { why: "memory entry has a bad signature" } }
+    if !roster.has(e.author) { fail Failed { why: "memory entry is from a non-member" } }
+    let p = e.op.secret()?
+    s.db.tx() {
+        if p == "" { s.insert_entry(e, vec, at)? } else {
+            s.db.run("INSERT OR IGNORE INTO memory_entries (id, author, seq, entry, received_at, tombstone, reason) VALUES (?1, ?2, ?3, NULL, ?4, 1, ?5)",
+                [t(e.id), t(e.author), .Int(e.seq), .Int(at), t("refused:$p")])? == 1
+        }
+    }?
+}
+
+/// The row of a checked entry; false when its id is held. A `Forget` drops its target's text, now or
+/// when it comes later, and every block handed out, which may quote it.
+priv fn Store.insert_entry(s: Store, e: MemEntry, vec: Option<Vec<f32>>, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    if s.db.any("SELECT 1 FROM memory_entries WHERE id = ?1", [t(e.id)])? { return false }
+    let gone = e.op is .Remember(_) && s.db.any("SELECT 1 FROM memory_tombstones WHERE target = ?1", [t(e.id)])?
+    let _ = s.db.run("INSERT INTO memory_entries (id, author, seq, entry, received_at, tombstone) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [t(e.id), t(e.author), .Int(e.seq), if gone { .Null } else { .Text(e.value().encode()) }, .Int(at), .Int(if gone { 1 } else { 0 })])?
+    match e.op {
+        .Remember(_) => if !gone && vec is .Some(v) {
+            let _ = s.db.run("INSERT OR REPLACE INTO memory_vec (id, v) VALUES (?1, ?2)", [t(e.id), .Blob(to_blob(v))])?
+        },
+        .Forget(target) => {
+            for q in ["INSERT OR IGNORE INTO memory_tombstones (target) VALUES (?1)", "DELETE FROM memory_vec WHERE id = ?1",
+                "UPDATE memory_entries SET entry = NULL, tombstone = 1 WHERE id = ?1 AND json_extract(entry, '$$.op.t') = 'remember'"] {
+                let _ = s.db.run(q, [t(target)])?
+            }
+            let _ = s.db.run("DELETE FROM memory_last", [])?
+        }
+    }
+    true
+}
+
+/// A row with no vector yet: a memory entry by id, or a turn by rowid.
+pub enum Unembedded { Entry(str), Turn(i64) }
+
+/// Up to `limit` entries, then turns, with no vector, and the text to embed. An entry that cannot be
+/// read gets an empty vector, so it is not picked again; a refused turn never gets one.
+pub fn Store.unembedded(s: Store, limit: i64) -> Vec<(Unembedded, str)> needs { Sqlite, std.sys.Stdio } fails { Failed } {
+    let out: Vec<(Unembedded, str)> = []
+    let r = s.db.query("SELECT id, entry FROM memory_entries WHERE tombstone = 0 AND entry IS NOT NULL AND json_extract(entry, '$$.op.t') = 'remember' AND id NOT IN (SELECT id FROM memory_vec) ORDER BY rowid LIMIT ?1", [.Int(limit)])?
+    for i in 0..r.len() {
+        let id = r.text(i, "id")
+        if mem_entry_of(parse_json(r.text(i, "entry")) ?? jnull()) is .Some(e) {
+            if e.about() is .Some(text) { out.push((.Entry(id), text.clone())) }
+        } else {
+            log("embed: entry $id is not readable; skipped")
+            let _ = s.db.run("INSERT OR IGNORE INTO memory_vec (id, v) VALUES (?1, X'')", [t(id)])?
+        }
+    }
+    let q = s.db.query("SELECT rowid AS n, text FROM capture_turns WHERE rowid NOT IN (SELECT turn FROM turns_vec) AND substr(text, 1, length(?1)) != ?1 ORDER BY rowid LIMIT ?2", [t(REFUSED), .Int(limit - out.len().to_i64())])?
+    for i in 0..q.len() { out.push((.Turn(q.int(i, "n")), q.text(i, "text"))) }
+    out
+}
+
+/// Keeps one vector, unless its row went while it was made.
+pub fn Store.put_vec(s: Store, row: Unembedded, v: Vec<f32>) needs { Sqlite } fails { Failed } {
+    let _ = match row {
+        .Entry(id) => s.db.run("INSERT OR REPLACE INTO memory_vec (id, v) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM memory_entries WHERE id = ?1 AND tombstone = 0 AND entry IS NOT NULL)", [t(id), .Blob(to_blob(v))])?,
+        .Turn(n) => s.db.run("INSERT OR IGNORE INTO turns_vec (turn, v) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM capture_turns WHERE rowid = ?1)", [.Int(n), .Blob(to_blob(v))])?,
+    }
+}
+
+/// Makes the vectors that are missing, up to 200, one pass at a time. The store is only held to read
+/// and to write.
+pub fn embed_missing(d: Daemon) needs { World } {
+    if d.embedding.swap(true, .AcqRel) { return }
+    defer d.embedding.store(false, .Release)
+    if !model_in(d.v.dir) { return }
+    try {
+        for row in d.state.with({ mut s => s.store.unembedded(200)? }) {
+            if d.is_stopping() { return }
+            let .Some(v) = embed(d, row.1) else { return }
+            d.state.with { mut s => s.store.put_vec(row.0, v)? }
+        }
+    } catch { Failed { why } => log("embed: $why") }
+}
+
+/// The vectors of what is current or contested.
+priv fn Store.memory_vectors(s: Store) -> Vec<(str, Vec<f32>)> needs { Sqlite } fails { Failed } {
+    let current: Set<str> = Set.new()
+    for f in s.replay_memory()? { if f.status != "replaced" { let _ = current.insert(f.id.clone()) } }
+    let r = s.db.query("SELECT id, v FROM memory_vec ORDER BY id", [])?
+    let out: Vec<(str, Vec<f32>)> = []
+    for i in 0..r.len() {
+        if current.contains(r.text(i, "id")) && from_blob(r.blob(i, "v")) is .Some(v) { out.push((r.text(i, "id"), v.clone())) }
+    }
+    out
+}
+
+/// Most of our entries a restore can lose; a peer that claims more is broken or hostile.
+const MAX_LOST: i64 = 1_000_000
+
+/// A peer holds `key`'s entries up to `seq`: ours are numbered past it from now on. False, and
+/// nothing kept, for a number no peer can hold.
+pub fn Store.saw_memory(s: Store, key: str, seq: i64) -> bool needs { Sqlite } fails { Failed } {
+    let ours = s.db.query("SELECT MAX(seq) AS seq FROM memory_entries WHERE author = ?1", [t(key)])?.int(0, "seq")
+    if seq < 0 || seq >= std.i64.MAX / 2 || seq - MAX_LOST > ours { return false }
+    let _ = s.db.run("INSERT INTO memory_seen (author, seq) VALUES (?1, ?2) ON CONFLICT(author) DO UPDATE SET seq = MAX(seq, excluded.seq)", [t(key), .Int(seq)])?
+    true
+}
+
+/// Each author's highest number held, by author.
+pub fn Store.memory_heads(s: Store) -> Vec<(str, i64)> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT author, seq FROM memory_heads ORDER BY author", [])?
+    [(r.text(i, "author"), r.int(i, "seq")) for i in 0..r.len()]
+}
+
+priv fn read_entries(r: Rows) -> Vec<MemEntry> fails { Failed } {
+    let out: Vec<MemEntry> = []
+    for x in r.column_of("entry") { out.push(mem_entry_of(parse_json(x) ?? jnull()) ?? fail Failed { why: "a memory entry is unreadable" }) }
+    out
+}
+
+/// Up to `limit` of `author`'s entries after number `after`, in order. Forgotten ones are left out,
+/// and so is what was written for a team since left.
+pub fn Store.memory_since(s: Store, author: str, after: i64, limit: i64) -> Vec<MemEntry> needs { Sqlite } fails { Failed } {
+    read_entries(s.db.query("SELECT entry FROM memory_entries WHERE author = ?1 AND seq > ?2 AND entry IS NOT NULL AND left_team IS NULL ORDER BY seq LIMIT ?3", [t(author), .Int(after), .Int(limit)])?)?
+}
+
+/// Every entry that still has its text.
+pub fn Store.memory_entries(s: Store) -> Vec<MemEntry> needs { Sqlite } fails { Failed } {
+    read_entries(s.db.query("SELECT entry FROM memory_entries WHERE entry IS NOT NULL ORDER BY received_at, id", [])?)?
+}
+
+/// The entry whose id is `id`, or the only one that starts with it: six digits or more.
+pub fn Store.memory_entry(s: Store, id: str) -> Option<MemEntry> needs { Sqlite } fails { Failed } {
+    if id.len() < 6 { return .None }
+    for i in 0..id.len() { if !std.text.is_ascii_hexdigit(id.byte(i)) { return .None } }
+    let e = read_entries(s.db.query("SELECT entry FROM memory_entries WHERE id LIKE ?1 || '%' AND entry IS NOT NULL LIMIT 2", [t(id.lower())])?)?
+    if e.len() == 1 { .Some(e[0].clone()) } else { .None }
+}
+
+pub struct Past { id: str, value: str, when: i64 }
+
+/// What an entry says, and where it stands: current, contested (two current values for one thing) or
+/// replaced.
+pub struct Fact {
+    id: str
+    subject: str
+    value: str
+    kind: str
+    scope: str
+    author: str
+    on_behalf_of: Option<str> = .None
+    when: i64
+    status: str = "current"
+    /// What this replaced, oldest first.
+    history: Vec<Past> = []
+    repo: Option<str> = .None
+    replaces: Vec<str> = []
+}
+
+/// The person it is from: whom the signer wrote for, else the signer.
+priv fn Fact.person(f: Fact) -> str { f.on_behalf_of.clone() ?? f.author.clone() }
+priv fn Fact.thing(f: Fact) -> str { "${f.scope}:${trimmed(f.subject).lower()}" }
+
+priv fn root_of(mut group: Vec<u64>, at: u64) -> u64 {
+    let i = at
+    while group[i] != i {
+        group[i] = group[group[i]]
+        i = group[i]
+    }
+    i
+}
+
+/// Every `remember` held with its text, oldest first, and its status.
+pub fn Store.replay_memory(s: Store) -> Vec<Fact> needs { Sqlite } fails { Failed } {
+    let all: Vec<Fact> = []
+    for e in read_entries(s.db.query("SELECT entry FROM memory_entries WHERE tombstone = 0 AND entry IS NOT NULL", [])?)? {
+        if e.op is .Remember(r) {
+            all.push(Fact { id: e.id.clone(), subject: r.subject.clone(), value: r.fact.clone(), kind: r.kind.clone(), scope: r.scope.clone(), author: e.author.clone(),
+                on_behalf_of: r.source.on_behalf_of.clone(), when: r.when ?? e.at, repo: r.source.repo.clone(), replaces: r.replaces.clone() })
+        }
+    }
+    all.sort_by { a, b => if a.when != b.when { a.when.cmp(b.when) } else { a.id.cmp(b.id) } }
+    let replaced: Set<str> = Set.new()
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..all.len() {
+        by_id.insert(all[i].id.clone(), i)
+        for x in all[i].replaces { let _ = replaced.insert(x.clone()) }
+    }
+    // Values that share a scope and subject, or a target they replaced, are one thing.
+    let group = [i for i in 0..all.len()]
+    let by_key: Map<str, u64> = Map.new()
+    for i in 0..all.len() {
+        if replaced.contains(all[i].id) { all[i].status = "replaced"; continue }
+        let keys: Vec<str> = ["s:${all[i].thing()}"]
+        for x in all[i].replaces { keys.push("t:$x") }
+        for k in keys {
+            let j = by_key.lookup(k) ?? i
+            by_key.insert(k.clone(), j)
+            let a = root_of(mut group, i)
+            group[a] = root_of(mut group, j)
+        }
+    }
+    // The first value of each group; a second, different one makes the whole group contested.
+    let first: Map<u64, u64> = Map.new()
+    let split: Set<u64> = Set.new()
+    for i in 0..all.len() {
+        if all[i].status == "replaced" { continue }
+        let r = root_of(mut group, i)
+        if first.lookup(r) is .Some(j) { if all[j].value != all[i].value { let _ = split.insert(r) } } else { first.insert(r, i) }
+    }
+    for i in 0..all.len() {
+        if all[i].status != "replaced" && split.contains(root_of(mut group, i)) { all[i].status = "contested" }
+    }
+    // Everything it replaced, and what that replaced; `all` is oldest first, so the places are too.
+    for i in 0..all.len() {
+        let seen: Vec<u64> = []
+        let queue = all[i].replaces.clone()
+        let at: u64 = 0
+        while at < queue.len() {
+            if by_id.lookup(queue[at]) is .Some(j) && !seen.contains(j) {
+                seen.push(j)
+                for x in all[j].replaces { queue.push(x.clone()) }
+            }
+            at += 1
+        }
+        seen.sort()
+        all[i].history = [Past { id: all[j].id.clone(), value: all[j].value.clone(), when: all[j].when } for j in seen]
+    }
+    all
+}
+
+/// The current and contested values, newest first; only `scope`'s and `repo`'s when given.
+pub fn Store.facts(s: Store, scope: Option<str>, repo: Option<str>) -> Vec<Fact> needs { Sqlite } fails { Failed } {
+    let want = scope ?? ""
+    let out: Vec<Fact> = []
+    for f in s.replay_memory()? { if f.status != "replaced" && (want == "" || want == f.scope) && in_repo(f.repo.clone(), repo) { out.push(f.clone()) } }
+    out.reverse()
+    out
+}
+
+priv fn in_repo(have: Option<str>, want: Option<str>) -> bool {
+    let .Some(w) = want else { return true }
+    let .Some(h) = have else { return false }
+    same_repo(h, w)
+}
+/// Whether two repo keys are one repo, whatever their case. When one is a bare name, only the names
+/// are compared.
+priv fn same_repo(a: str, b: str) -> bool {
+    let x = a.lower()
+    let y = b.lower()
+    x == y || ((!x.contains("/") || !y.contains("/")) && x.split("/")[x.split("/").len() - 1] == y.split("/")[y.split("/").len() - 1])
+}
+
+/// The fact of entry `id`, whatever its status.
+pub fn Store.fact(s: Store, id: str) -> Option<Fact> needs { Sqlite } fails { Failed } { s.replay_memory()?.find { f => f.id == id } }
+
+// Words of a question.
+
+const STOPWORDS: [str; 37] = ["how", "do", "does", "we", "i", "you", "the", "a", "an", "of", "to", "in", "on", "is", "are", "was", "were", "be", "it", "that", "this",
+    "what", "when", "where", "which", "who", "why", "before", "after", "with", "for", "and", "or", "not", "our", "my", "your"]
+
+priv fn is_stopword(w: str) -> bool {
+    for x in STOPWORDS { if x == w { return true } }
+    false
+}
+
+/// `s` at every Unicode space; `str.split_whitespace` knows only ASCII's.
+pub fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for (i, c) in s.char_indices() {
+        if std.text.is_whitespace(c) {
+            if i > from { out.push(s[from..i].clone()) }
+            from = i + std.text.from_scalar(c).len()
+        }
+    }
+    if s.len() > from { out.push(s[from..].clone()) }
+    out
+}
+priv fn trim_right(s: str) -> str {
+    let end: u64 = 0
+    for (i, c) in s.char_indices() { if !std.text.is_whitespace(c) { end = i + std.text.from_scalar(c).len() } }
+    s[..end].clone()
+}
+priv fn blank(s: str) -> bool { words_of(s).is_empty() }
+/// `s` without the spaces around it.
+priv fn trimmed(s: str) -> str {
+    let w = words_of(s)
+    if w.is_empty() { return "" }
+    let a = s.find(w[0]) catch { NotFound { .. } => 0 }
+    let last = w[w.len() - 1]
+    let b = s.rfind(last) catch { NotFound { .. } => 0 }
+    s[a..b + last.len()].clone()
+}
+
+/// `query` as an FTS5 match: each word quoted, so FTS5's own signs are text; a stopword counts only
+/// when there is nothing else. `None` when there is no word.
+priv fn fts_query(query: str) -> Option<str> {
+    let words = [w.replace("\"", "") for w in words_of(query)]
+    words.retain { w => w != "" }
+    if words.is_empty() { return .None }
+    let q = ["\"$w\"${if char_count(w) >= 3 { "*" } else { "" }}" for w in words if !is_stopword(w.lower())]
+    .Some(if q.is_empty() { "\"${std.text.join(words, " ")}\"" } else { std.text.join(q, " OR ") })
+}
+
+/// The least cosine at which a vector counts. ponytail: one number for the one model.
+const COSINE_FLOOR: f32 = 0.25
+
+/// `ids` in keyword order, joined with the order of `vecs` by how near they are to the question.
+priv fn fuse(ids: Vec<str>, question: Vec<f32>, vecs: Vec<(str, Vec<f32>)>, limit: u64) -> Vec<str> {
+    let near = [(cosine(question, v.1), v.0.clone()) for v in vecs]
+    near.retain { n => n.0 >= COSINE_FLOOR }
+    near.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    near.truncate(50)
+    rank_together(ids, [n.1.clone() for n in near], limit)
+}
+
+/// Reciprocal rank fusion (k = 60) of two lists, best first; ties by id.
+priv fn rank_together(a: Vec<str>, b: Vec<str>, limit: u64) -> Vec<str> {
+    let score: Map<str, f64> = Map.new()
+    for one in [a.clone(), b.clone()] {
+        for i in 0..one.len() { score.insert(one[i].clone(), (score.lookup(one[i]) ?? 0.0) + 1.0 / (61.0 + i.to_f64())) }
+    }
+    let all = score.into_entries()
+    all.sort_by { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { x.0.cmp(y.0) } }
+    all.truncate(limit)
+    [x.0.clone() for x in all]
+}
+
+/// The best `limit` matches for `query`, with `question`, its vector, when there is a model. A
+/// replaced one says so.
+pub fn Store.search(s: Store, query: str, question: Option<Vec<f32>>, limit: u64) -> Vec<Fact> needs { Sqlite } fails { Failed } {
+    let .Some(q) = fts_query(query) else { return [] }
+    let ids = s.db.query("SELECT m.id AS id FROM memory_fts JOIN memory_entries m ON m.rowid = memory_fts.rowid WHERE memory_fts MATCH ?1 ORDER BY bm25(memory_fts) LIMIT ?2", [t(q), .Int(limit.to_i64())])?.column_of("id")
+    if question is .Some(v) { ids = fuse(ids, v, s.memory_vectors()?, limit) }
+    let all: Map<str, Fact> = Map.new()
+    for f in s.replay_memory()? { all.insert(f.id.clone(), f.clone()) }
+    let out: Vec<Fact> = []
+    for id in ids { if all.lookup(id) is .Some(f) { out.push(f.clone()) } }
+    out
+}
+
+/// A turn that matched a question: the part of it that holds the most of the question's words.
+pub struct TurnHit { session: str, seq: i64, role: str, at: i64, excerpt: str }
+
+pub fn TurnHit.json(h: TurnHit) -> std.json.Value {
+    obj([("session", js(h.session)), ("seq", jn(h.seq)), ("role", js(h.role)), ("at", jn(h.at)), ("excerpt", js(h.excerpt))])
+}
+
+const EXCERPT_MAX: u64 = 800
+const TURN_OK: str = "substr(t.text, 1, length(?1)) != ?1 AND (?2 IS NULL OR s.repo = ?2 COLLATE NOCASE)"
+
+/// A turn's id to rank by: the newer sorts first where the ranks tie.
+priv fn turn_rank(rowid: i64) -> str {
+    let n = "${std.i64.MAX - rowid}"
+    "${std.text.repeat("0", 20 - n.len())}$n"
+}
+
+/// The best `limit` of this computer's turns for `query`, only those of `repo`'s sessions when given.
+/// A refused turn is never one.
+pub fn Store.search_turns(s: Store, query: str, question: Option<Vec<f32>>, repo: Option<str>, limit: u64) -> Vec<TurnHit> needs { Sqlite } fails { Failed } {
+    let .Some(q) = fts_query(query) else { return [] }
+    let r = s.db.query("SELECT t.rowid AS n FROM turns_fts JOIN capture_turns t ON t.rowid = turns_fts.rowid JOIN capture_sessions s ON s.id = t.session_id WHERE turns_fts MATCH ?3 AND $TURN_OK ORDER BY bm25(turns_fts), t.rowid DESC LIMIT ?4", [t(REFUSED), opt_text(repo), t(q), .Int(limit.to_i64())])?
+    let ids = [turn_rank(r.int(i, "n")) for i in 0..r.len()]
+    if question is .Some(v) {
+        let k = s.db.query("SELECT v.turn AS n, v.v AS v FROM turns_vec v JOIN capture_turns t ON t.rowid = v.turn JOIN capture_sessions s ON s.id = t.session_id WHERE $TURN_OK", [t(REFUSED), opt_text(repo)])?
+        let vecs: Vec<(str, Vec<f32>)> = []
+        for i in 0..k.len() { if from_blob(k.blob(i, "v")) is .Some(x) { vecs.push((turn_rank(k.int(i, "n")), x.clone())) } }
+        ids = fuse(ids, v, vecs, limit)
+    }
+    let out: Vec<TurnHit> = []
+    for id in ids {
+        let n = std.i64.MAX - (std.text.parse_i64(id) ?? std.i64.MAX)
+        let h = s.db.query("SELECT session_id, seq, role, text, at FROM capture_turns WHERE rowid = ?1", [.Int(n)])?
+        if h.len() == 0 { continue }
+        out.push(TurnHit { session: h.text(0, "session_id"), seq: h.int(0, "seq"), role: h.text(0, "role"), at: h.int(0, "at"), excerpt: excerpt(h.text(0, "text"), query, EXCERPT_MAX) })
+    }
+    out
+}
+
+/// A word without the signs around it, in lower case.
+priv fn bare_word(w: str) -> str {
+    let a: u64 = w.len()
+    let b: u64 = 0
+    for (i, c) in w.char_indices() {
+        if std.text.is_alphanumeric(c) {
+            if a > i { a = i }
+            b = i + std.text.from_scalar(c).len()
+        }
+    }
+    if b <= a { "" } else { w[a..b].lower() }
+}
+
+/// The `max` characters of `text`, each run of spaces one, that hold the most of `query`'s words: the
+/// earliest such part. "…" marks one that starts inside the turn.
+pub fn excerpt(text: str, query: str, max: u64) -> str {
+    let words = words_of(text)
+    let terms: Vec<str> = []
+    // ponytail: the first 64 different words count; a question has far fewer.
+    for w in words_of(query) {
+        let b = bare_word(w)
+        if char_count(b) >= 3 && !is_stopword(b) && !terms.contains(b) && terms.len() < 64 { terms.push(b) }
+    }
+    let lens = [char_count(w) + 1 for w in words]
+    let hits: Vec<Vec<u64>> = []
+    for w in words {
+        let b = bare_word(w)
+        hits.push([i for i in 0..terms.len() if b.starts_with(terms[i])])
+    }
+    // The part `start..end` grows while it fits (one character is kept for the "…"), then loses its
+    // first word, with a count of how often each word of the question is in it.
+    let count: Vec<u64> = Vec.filled(64, 0)
+    let distinct: u64 = 0
+    let best: u64 = 0
+    let most: u64 = 0
+    let end: u64 = 0
+    let long: u64 = 0
+    for start in 0..words.len() {
+        if end < start {
+            end = start
+            long = 0
+        }
+        while end < words.len() && long + lens[end] <= max {
+            for i in hits[end] {
+                if count[i] == 0 { distinct += 1 }
+                count[i] += 1
+            }
+            long += lens[end]
+            end += 1
+        }
+        if distinct > most {
+            best = start
+            most = distinct
+        }
+        if end > start {
+            for i in hits[start] {
+                count[i] -= 1
+                if count[i] == 0 { distinct -= 1 }
+            }
+            long -= lens[start]
+        }
+    }
+    take_chars("${if best > 0 { "…" } else { "" }}${std.text.join([w.clone() for w in words[best..]], " ")}", max)
+}
+
+// What an agent reads.
+
+const RECALL_RESULTS: u64 = 100
+const RECALL_TOKENS: u64 = 8_000
+
+priv fn ymd(secs: i64) -> str { utc(secs)[..10].clone() }
+priv fn tokens_in(s: str) -> u64 { (char_count(s) + 3) / 4 }
+
+/// Keeps the best facts, then turns, that fit in `RECALL_RESULTS` and `RECALL_TOKENS`; the first that
+/// does not fit ends the page.
+pub fn trim_evidence(mut facts: Vec<Fact>, mut turns: Vec<TurnHit>) {
+    let sizes: Vec<u64> = []
+    for f in facts {
+        let was = if f.history.is_empty() { "" } else { " (was ${f.history[f.history.len() - 1].value}, ${ymd(f.history[f.history.len() - 1].when)})" }
+        sizes.push(tokens_in("${f.subject}: ${f.value}$was"))
+    }
+    for h in turns { sizes.push(tokens_in("${h.role}: ${h.excerpt}")) }
+    let kept: u64 = 0
+    let used: u64 = 0
+    while kept < RECALL_RESULTS && kept < sizes.len() && used + sizes[kept] <= RECALL_TOKENS {
+        used += sizes[kept]
+        kept += 1
+    }
+    let f = if kept < facts.len() { kept } else { facts.len() }
+    facts.truncate(f)
+    turns.truncate(kept - f)
+}
+
+/// What a session is handed at its start; "" when there is no page.
+pub fn memory_block(page: str) -> str {
+    if page == "" { return "" }
+    "Memory (team and yours):\n$page\nCall `recall` when a task needs something a teammate may know; call `remember` when you finish a task or are told to remember. Personal unless the person says to share."
+}
+
+pub const START_LINES_PER_SUBJECT: u64 = 3
+
+/// The page an agent reads: whole lines within `budget` characters, at most `per_subject` of one
+/// subject. `Contested:` is only for two people who hold different values, each one's newest;
+/// everything else is a dated line under `Current:` or `Lessons:`, then `Turns:`. `names` maps a
+/// member's key to the name shown.
+pub fn Store.memory_page(s: Store, facts: Vec<Fact>, turns: Vec<TurnHit>, names: Map<str, str>, budget: u64, per_subject: u64) -> str needs { Sqlite } fails { Failed } {
+    // Each contested thing: the people who hold a value of it, and the place of each one's newest.
+    let newest: Map<str, Map<str, u64>> = Map.new()
+    for i in 0..facts.len() {
+        let f = facts[i]
+        if f.status != "contested" { continue }
+        let people = newest.lookup(f.thing()) ?? Map.new()
+        let old = people.lookup(f.person()) ?? i
+        people.insert(f.person(), if f.when > facts[old].when { i } else { old })
+        newest.insert(f.thing(), people)
+    }
+    let contested: Vec<(str, str)> = []
+    let current: Vec<str> = []
+    let lessons: Vec<str> = []
+    let lines_of: Map<str, u64> = Map.new()
+    for i in 0..facts.len() {
+        let f = facts[i]
+        if f.status == "replaced" { continue }
+        let k = f.thing()
+        let versus = f.status == "contested" && (if newest.lookup(k) is .Some(p) { p.len() > 1 && p.lookup(f.person()) == .Some(i) } else { false })
+        let at: Option<u64> = if versus { contested.find_index({ c => c.0 == k }) } else { .None }
+        if at is .None {
+            let n = lines_of.lookup(k) ?? 0
+            if n >= per_subject { continue }
+            lines_of.insert(k.clone(), n + 1)
+        }
+        if versus {
+            let by = "${f.value} (${name_in(names, f.person())}, ${ymd(f.when)})"
+            if at is .Some(c) { contested[c].1.push(" vs $by") } else { contested.push((k, "${f.subject}: $by")) }
+            continue
+        }
+        let was = ""
+        if !f.history.is_empty() {
+            let p = f.history[f.history.len() - 1]
+            let r = s.db.query("SELECT author FROM memory_entries WHERE id = ?1", [t(p.id)])?
+            was = "; was ${p.value}, ${if r.len() > 0 { name_in(names, r.text(0, "author")) } else { "?" }}, ${ymd(p.when)}"
+        }
+        let line = "${f.subject}: ${f.value} (${name_in(names, f.author)}, ${ymd(f.when)}$was)"
+        if f.kind == "lesson" { lessons.push(line) } else { current.push(line) }
+    }
+    let out = ""
+    let used: u64 = 0
+    let sections: Vec<(str, Vec<str>)> = [("Contested:", [c.1.clone() for c in contested]), ("Current:", current), ("Lessons:", lessons),
+        ("Turns:", ["${h.role}, ${ymd(h.at)}: ${h.excerpt}" for h in turns])]
+    for sec in sections {
+        let headed = false
+        for l in sec.1 {
+            // One that does not fit is left out and the next is tried.
+            let add = if headed { "$l\n" } else { "${sec.0}\n$l\n" }
+            let n = char_count(add)
+            if n > budget || used > budget - n { continue }
+            out.push(add)
+            used += n
+            headed = true
+        }
+    }
+    trim_right(out)
+}
+
+/// The name of member `key`, or the start of the key.
+pub fn name_in(names: Map<str, str>, key: str) -> str { names.lookup(key) ?? take_chars(key, 12) }
+
+// `tests/memory_store.rs` calls the Rust library, so its cases are here again.
+
+priv fn test_rem(subject: str, fact: str, replaces: Vec<str>) -> MemOp {
+    .Remember(Remembered { subject: subject.clone(), fact: fact.clone(), kind: "fact", scope: "team", source: Source { harness: "test" }, replaces: replaces.clone() })
+}
+/// A store of `who`'s team, with `more` in it.
+priv fn test_team(who: Identity, more: Vec<Identity>) -> (Store, Roster) needs { Sqlite, Rust } fails { Failed } {
+    let s = Store.open(":memory:")?
+    let g = signed_entry(who, [], "admit", obj([("member", js(who.key)), ("name", js("Ann")), ("computer", js("mac")), ("role", js("founder")), ("ticket_id", js("")), ("team_name", js("T"))]), 1)
+    let log: Vec<Entry> = [g.clone()]
+    for m in more { log.push(signed_entry(who, [g.hash()], "admit", test_person(m.key, "b"), 2)) }
+    for e in log { let _ = s.accept(e, 10)? }
+    (s, replay(log))
+}
+
+test "entries are numbered, checked and refused" {
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        provide { Sqlite } {
+            let (s, r) = test_team(a, [])?
+            let e1 = s.remember(a, test_rem("db", "postgres 16", []), .None, 5)?
+            let e2 = s.remember(a, test_rem("ci", "github actions", []), .None, 6)?
+            assert e1.seq == 1 && e2.seq == 2 && s.memory_heads()? == [(a.key.clone(), 2)]
+            let (s2, r2) = test_team(a, [])?
+            assert s2.accept_memory(r2, e1, .None, 7)? && !s2.accept_memory(r2, e1, .None, 7)?
+            let bad = e2.clone()
+            bad.op = test_rem("ci", "jenkins", [])
+            assert (try s2.accept_memory(r2, bad, .None, 7)).is_err() && s2.accept_memory(r2, e2, .None, 7)?
+            let since = s2.memory_since(a.key, 1, 10)?
+            assert since.len() == 1 && since[0].value().encode() == e2.value().encode()
+            let (s3, _r3) = test_team(b, [])?
+            let other = s3.remember(b, test_rem("x", "y", []), .None, 5)?
+            assert (try s2.accept_memory(r2, other, .None, 7)).is_err()
+            // A peer's claim of how far it holds ours counts only when it can be true.
+            assert !s.saw_memory(a.key, std.i64.MAX)? && !s.saw_memory(a.key, 10_000_002)? && s.remember(a, test_rem("n", "x", []), .None, 7)?.seq == 3
+            assert s.saw_memory(a.key, 7)? && s.remember(a, test_rem("n2", "x", []), .None, 8)?.seq == 8
+            for c in [("deploy", "-----BEGIN RSA PRIVATE KEY-----", "secret:private_key"), ("AKIAABCDEFGHIJKLMNOP", "x", "secret:aws_key"), (" \u{3000}", "x", "no_subject"), ("big", std.text.repeat("x", 16_384), "too_long")] {
+                let got = try s.remember(a, test_rem(c.0, c.1, []), .None, 9)
+                assert got is .Err(f) && f.why == c.2
+            }
+            let _ = r
+            // One that carries a secret is held without its text.
+            let (s4, r4) = test_team(a, [b.clone()])?
+            let sly = MemEntry { v: 1, id: "", author: b.key.clone(), seq: 1, op: test_rem("k", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", []), at: 1, sig: "" }
+            sly.id = sly.expected_id()
+            sly.sig = b.sign(sly.value())
+            assert s4.accept_memory(r4, sly, .None, 3)? && s4.memory_entries()?.is_empty() && s4.memory_heads()? == [(b.key.clone(), 1)]
+            assert s4.db.any("SELECT 1 FROM memory_entries WHERE reason = 'refused:vendor_key' AND tombstone = 1", [])?
+        }
+    }
+}
+
+test "a forget wins whoever makes it and whenever it comes" {
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        provide { Sqlite } {
+            let (s, r) = test_team(a, [b.clone()])?
+            let v: Vec<f32> = Vec.filled(DIM, 0.5)
+            let x = s.remember(a, test_rem("db", "postgres", []), .Some(v.clone()), 1)?
+            assert s.db.any("SELECT 1 FROM memory_vec", [])? && s.search("postgres", .None, 5)?.len() == 1
+            s.set_memory_last("k", "quotes postgres", 1)?
+            let (sb, _rb) = test_team(b, [])?
+            let fb = sb.remember(b, .Forget(x.id.clone()), .None, 2)?
+            let ff = sb.remember(b, .Forget(fb.id.clone()), .None, 3)?
+            assert s.accept_memory(r, fb, .None, 3)? && s.accept_memory(r, ff, .None, 3)?
+            assert s.facts(.None, .None)?.is_empty() && !s.db.any("SELECT 1 FROM memory_vec", [])? && s.memory_last(.None)? is .None
+            assert s.search("postgres", .None, 5)?.is_empty() && s.memory_since(b.key, 0, 10)?.len() == 2
+            let (s2, r2) = test_team(a, [b.clone()])?
+            assert s2.accept_memory(r2, fb, .None, 3)? && s2.accept_memory(r2, x, .Some(v.clone()), 3)? && s2.facts(.None, .None)?.is_empty()
+            assert !s2.db.any("SELECT 1 FROM memory_vec", [])? && s2.memory_since(a.key, 0, 10)?.is_empty()
+        }
+    }
+}
+
+test "values replace and contest each other" {
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        provide { Sqlite } {
+            let (s, r) = test_team(a, [b.clone()])?
+            let e1 = s.remember(a, test_rem("db", "mysql", []), .None, 1)?
+            let e2 = s.remember(a, test_rem("db", "postgres 15", [e1.id.clone()]), .None, 2)?
+            let e3 = s.remember(a, test_rem("DB ", "postgres 16", [e2.id.clone()]), .None, 3)?
+            let f = s.facts(.None, .None)?
+            assert f.len() == 1 && f[0].id == e3.id && f[0].status == "current" && [h.value.clone() for h in f[0].history] == ["mysql", "postgres 15"]
+            // Another author replaces the same one, under another subject.
+            let (sb, _rb) = test_team(b, [])?
+            let eb = sb.remember(b, test_rem("storage", "sqlite", [e2.id.clone()]), .None, 4)?
+            assert s.accept_memory(r, eb, .None, 5)?
+            let g = s.facts(.None, .None)?
+            assert g.len() == 2 && g.all({ x => x.status == "contested" })
+            let old = test_rem("app db", "x", [])
+            if old is .Remember(o) {
+                let c = o.clone()
+                c.source.repo = .Some("app")
+                c.source.on_behalf_of = .Some("user_ann")
+                old = .Remember(c)
+            }
+            let _ = s.remember(a, old, .None, 6)?
+            let mine = s.facts(.None, .Some("Acme/App"))?
+            assert mine.len() == 1 && mine[0].on_behalf_of == .Some("user_ann") && s.facts(.None, .Some("acme/api"))?.is_empty() && s.facts(.Some("me"), .None)?.is_empty()
+        }
+    }
+}
+
+test "a question finds what it asks for" {
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        provide { Sqlite } {
+            let (s, _r) = test_team(a, [])?
+            let _ = s.remember(a, test_rem("test runner", "Run the suite with cargo test --workspace before pushing", []), .None, 1)?
+            let _ = s.remember(a, test_rem("deploy", "fridays only", []), .None, 2)?
+            for q in ["How do we run tests before pushing?", "tests", "cargo test", "run the suite", "cargo\" OR \"x*"] {
+                let hits = s.search(q, .None, 5)?
+                assert hits.len() == 1 && hits[0].subject == "test runner"
+            }
+            for q in ["* NEAR( OR", "\"", "", "kubernetes", "how is it"] { assert s.search(q, .None, 5)?.is_empty() }
+            assert s.search("deploys", .None, 5)?[0].subject == "deploy"
+            let _ = s.remember(a, test_rem("motto", "what we do is ship", []), .None, 3)?
+            let _ = s.remember(a, test_rem("ci", "we use what works", []), .None, 4)?
+            let hits = s.search("what we", .None, 5)?
+            assert hits.len() == 1 && hits[0].subject == "motto"
+        }
+        assert rank_together(["a", "b"], ["b", "c"], 9) == ["b", "a", "c"] && rank_together(["z"], ["y"], 9) == ["y", "z"]
+        assert excerpt("one two  three deploy\nfour", "Deploy?", 12) == "…deploy four" && excerpt(" a  b ", "z", 9) == "a b"
+    }
+}
+
+priv fn test_fact(author: str, person: Option<str>, value: str, days: i64) -> Fact {
+    Fact { id: value.clone(), subject: "launch date", value: value.clone(), kind: "fact", scope: "team", author: author.clone(), on_behalf_of: person.clone(), when: 1_700_000_000 + days * 86_400, status: "contested" }
+}
+
+test "the page sets two people's values side by side, newest of each" {
+    provide { Sqlite } {
+        let s = Store.open(":memory:")?
+        let names: Map<str, str> = Map.new()
+        let all = [test_fact("ann", .None, "${i + 1} March", i.to_i64()) for i in 0..5]
+        assert s.memory_page([all[0].clone(), all[1].clone()], [], names, 10_000, 99)? == "Current:\nlaunch date: 1 March (ann, 2023-11-14)\nlaunch date: 2 March (ann, 2023-11-15)"
+        all.push(test_fact("bo", .None, "10 March", 2))
+        assert s.memory_page(all, [], names, 10_000, 99)? == "Contested:\nlaunch date: 5 March (ann, 2023-11-18) vs 10 March (bo, 2023-11-16)\nCurrent:\nlaunch date: 1 March (ann, 2023-11-14)\nlaunch date: 2 March (ann, 2023-11-15)\nlaunch date: 3 March (ann, 2023-11-16)\nlaunch date: 4 March (ann, 2023-11-17)"
+        // An agent that signs for many: the person is whom it wrote for.
+        let two: Vec<Fact> = [test_fact("workspace", .Some("ann"), "3 March", 0), test_fact("workspace", .Some("bo"), "10 March", 1)]
+        assert s.memory_page(two, [], names, 10_000, 99)?.starts_with("Contested:\nlaunch date: 3 March (ann, 2023-11-14) vs 10 March (bo, 2023-11-15)")
+        // What does not fit is left out; what comes after it is not.
+        let long = Fact { status: "current", value: std.text.repeat("y", 300), ..test_fact("a", .None, "l", 0) }
+        let lesson = Fact { status: "current", kind: "lesson", ..test_fact("a", .None, "twice", 0) }
+        assert s.memory_page([long, lesson], [], names, 200, 99)? == "Lessons:\nlaunch date: twice (a, 2023-11-14)"
+    }
+}

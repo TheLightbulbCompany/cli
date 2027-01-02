@@ -10,7 +10,14 @@ use std::io::{BufRead, BufReader, Lines, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const EXE: &str = env!("CARGO_BIN_EXE_lightbulb");
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 const NOTE: &str = "unread message(s) for this session; they arrive at your next step.";
 
 struct Net {
@@ -33,7 +40,7 @@ impl Net {
         let dir = tempfile::tempdir().unwrap();
         let claude = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
-        let daemon = Command::new(EXE)
+        let daemon = Command::new(bin_exe())
             .arg("daemon")
             .env("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "1")
             .env(paths::HOME_ENV, dir.path())
@@ -99,7 +106,7 @@ impl Net {
 
     /// `mcp`, with `--server-name` when `name` is given.
     fn mcp_named(&self, as_: &os::Process, name: Option<&str>) -> Mcp {
-        let mut child = Command::new(EXE)
+        let mut child = Command::new(bin_exe())
             .arg("mcp")
             .args(name.map(|n| ["--server-name", n]).into_iter().flatten())
             .env(paths::HOME_ENV, self.dir.path())
@@ -127,7 +134,7 @@ impl Net {
         );
         assert_eq!(
             init["result"]["serverInfo"]["name"],
-            name.unwrap_or("lightbulb"),
+            name.unwrap_or(&named("lightbulb")),
             "{init}"
         );
         m.write(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
@@ -251,11 +258,11 @@ impl Drop for Other {
 /// fd this process holds until it execs, and exec of a file open for writing fails (ETXTBSY).
 fn copy_exe(to: &std::path::Path) {
     if cfg!(windows) {
-        std::fs::copy(EXE, to).unwrap();
+        std::fs::copy(bin_exe(), to).unwrap();
         return;
     }
     assert!(Command::new("cp")
-        .arg(EXE)
+        .arg(bin_exe())
         .arg(to)
         .status()
         .unwrap()
@@ -849,10 +856,11 @@ fn a_tool_call_after_a_delivery_marks_it_read() {
 // ---- across members ---------------------------------------------------------------------
 
 mod common;
+use common::named;
 
 /// The MCP server on `e`'s daemon, run as the agent process `as_`.
 fn mcp_on(e: &common::Env, as_: &os::Process) -> Mcp {
-    let mut c = e.base_cmd(Command::new(EXE));
+    let mut c = e.base_cmd(Command::new(bin_exe()));
     c.arg("mcp").env(
         "LIGHTBULB_CONNECT_HOOK_CALLER",
         format!("{}:{}", as_.pid, as_.birth_micros),
@@ -1198,7 +1206,7 @@ fn check_inbox_defangs_a_teammate_name_and_verifies_this_computer() {
 const SPEC: &str = include_str!("../src/mcp/tools.json");
 
 fn spec() -> Vec<Value> {
-    serde_json::from_str(SPEC).unwrap()
+    serde_json::from_str(&named(SPEC)).unwrap()
 }
 
 fn names(tools: &[Value]) -> Vec<String> {
@@ -1240,14 +1248,14 @@ fn tools_list_matches_tools_json() {
 fn tools_json_flag_prints_the_spec() {
     // Printed before anything else runs: no daemon, no state read.
     let dir = tempfile::tempdir().unwrap();
-    let o = Command::new(EXE)
+    let o = Command::new(bin_exe())
         .args(["mcp", "--tools-json"])
         .env(paths::HOME_ENV, dir.path().join("none"))
         .output()
         .unwrap();
     assert!(!dir.path().join("none").exists());
     assert!(o.status.success());
-    assert_eq!(o.stdout, SPEC.as_bytes());
+    assert_eq!(o.stdout, named(SPEC).as_bytes());
 }
 
 #[test]

@@ -1,0 +1,384 @@
+/// `mcp`: the stdio MCP server an agent runs. Its tools message the other coding sessions through the
+/// service, like the hook. Each call first finds which session it comes from; the model never names
+/// its own. Port of `src/mcp.rs` and of the part of the `rmcp` crate it uses: JSON-RPC, a line each.
+namespace bloodline
+
+/// What `initialize` may ask for; the last is only spoken without it, each request naming it.
+const MCP_VERSIONS: [str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+const META: str = "io.modelcontextprotocol/"
+/// The longest one `check_inbox` waits. Codex ends a tool call after 60 s.
+const INBOX_WAIT_S: i64 = 600
+const CODEX_WAIT_S: i64 = 55
+/// How long calls that still run may take once the agent has hung up.
+const DRAIN_NS: u64 = 5_000_000_000
+
+const REPLACED: str = "This tool server is older than the installed Bloodline. Start a new session (or restart your agent)."
+const INSTRUCTIONS: str = "These tools message the other coding sessions (Claude Code, Codex, Cursor, Grok CLI, OpenCode). Use these tools for sessions on this computer and on teammates' computers. Call find_sessions to see them, then send_message to one by its session_id. Every send_message needs a request_id: a new [A-Za-z0-9._-]{1,128} string, reused only to retry that same send. Messages delivered to you show a requestId; pass it as reply_to to answer one. The bloodline skill explains invites and etiquette."
+
+/// A tool call to run: its id and `params`, and whether it named its version itself (`inline`).
+priv struct ToolCall { id: std.json.Value, params: std.json.Value, inline_: bool }
+
+priv struct Mcp {
+    v: Vars
+    name: str
+    /// This server's binary when it started.
+    exe: str
+    tools: Vec<std.json.Value>
+    calls: std.sync.Channel<ToolCall>
+    running: std.sync.Atomic<u64>
+    /// Ids of running calls the agent gave up on: they are not answered.
+    dropped: std.sync.Mutex<Vec<str>>
+    out: std.sync.Mutex<bool>
+}
+
+/// What a tool gives back: an error is a result too, with `isError`.
+priv struct Told { text: str, bad: bool }
+priv struct ToolError { body: std.json.Value }
+priv fn tool_error(code: str) -> ToolError { ToolError { body: obj([("error", js(code))]) } }
+
+/// Which file the program at our path is now: an update puts another one there.
+priv fn exe_id() -> str needs { World } {
+    let path = self_exe() catch { _ => return "" }
+    let s = std.sys.Fs.stat(path) catch { _ => return "" }
+    "${s.inode}"
+}
+
+/// Runs the server on stdin and stdout until the agent closes it.
+pub fn run_mcp(v: Vars, name: str) needs { World } fails { Failed } {
+    let exe = exe_id()
+    ensure_running(v)?
+    let tools = list_of(obj([("all", parse_json(TOOLS_JSON) ?? jnull())]), "all")
+    let m = Mcp { v: v.clone(), name: name.clone(), exe, tools, calls: std.sync.Channel.unbounded(), running: std.sync.Atomic.new(0),
+        dropped: std.sync.Mutex.new([]), out: std.sync.Mutex.new(true) }
+    defer {
+        let Mcp { calls, dropped, out, .. } = move m
+        let _ = dropped.into_inner()
+        let _ = out.into_inner()
+        calls.close_drain() { move _c => () }
+    }
+    let began = false
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let how: McpTurn = .New
+        let rx = std.bytes.Bytes.new()
+        let seen: u64 = 0
+        let more = true
+        while more {
+            if std.bytes.find_byte_opt(rx.view_range(seen, rx.len()), '\n') is .Some(i) {
+                let line = rx.to_str_range(0, seen + i) catch { _ => "" }
+                rx.consume(seen + i + 1)
+                seen = 0
+                m.take(line, mut how)
+                while tasks.len() < m.running.load(.Acquire) { tasks.push_linear(fork { m.work() }) }
+                continue
+            }
+            seen = rx.len()
+            more = (std.sys.Stdio.read_in(mut rx) catch { std.sys.IoError { .. } => 0 }) > 0
+        }
+        began = !(how is .New)
+        let end = std.sync.wait_clock_ns() + DRAIN_NS
+        while m.running.load(.Acquire) > 0 && std.sync.wait_clock_ns() < end { sleep_ms(5) }
+        if m.running.load(.Acquire) > 0 { std.sys.Process.exit(0) }
+        m.calls.close()
+        for t in move tasks { t.join_ok() }
+    }
+    if !began { fail Failed { why: "connection closed: initialize request" } }
+}
+
+/// How the agent speaks: nothing said yet, after `initialize`, or each request on its own.
+priv enum McpTurn { New, Greeted, Inline }
+
+priv fn Mcp.say(m: Mcp, v: std.json.Value) needs { World } { m.out.with { mut _o => say(v.encode()) } }
+priv fn Mcp.answer(m: Mcp, id: std.json.Value, move result: std.json.Value) needs { World } { m.say(obj([("jsonrpc", js("2.0")), ("id", id.clone()), ("result", result)])) }
+priv fn Mcp.refuse(m: Mcp, id: std.json.Value, code: i64, message: str) needs { World } {
+    m.say(obj([("jsonrpc", js("2.0")), ("id", id.clone()), ("error", obj([("code", jn(code)), ("message", js(message))]))]))
+}
+
+/// One line from the agent. Only `tools/call` takes time, so only it goes to a task.
+priv fn Mcp.take(m: Mcp, line: str, mut how: McpTurn) needs { World } {
+    let .Some(v) = parse_json(line) else { return }
+    let p = get(v, "params")
+    let id = get(v, "id")
+    let asks = v.get_view("id") is .Some(_)
+    if text_of(v, "jsonrpc") == "2.0" && field(v, "method") is .None && asks && (v.get_view("result") is .Some(_) || v.get_view("error") is .Some(_)) { return }
+    if text_of(v, "jsonrpc") != "2.0" || field(v, "method") is .None || (asks && id.as_str() is .None && id.as_i64() is .None) {
+        m.say(obj([("jsonrpc", js("2.0")), ("error", obj([("code", jn(-32600)), ("message", js("Invalid request"))]))]))
+        return
+    }
+    let method = text_of(v, "method")
+    if !asks {
+        if method == "notifications/cancelled" { m.dropped.with { mut d => d.push(get(p, "requestId").encode()) } }
+        return
+    }
+    let who = get(p, "clientInfo")
+    if method == "initialize" && field(p, "protocolVersion") is .Some(asked) && get(p, "capabilities").is_object() && field(who, "name") is .Some(_) && field(who, "version") is .Some(_) {
+        let version = MCP_VERSIONS[3].clone()
+        for i in 0..4 { if MCP_VERSIONS[i] == asked { version = asked.clone() } }
+        how = .Greeted
+        m.answer(id, obj([("protocolVersion", js(version)), ("capabilities", obj([("tools", obj([]))])),
+            ("serverInfo", obj([("name", js(m.name)), ("version", js(VERSION))])), ("instructions", js(INSTRUCTIONS))]))
+        return
+    }
+    if method == "ping" && !(how is .Inline) { m.answer(id, obj([])); return }
+    let alone = !(how is .Greeted)
+    if alone || method == "server/discover" {
+        let meta = get(p, "_meta")
+        let lacks: Vec<str> = []
+        if field(meta, "${META}protocolVersion") is .None { lacks.push("${META}protocolVersion") }
+        if !get(meta, "${META}clientCapabilities").is_object() { lacks.push("${META}clientCapabilities") }
+        if !lacks.is_empty() { m.refuse(id, -32602, "request _meta is missing or has malformed required fields: ${std.text.join(lacks, ", ")}"); return }
+        let asked = text_of(meta, "${META}protocolVersion")
+        let known = [x.clone() for x in MCP_VERSIONS]
+        if !known.contains(asked) {
+            m.say(obj([("jsonrpc", js("2.0")), ("id", id), ("error", obj([("code", jn(-32022)), ("message", js("Unsupported protocol version")),
+                ("data", obj([("requested", js(asked)), ("supported", jstrs(known))]))]))]))
+            return
+        }
+        if method == "server/discover" {
+            m.answer(id, obj([("resultType", js("complete")), ("supportedVersions", jstrs(known)), ("capabilities", obj([("tools", obj([]))])),
+                ("instructions", js(INSTRUCTIONS)), ("ttlMs", jn(0)), ("cacheScope", js("private")),
+                ("_meta", obj([("${META}serverInfo", obj([("name", js(m.name)), ("version", js(VERSION))]))]))]))
+            return
+        }
+        how = .Inline
+    }
+    if method == "tools/list" {
+        let on = m.workers_on()
+        let all = jlist([obj([("name", get(x, "name")), ("description", get(x, "description")), ("inputSchema", get(x, "inputSchema"))]) for x in m.tools if on || !for_workers(text_of(x, "name"))])
+        m.answer(id, if alone { obj([("ttlMs", jn(0)), ("cacheScope", js("private")), ("tools", all)]) } else { obj([("tools", all)]) })
+        return
+    }
+    let args = get(p, "arguments")
+    if method != "tools/call" || field(p, "name") is .None || !(args.is_null() || args.is_object()) { m.refuse(id, -32601, method); return }
+    let _ = m.running.fetch_add(1, .AcqRel)
+    match m.calls.send(ToolCall { id, params: p, inline_: alone }) { .Ok(_) => {}, .Err(_) => { let _ = m.running.fetch_sub(1, .AcqRel) } }
+}
+
+/// The assignment tools are there only while `network_workers` is on.
+priv fn for_workers(tool: str) -> bool { tool == "find_workers" || tool == "assign" || tool == "cancel_assignment" }
+priv fn Mcp.workers_on(m: Mcp) -> bool needs { World } {
+    let c: Option<Config> = try Config.load(m.v)
+    if c is .Some(x) { x.network_workers } else { false }
+}
+
+priv fn Mcp.work(m: Mcp) needs { World } {
+    loop {
+        let c = m.calls.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let args = get(c.params, "arguments")
+        let told = m.tool(text_of(c.params, "name"), if args.is_null() { obj([]) } else { args }, get(c.params, "_meta")) catch {
+            ToolError { body } => Told { text: body.encode(), bad: true },
+            Failed { why } => {
+                // The Keychain refuses a program that is no longer the one on disk.
+                let hint = if m.exe != "" && exe_id() != m.exe { REPLACED.clone() } else { why }
+                Told { text: obj([("error", js("internal")), ("hint", js(hint))]).encode(), bad: true }
+            }
+        }
+        let key = c.id.encode()
+        let gone = m.dropped.with { mut d =>
+            let was = d.contains(key)
+            d.retain { x => x != key }
+            was
+        }
+        let body = [("content", jlist([obj([("type", js("text")), ("text", js(told.text))])])), ("isError", jb(told.bad))]
+        let whole: Vec<(str, std.json.Value)> = if c.inline_ { [("resultType", js("complete"))] } else { [] }
+        for x in body { whole.push(x.clone()) }
+        if !gone { m.answer(c.id, obj(move whole)) }
+        let _ = m.running.fetch_sub(1, .AcqRel)
+    }
+}
+
+/// One request on a new connection, starting the service if it is not up. No limit on the wait.
+priv fn Mcp.ask(m: Mcp, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Failed } {
+    let c = open_conn(m.v) catch { Failed { .. } => connect(m.v)? }
+    defer c.close()
+    c.wait_ms = 0
+    c.call(op, b)?
+}
+/// As `ask`, for a tool that gives the service's refusal as its own.
+priv fn Mcp.need(m: Mcp, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { ToolError, Failed } {
+    let r = m.ask(op, b)?
+    if !is_true(r, "ok") { fail ToolError { body: without(without(r, "id"), "ok") } }
+    r
+}
+
+/// The calling session: the agent above us, its key and every live session.
+priv struct ToolSource { me: Process, from: str, sessions: Vec<std.json.Value> }
+
+priv fn holds_session(p: Process, sessions: Vec<std.json.Value>, agent: str) -> bool {
+    sessions.any({ s => int_of(s, "pid") == .Some(p.pid.to_i64()) && int_of(s, "birth_micros") == .Some(p.birth_micros.to_i64()) && (agent == "" || text_of(s, "provider") == agent) })
+}
+
+/// The process that holds the caller's session: the agent above us, or the first one above that which
+/// is the same agent and has one (an agent's helper process runs its tools).
+priv fn owner_of(v: Vars, me: Process, sessions: Vec<std.json.Value>) -> Process needs { std.sys.Fs, Os, Win } {
+    let agent = classify(me.executable)
+    if holds_session(me, sessions, "") || agent == "" { return me.clone() }
+    let first = true
+    for s in ancestors_from(v, me.pid) {
+        let .Ok(x) = s else { break }
+        if !first && holds_session(x.p, sessions, agent) { return x.p.clone() }
+        first = false
+    }
+    me.clone()
+}
+
+priv fn Mcp.live(m: Mcp) -> Vec<std.json.Value> needs { World } fails { Failed } { list_of(m.ask("sessions", obj([("headless", jb(true))]))?, "sessions") }
+
+priv fn Mcp.source(m: Mcp, meta: std.json.Value) -> ToolSource needs { World } fails { ToolError, Failed } {
+    if m.v.named != "" {
+        let from = "${field(m.ask("status", obj([]))?, "member_key_short") ?? fail tool_error("internal")}/${m.v.named}"
+        let _ = m.need("mark_read", obj([("key", js(from))]))?
+        return ToolSource { me: process(my_pid())?, from, sessions: m.live()? }
+    }
+    let above = calling_agent(m.v, "") catch { _ => {
+        warn("bloodline mcp: not run by an agent this program knows. Give it a name of its own: bloodline mcp --as <name>")
+        fail tool_error("source_unidentified")
+    } }
+    let sessions = m.live()?
+    let me = owner_of(m.v, above, sessions)
+    let from = resolve_source(me, meta, sessions)
+    // The first session of an OpenCode process that no hook has registered: its calls name it.
+    if from == "" && classify(me.executable) == "opencode" && field(meta, "ai.opencode/sessionID") is .Some(id) && is_word(id, 128)
+        && !sessions.any({ s => text_of(s, "provider") == "opencode" && int_of(s, "pid") == .Some(me.pid.to_i64()) && int_of(s, "birth_micros") == .Some(me.birth_micros.to_i64()) }) {
+        let row = obj([("provider", js("opencode")), ("conversation", js(id)), ("pid", jn(me.pid.to_i64())), ("birth_micros", jn(me.birth_micros.to_i64())),
+            ("cwd", js(resolved("."))), ("status", js("idle")), ("executable", js(me.executable))])
+        let r: Option<std.json.Value> = try m.ask("register", obj([("session", row), ("caller", proc_json(me))]))
+        if r is .Some(x) && field(x, "key") is .Some(_) && !is_true(x, "ignored") {
+            sessions = m.live()?
+            from = resolve_source(me, meta, sessions)
+        }
+    }
+    if from == "" { fail tool_error("source_unidentified") }
+    if from == "ambiguous" { fail tool_error("source_ambiguous") }
+    // A tool call is a step: mail delivered before it has been seen.
+    let _ = try m.ask("mark_read", obj([("key", js(from))]))
+    ToolSource { me, from, sessions }
+}
+
+/// `body` as a tool's result, with a note when mail waits that is not pushed to the session.
+priv fn Mcp.done(m: Mcp, s: ToolSource, body: std.json.Value) -> Told needs { World } {
+    let r: Option<std.json.Value> = try m.ask("unread", obj([("key", js(s.from))]))
+    let n = if r is .Some(x) { int_of(x, "unread") ?? 0 } else { 0 }
+    let pushed = s.sessions.any({ x => text_of(x, "key") == s.from && text_of(x, "tier") == "push" })
+    let note = if n > 0 && !pushed { "\n\n$n unread message(s) for this session; ${if m.v.named != "" { "check_inbox gives them" } else { "they arrive at your next step" }}." } else { "" }
+    Told { text: "${body.encode()}$note", bad: false }
+}
+
+/// What a tool was given, checked as it is read.
+priv fn must_text(a: std.json.Value, k: str) -> str fails { ToolError } { field(a, k) ?? fail tool_error("bad_request") }
+/// Null when it is not given.
+priv fn may_text(a: std.json.Value, k: str) -> std.json.Value fails { ToolError } {
+    let x = get(a, k)
+    if !x.is_null() && x.as_str() is .None { fail tool_error("bad_request") }
+    x
+}
+priv fn whole(a: std.json.Value, k: str, none: i64) -> i64 fails { ToolError } {
+    let .Some(x) = a.get_view(k) else { return none }
+    let n = x.as_i64() ?? fail tool_error("bad_request")
+    if n < 0 || n > 4_294_967_295 { fail tool_error("bad_request") }
+    n
+}
+
+priv fn Mcp.tool(m: Mcp, name: str, a: std.json.Value, meta: std.json.Value) -> Told needs { World } fails { ToolError, Failed } {
+    let spec = m.tools.find({ x => text_of(x, "name") == name })
+    if spec is .None || (for_workers(name) && !m.workers_on()) { fail tool_error("unknown_tool") }
+    let s = m.source(meta)?
+    let from = js(s.from)
+    match name {
+        "recall" | "remember" => {
+            // Only what the tool declares: `when` and the page's size are the service's.
+            let b = obj([("session", from)])
+            if spec is .Some(x) { for p in pairs(get(get(x, "inputSchema"), "properties")) { if !get(a, p.0).is_null() { b = with(b, p.0, get(a, p.0)) } } }
+            let asked = name == "recall" && !words_of(text_of(a, "question")).is_empty()
+            // A question's turns come from this repo's sessions only.
+            if asked && git(resolved(".")).repo is .Some(repo) { b = with(b, "repo", js(repo)) }
+            let r = m.ask("memory.$name", b)?
+            if !is_true(r, "ok") { fail tool_error(field(r, "error") ?? "internal") }
+            // The page is the whole answer; the rest would repeat it.
+            m.done(s, if asked {
+                obj([("counts", obj([("facts", jn(list_of(r, "facts").len().to_i64())), ("turns", jn(list_of(r, "turns").len().to_i64()))])), ("page", get(r, "page"))])
+            } else { without(without(r, "id"), "ok") })
+        }
+        "find_sessions" | "find_workers" => {
+            let q = if a.get_view("query") is .Some(_) { must_text(a, "query")? } else { "" }
+            let limit = whole(a, "limit", 20)?
+            let short = if name == "find_workers" { text_of(m.ask("status", obj([]))?, "member_key_short") } else { "" }
+            let all = list_of(m.ask("directory", obj([("query", js(q))]))?, "sessions")
+            let found = if name == "find_workers" { taking_work(short, all) } else { [as_found(x, s.from) for x in all] }
+            let n = found.len().to_i64()
+            if n > limit { found.truncate(limit.to_u64()) }
+            m.done(s, obj([("sessions", jlist(move found)), ("total", jn(n))]))
+        }
+        "message_receipt" => {
+            let r = m.need("receipt", obj([("from", from), ("request_id", js(must_text(a, "request_id")?))]))?
+            m.done(s, noted(get(r, "receipt")))
+        }
+        "check_inbox" => {
+            let wait = whole(a, "wait_secs", 0)?
+            if wait > INBOX_WAIT_S { fail tool_error("bad_request") }
+            if (rest_of(s.from) ?? "").starts_with("codex:") && wait > CODEX_WAIT_S { wait = CODEX_WAIT_S }
+            let r = m.need("inbox", obj([("key", from), ("wait_secs", jn(wait)), ("caller", proc_json(s.me))]))?
+            m.done(s, obj([("messages", jlist([inbox_record(x) for x in list_of(r, "messages")]))]))
+        }
+        _ => {
+            let b = match name {
+                "send_message" => {
+                    let to = may_text(a, "session_id")?
+                    let reply = may_text(a, "reply_to")?
+                    let status = may_text(a, "status")?
+                    let rid = must_text(a, "request_id")?
+                    let text = must_text(a, "text")?
+                    if to.is_null() && reply.is_null() { fail tool_error("bad_request") }
+                    let t = to.as_str() ?? ""
+                    if t == "*" || t.ends_with("/*") { fail tool_error("group_send_not_allowed") }
+                    obj([("to", to), ("text", js(text)), ("request_id", js(rid)), ("reply_to", reply), ("kind", if status.is_null() { jnull() } else { js("result") }), ("status", status)])
+                }
+                "assign" => {
+                    let late = get(a, "deadline_s")
+                    if !late.is_null() && (late.as_i64() ?? -1) < 0 { fail tool_error("bad_request") }
+                    obj([("to", js(must_text(a, "to")?)), ("text", js(must_text(a, "brief")?)), ("request_id", js(must_text(a, "request_id")?)), ("kind", js("assign")),
+                        ("done_when", js(must_text(a, "done_when")?)), ("deadline_s", late), ("repo", may_text(a, "repo")?), ("branch", may_text(a, "branch")?)])
+                }
+                _ => {
+                    let note = may_text(a, "note")?
+                    obj([("reply_to", js(must_text(a, "assignment")?)), ("text", if note.is_null() { js("cancelled") } else { note }),
+                        ("request_id", js(must_text(a, "request_id")?)), ("kind", js("cancel"))])
+                }
+            }
+            let r = m.need("send", with(with(b, "from", from), "wait", jb(true)))?
+            m.done(s, noted(get(r, "receipt")))
+        }
+    }
+}
+
+priv fn noted(r: std.json.Value) -> std.json.Value needs { std.sys.Clock } { if receipt_note(r, .None) is .Some(n) { with(r, "note", js(n)) } else { r.clone() } }
+
+/// A row of the directory as an agent sees it: whether it is the caller, and `who`'s name for it.
+priv fn as_found(x: std.json.Value, from: str) -> std.json.Value {
+    let out = with(without(x, "handle"), "is_this_session", jb(text_of(x, "session_id") == from))
+    let h = text_of(x, "handle")
+    if h != "" { with(out, "name", js(h)) } else { out }
+}
+
+/// The rows that take assignments and are online: worker hosts, then agents at a name address.
+priv fn taking_work(short: str, all: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let online = [x.clone() for x in all if is_true(x, "online")]
+    let out = [with(x, "always_on", jb(false)) for x in online if text_of(x, "kind") == "worker"]
+    for x in online {
+        let name = rest_of(text_of(x, "session_id")) ?? ""
+        if text_of(x, "kind") != "worker" && text_of(x, "session_id") != "$short/terminal" && valid_name(name) { out.push(with(x, "always_on", jb(true))) }
+    }
+    out
+}
+
+/// What an agent is told of a message in its inbox.
+priv fn inbox_record(x: std.json.Value) -> std.json.Value {
+    obj([(k.clone(), get(x, k)) for k in ["id", "request_id", "thread", "from", "label", "person", "person_verified", "computer", "text", "framed", "sent_at", "kind", "reply_to",
+        "status", "reason", "done_when", "deadline_at"]])
+}
+
+test "worker hosts come first, then the agents that are always on" {
+    let row: fn(str, bool, str) -> std.json.Value = { id, on, kind => obj([("session_id", js(id)), ("online", jb(on)), ("kind", js(kind))]) }
+    let got = taking_work("abc", [row("abc/friday", true, ""), row("abc/claude:1", true, ""), row("abc/sleepy", false, ""), row("abc/terminal", true, ""), row("abc/claude:new", true, "worker")])
+    assert [text_of(x, "session_id") for x in got] == ["abc/claude:new", "abc/friday"] && !is_true(got[0], "always_on") && is_true(got[1], "always_on")
+}

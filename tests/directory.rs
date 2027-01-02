@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 mod common;
 
+use common::{bin_exe, Env, Peer};
 use common::{endpoint, out, presence_with, remote, seed_pair, sees, start_pair, until};
-use common::{Env, Peer, EXE};
 
 /// `p` as `folder` writes it to `folders_off`: resolved, lowercased on macOS.
 fn stored_off(p: &std::path::Path) -> String {
@@ -140,7 +140,7 @@ async fn each_member_sees_the_whole_directory() {
         .iter()
         .find(|m| m["name"] == "bob");
     assert_eq!(bob.unwrap()["online"], true, "{members}");
-    let o = a.detached(&[EXE, "who", "--all"], "");
+    let o = a.detached(&[bin_exe(), "who", "--all"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     // By handle, ids only in `--json`.
     let text = out(&o);
@@ -399,7 +399,7 @@ async fn presence_naming_another_prefix_is_dropped() {
     until(5, "A applies it", || {
         ids(&directory(&a, None)) == [late.clone()]
     });
-    let o = a.detached(&[EXE, "who", "--all"], "");
+    let o = a.detached(&[bin_exe(), "who", "--all"], "");
     let text = out(&o);
     assert!(text.contains("]0;pwnedred[31mtxt"), "{text}");
     assert!(!text.contains(['\u{1b}', '\u{7}', '\u{202e}']), "{text:?}");
@@ -704,7 +704,7 @@ async fn a_group_send_reaches_a_teammates_sessions() {
         "/usr/bin/perl",
         "-e",
         run,
-        EXE,
+        bin_exe(),
         "send",
         "bob/*",
         "to the team",

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 mod common;
+use common::{named, version};
 
-use common::{err, out, Env, EXE};
+use common::{bin_exe, err, out, Env};
 
 impl Env {
     /// `lightbulb args` as a person at a terminal: detached (so no agent the tests run
@@ -20,11 +21,11 @@ impl Env {
             true => &[],
             false => &["/usr/bin/perl", "-e", "exit(system(@ARGV) >> 8)"],
         };
-        self.detached(&[under, &[EXE], args].concat(), "")
+        self.detached(&[under, &[bin_exe()], args].concat(), "")
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = self.base_cmd(Command::new(EXE));
+        let mut c = self.base_cmd(Command::new(bin_exe()));
         c.args(args)
             .env_remove("LIGHTBULB_CONNECT_SESSION")
             .env_remove("LIGHTBULB_CONNECT_HOOK_CALLER");
@@ -37,15 +38,15 @@ impl Env {
 
     /// The installed program.
     fn canon(&self) -> PathBuf {
-        lightbulb::cli::canonical(self.home.path())
+        common::canonical(self.home.path())
     }
 
     /// The file that describes the background service.
     #[cfg(not(target_os = "linux"))]
     fn service_file(&self) -> PathBuf {
         self.home.path().join(match cfg!(windows) {
-            true => r".lightbulb\connect\task.xml",
-            false => "Library/LaunchAgents/company.thelightbulb.connect.plist",
+            true => r".lightbulb\connect\task.xml".into(),
+            false => named("Library/LaunchAgents/company.thelightbulb.connect.plist"),
         })
     }
 
@@ -105,7 +106,10 @@ fn who_lists_ten_recent_and_says_how_many_more() {
     let table = out(&e.run(&["who"]));
     let (_, recent) = table.split_once("Recent\n").expect("a Recent section");
     assert_eq!(recent.matches("codex resume").count(), 10, "{table}");
-    assert!(recent.contains("… 2 more: lightbulb who --json"), "{table}");
+    assert!(
+        recent.contains(&named("… 2 more: lightbulb who --json")),
+        "{table}"
+    );
     let json: Value = serde_json::from_str(&out(&e.run(&["who", "--json"]))).unwrap();
     assert_eq!(json.as_array().unwrap().len(), 12, "{json}");
 }
@@ -328,7 +332,9 @@ fn send_takes_a_handle_and_a_member_name() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         err(&o).trim(),
-        format!("No teammate called \"nobody\". Teammates: {name} (see lightbulb team).")
+        named(&format!(
+            "No teammate called \"nobody\". Teammates: {name} (see lightbulb team)."
+        ))
     );
 }
 
@@ -592,7 +598,7 @@ fn listen_once_prints_a_framed_message() {
     let short = e.short();
     assert_eq!(
         text,
-        format!("From You, at the terminal: first\nReply: lightbulb send {short}/terminal \"…\" --reply-to q1\n")
+        named(&format!("From You, at the terminal: first\nReply: lightbulb send {short}/terminal \"…\" --reply-to q1\n"))
     );
     assert!(!e
         .run(&["listen", "--as", "no spaces", "--once"])
@@ -608,7 +614,7 @@ fn an_unknown_command_is_named() {
         assert_eq!(o.status.code(), Some(2));
         assert_eq!(
             err(&o).trim(),
-            format!("Unknown command: {sub}. Run lightbulb --help.")
+            named(&format!("Unknown command: {sub}. Run lightbulb --help."))
         );
         assert!(out(&o).is_empty(), "{}", out(&o));
     }
@@ -623,7 +629,7 @@ fn daemon_install_is_macos_only() {
         assert_eq!(o.status.code(), Some(2));
         assert_eq!(
             err(&o).trim(),
-            "Lightbulb's background service is macOS-only; run lightbulb daemon."
+            named("Lightbulb's background service is macOS-only; run lightbulb daemon.")
         );
     }
 }
@@ -634,12 +640,12 @@ fn daemon_install_writes_the_plist_and_alias_without_touching_a_foreign_file() {
     let e = Env::new();
     let bin = e.home.path().join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("lightbulb"), "mine").unwrap();
+    std::fs::write(bin.join(named("lightbulb")), "mine").unwrap();
 
     let o = e.run(&["daemon", "--install"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
-        out(&o).contains("~/.local/bin/lightbulb belongs to another program and was left alone; put ~/.lightbulb/connect/bin on your PATH to type lightbulb.\n"),
+        out(&o).contains(&named("~/.local/bin/lightbulb belongs to another program and was left alone; put ~/.lightbulb/connect/bin on your PATH to type lightbulb.\n")),
         "{}",
         out(&o)
     );
@@ -647,18 +653,19 @@ fn daemon_install_writes_the_plist_and_alias_without_touching_a_foreign_file() {
     assert!(out(&o).contains("would run: bootout gui/"), "{}", out(&o));
     assert!(out(&o).contains("; bootstrap gui/") && out(&o).contains("; kickstart -k gui/"));
     assert_eq!(
-        std::fs::read_to_string(bin.join("lightbulb")).unwrap(),
+        std::fs::read_to_string(bin.join(named("lightbulb"))).unwrap(),
         "mine"
     );
 
-    let plist = std::fs::read_to_string(
-        e.home
-            .path()
-            .join("Library/LaunchAgents/company.thelightbulb.connect.plist"),
-    )
+    let plist = std::fs::read_to_string(e.home.path().join(named(
+        "Library/LaunchAgents/company.thelightbulb.connect.plist",
+    )))
     .unwrap();
-    let canon = e.home.path().join(".lightbulb/connect/bin/lightbulb");
-    assert!(plist.contains("<string>company.thelightbulb.connect</string>"));
+    let canon = e
+        .home
+        .path()
+        .join(named(".lightbulb/connect/bin/lightbulb"));
+    assert!(plist.contains(&named("<string>company.thelightbulb.connect</string>")));
     assert!(plist.contains(&format!(
         "<string>{}</string><string>daemon</string>",
         canon.display()
@@ -670,22 +677,30 @@ fn daemon_install_writes_the_plist_and_alias_without_touching_a_foreign_file() {
     assert!(plist.contains(&format!("{}/daemon.log", e.state.path().display())));
     assert!(canon.is_file());
 
-    std::fs::remove_file(bin.join("lightbulb")).unwrap();
+    std::fs::remove_file(bin.join(named("lightbulb"))).unwrap();
     ok(&e.run(&["daemon", "--install"]));
-    assert_eq!(std::fs::read_link(bin.join("lightbulb")).unwrap(), canon);
+    assert_eq!(
+        std::fs::read_link(bin.join(named("lightbulb"))).unwrap(),
+        canon
+    );
 
     // A symlink pointing elsewhere is replaced.
-    std::fs::remove_file(bin.join("lightbulb")).unwrap();
-    std::os::unix::fs::symlink("/usr/bin/true", bin.join("lightbulb")).unwrap();
-    assert!(out(&e.run(&["daemon", "--install"])).starts_with("Command: lightbulb"));
-    assert_eq!(std::fs::read_link(bin.join("lightbulb")).unwrap(), canon);
+    std::fs::remove_file(bin.join(named("lightbulb"))).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", bin.join(named("lightbulb"))).unwrap();
+    assert!(out(&e.run(&["daemon", "--install"])).starts_with(&named("Command: lightbulb")));
+    assert_eq!(
+        std::fs::read_link(bin.join(named("lightbulb"))).unwrap(),
+        canon
+    );
 
     let o = e.run(&["daemon", "--uninstall"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(!e
         .home
         .path()
-        .join("Library/LaunchAgents/company.thelightbulb.connect.plist")
+        .join(named(
+            "Library/LaunchAgents/company.thelightbulb.connect.plist"
+        ))
         .exists());
     assert!(e.state.path().exists());
 }
@@ -698,7 +713,11 @@ fn doctor_reports_what_is_missing_and_the_fix() {
     assert_eq!(d.status.code(), Some(1));
     let text = out(&d);
     assert!(text.contains("Background service   not running"), "{text}");
-    assert_eq!(text.lines().last(), Some("Run: lightbulb setup"), "{text}");
+    assert_eq!(
+        text.lines().last(),
+        Some(named("Run: lightbulb setup").as_str()),
+        "{text}"
+    );
 }
 
 /// Windows speaks Windows: its own rows, and none of another system's words.
@@ -711,7 +730,11 @@ fn doctor_on_windows_has_its_own_rows_and_no_mac_words() {
     let text = out(&d);
     assert!(text.contains("Background service   not running"), "{text}");
     assert!(text.contains("Key                  not made yet"), "{text}");
-    assert_eq!(text.lines().last(), Some("Run: lightbulb setup"), "{text}");
+    assert_eq!(
+        text.lines().last(),
+        Some(named("Run: lightbulb setup").as_str()),
+        "{text}"
+    );
     for word in ["macOS", "Keychain", "launchd", "chmod", "login item"] {
         assert!(
             !text.to_lowercase().contains(&word.to_lowercase()),
@@ -731,8 +754,8 @@ fn doctor_checks_tools_too_and_names_the_command_to_type() {
     #[cfg(unix)] // unix only: the link in ~/.local/bin is replaced
     {
         let bin = e.home.path().join(".local/bin");
-        std::fs::remove_file(bin.join("lightbulb")).unwrap();
-        std::os::unix::fs::symlink("/usr/bin/true", bin.join("lightbulb")).unwrap();
+        std::fs::remove_file(bin.join(named("lightbulb"))).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", bin.join(named("lightbulb"))).unwrap();
     }
     let d = e.run(&["doctor"]);
     let text = out(&d);
@@ -742,7 +765,7 @@ fn doctor_checks_tools_too_and_names_the_command_to_type() {
     );
     let named = match cfg!(windows) {
         true => "not installed",
-        false => "\"lightbulb\" is a link to another program (run setup)",
+        false => &named("\"lightbulb\" is a link to another program (run setup)"),
     };
     assert!(
         text.contains(&format!("Command name         {named}")),
@@ -759,7 +782,9 @@ fn the_frame_names_the_terminal_and_name_senders() {
     let m = e.ask(json!({"id": 1, "op": "inbox", "key": key}));
     let framed = m["messages"][0]["framed"].as_str().unwrap().to_string();
     assert!(
-        framed.starts_with("[Lightbulb teammate contribution from You, at the terminal {"),
+        framed.starts_with(&named(
+            "[Lightbulb teammate contribution from You, at the terminal {"
+        )),
         "{framed}"
     );
     // A name address is named as the person's mailbox (`label::render`).
@@ -772,7 +797,9 @@ fn the_frame_names_the_terminal_and_name_senders() {
     let m = e.ask(json!({"id": 3, "op": "inbox", "key": key}));
     let framed = m["messages"][0]["framed"].as_str().unwrap();
     assert!(
-        framed.starts_with("[Lightbulb teammate contribution from Your desk mailbox {"),
+        framed.starts_with(&named(
+            "[Lightbulb teammate contribution from Your desk mailbox {"
+        )),
         "{framed}"
     );
 }
@@ -853,7 +880,7 @@ fn setup_installs_the_canonical_binary_and_wires_everything_to_it() {
     let canon_s = canon.to_str().unwrap();
     let mcp: Value =
         serde_json::from_str(&std::fs::read_to_string(h.join(".claude.json")).unwrap()).unwrap();
-    assert_eq!(mcp["mcpServers"]["lightbulb"]["command"], canon_s);
+    assert_eq!(mcp["mcpServers"][named("lightbulb")]["command"], canon_s);
     let hooks = std::fs::read_to_string(h.join(".claude/settings.json")).unwrap();
     // On Windows the program and its arguments, for no shell to read.
     let ours = |h: &Value| match cfg!(windows) {
@@ -877,7 +904,21 @@ fn setup_installs_the_canonical_binary_and_wires_everything_to_it() {
     assert!(codex_hooks["hooks"].get("Notification").is_none());
     // `current`: it is there, and runs `canon`.
     #[cfg(windows)]
-    assert!(os::service::current(h, &canon));
+    {
+        // It knows the task as the Rust program makes it: the rest of the text must be the same.
+        let made = std::fs::read(e.service_file()).unwrap();
+        let made: Vec<u16> = made
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let old = String::from_utf16(&made)
+            .unwrap()
+            .replace(&named("lightbulb"), "lightbulb")
+            .replace(&named("Lightbulb"), "Lightbulb");
+        let old: Vec<u8> = old.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(e.service_file(), old).unwrap();
+        assert!(os::service::current(h, &lightbulb::cli::canonical(h)));
+    }
     #[cfg(target_os = "macos")] // unix only: launchd's plist; Windows' task is above
     {
         let plist = std::fs::read_to_string(e.service_file()).unwrap();
@@ -905,7 +946,7 @@ fn setup_goes_on_without_the_model_and_no_model_skips_it() {
     assert!(!e.state.path().join("model").exists());
     let d = out(&e.run(&["doctor"]));
     assert!(
-        d.contains("Memory model         not installed (lightbulb setup downloads it; --no-model keeps it off)"),
+        d.contains(&named("Memory model         not installed (lightbulb setup downloads it; --no-model keeps it off)")),
         "{d}"
     );
 }
@@ -985,7 +1026,7 @@ fn no_downgrade_leaves_the_model_choice_alone() {
         let file = e.state.path().join("config.toml");
         std::fs::write(&file, saved).unwrap();
         let canon = e.canon();
-        for exe in [Path::new(EXE), &canon] {
+        for exe in [Path::new(bin_exe()), &canon] {
             for args in [
                 &["setup", "--no-downgrade"][..],
                 &["setup", "--no-downgrade", "--no-model"],
@@ -1055,7 +1096,9 @@ fn setup_remove_also_stops_the_daemon_and_removes_the_job() {
     assert!(o.status.success(), "{}", err(&o));
     assert!(!job.exists());
     assert!(
-        out(&o).contains("Lightbulb is off. Your settings and messages are kept in"),
+        out(&o).contains(&named(
+            "Lightbulb is off. Your settings and messages are kept in"
+        )),
         "{}",
         out(&o)
     );
@@ -1077,7 +1120,9 @@ fn setup_replaces_the_apps_lightbulb_tool_server() {
         "{text}"
     );
     assert!(
-        text.contains("Lightbulb is on.\n  Connected: Claude Code\n\nTry it: "),
+        text.contains(&named(
+            "Lightbulb is on.\n  Connected: Claude Code\n\nTry it: "
+        )),
         "{text}"
     );
     assert!(!text.contains("macOS may ask"), "{text}");
@@ -1085,7 +1130,7 @@ fn setup_replaces_the_apps_lightbulb_tool_server() {
         serde_json::from_str(&std::fs::read_to_string(h.join(".claude.json")).unwrap()).unwrap();
     assert_eq!(
         mcp["mcpServers"],
-        json!({"lightbulb": {"command": e.canon(), "args": ["mcp"]}})
+        json!({named("lightbulb"): {"command": e.canon(), "args": ["mcp"]}})
     );
 
     // A file setup cannot read is a failure, with no name to change.
@@ -1113,7 +1158,9 @@ fn a_closed_sessions_handle_is_refused_not_taken_for_a_name() {
     assert_eq!(o.status.code(), Some(1), "{}", out(&o));
     assert_eq!(
         err(&o).trim(),
-        "No session \"claude-1\" is open right now. Run lightbulb who to see the current ones."
+        named(
+            "No session \"claude-1\" is open right now. Run lightbulb who to see the current ones."
+        )
     );
     // Other names of that shape are still names.
     let o = e.person(&["send", "bob-2", "hello"]);
@@ -1158,9 +1205,9 @@ fn folder_off_hides_sessions_after_reload() {
     let o = b.person(&["send", &s1, "hello"]);
     let line = out(&o);
     assert!(
-        line.starts_with(
+        line.starts_with(&named(
             "Sent. Stored on mac for the session's next step. Check: lightbulb receipt "
-        ),
+        )),
         "{line}{}",
         err(&o)
     );
@@ -1287,7 +1334,7 @@ fn folder_from_an_agent_changes_nothing() {
 #[test]
 fn the_daemon_starts_from_the_canonical_binary() {
     let home = tempfile::tempdir().unwrap();
-    let canonical = lightbulb::cli::canonical(home.path());
+    let canonical = common::canonical(home.path());
     std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
     #[cfg(unix)]
     let marker = home.path().join("started");
@@ -1296,8 +1343,9 @@ fn the_daemon_starts_from_the_canonical_binary() {
         std::fs::write(
             &canonical,
             format!(
-                "#!/bin/sh\necho canonical >> '{}'\nexec '{EXE}' \"$@\"\n",
-                marker.display()
+                "#!/bin/sh\necho canonical >> '{}'\nexec '{}' \"$@\"\n",
+                marker.display(),
+                bin_exe()
             ),
         )
         .unwrap();
@@ -1305,8 +1353,8 @@ fn the_daemon_starts_from_the_canonical_binary() {
         std::fs::set_permissions(&canonical, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     #[cfg(windows)]
-    std::fs::copy(EXE, &canonical).unwrap();
-    let o = Command::new(EXE)
+    std::fs::copy(bin_exe(), &canonical).unwrap();
+    let o = Command::new(bin_exe())
         .arg("who")
         .env_remove("LIGHTBULB_CONNECT_HOME")
         .env("HOME", home.path())
@@ -1556,17 +1604,17 @@ fn the_command_is_lightbulb() {
     let e = Env::new();
     let help = out(&e.run(&["--help"]));
     assert!(
-        help.contains("\nUsage: lightbulb <command> [options]\n"),
+        help.contains(&named("\nUsage: lightbulb <command> [options]\n")),
         "{help}"
     );
     assert_eq!(
         out(&e.run(&["version"])).trim(),
-        format!("lightbulb {}", env!("CARGO_PKG_VERSION"))
+        format!("{} {}", named("lightbulb"), version())
     );
 
     // Any link there is replaced. (Windows has none: the install folder goes on PATH.)
     #[cfg(unix)]
-    let link = e.home.path().join(".local/bin/lightbulb");
+    let link = e.home.path().join(named(".local/bin/lightbulb"));
     #[cfg(unix)] // unix only: there is no link on Windows
     {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -1575,9 +1623,11 @@ fn the_command_is_lightbulb() {
     let o = e.run(&["setup"]);
     assert!(o.status.success(), "{}", err(&o));
     let text = out(&o);
-    assert!(text.starts_with("Command: lightbulb"), "{text}");
+    assert!(text.starts_with(&named("Command: lightbulb")), "{text}");
     assert!(
-        text.contains("Add your other computer or a teammate: lightbulb invite\n"),
+        text.contains(&named(
+            "Add your other computer or a teammate: lightbulb invite\n"
+        )),
         "{text}"
     );
     assert!(e.canon().is_file());
@@ -1610,7 +1660,7 @@ fn daemon_install_adds_local_bin_to_the_zsh_profile_once() {
     let once = std::fs::read_to_string(&zshrc).unwrap();
     assert_eq!(
         once,
-        "\n# Added by Lightbulb\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+        named("\n# Added by Lightbulb\nexport PATH=\"$HOME/.local/bin:$PATH\"\n")
     );
     ok(&run());
     assert_eq!(std::fs::read_to_string(&zshrc).unwrap(), once);
@@ -2008,7 +2058,7 @@ fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         err(&o).trim(),
-        "Network workers are off on this computer. Turn them on with: lightbulb config set network_workers true"
+        named("Network workers are off on this computer. Turn them on with: lightbulb config set network_workers true")
     );
     let config = || std::fs::read_to_string(e.state.path().join("config.toml")).unwrap_or_default();
     assert!(!config().contains("workers_offer"), "{}", config());
@@ -2025,7 +2075,7 @@ fn config_set_flips_a_bool_key_and_workers_on_needs_it() {
         (&["config", "set", "nope", "true"], "No setting nope."),
         (
             &["config", "get"],
-            "Usage: lightbulb config set <key> <value>",
+            &named("Usage: lightbulb config set <key> <value>"),
         ),
     ] {
         let o = e.person(args);
@@ -2119,7 +2169,7 @@ fn no_downgrade_keeps_a_newer_installed_binary() {
     let before = std::fs::read(&canon).unwrap();
     let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
     assert!(
-        out(&o).contains("Kept the installed lightbulb 99.0.0"),
+        out(&o).contains(&named("Kept the installed lightbulb 99.0.0")),
         "{}{}",
         out(&o),
         err(&o)
@@ -2127,7 +2177,7 @@ fn no_downgrade_keeps_a_newer_installed_binary() {
     assert!(std::fs::read(&canon).unwrap() == before);
     // Without the flag, the copy is replaced as before.
     e.run(&["setup", "--no-model"]);
-    assert!(std::fs::read(&canon).unwrap() == std::fs::read(EXE).unwrap());
+    assert!(std::fs::read(&canon).unwrap() == std::fs::read(bin_exe()).unwrap());
 }
 
 /// `service start` from an agent is refused before anything is written.
@@ -2186,6 +2236,7 @@ fn service_start_from_an_agent_with_no_daemon_changes_nothing() {
 /// The installed program replaced by one of two lines: a `sh` script, or the body of a Rust `main`
 /// (Windows runs no script as a program).
 fn fake_installed(e: &Env, (sh, rust): (&str, &str)) -> PathBuf {
+    let (sh, rust) = (&named(sh), &named(rust));
     let canon = e.canon();
     std::fs::create_dir_all(canon.parent().unwrap()).unwrap();
     #[cfg(unix)]
@@ -2207,7 +2258,7 @@ fn fake_installed(e: &Env, (sh, rust): (&str, &str)) -> PathBuf {
         assert!(rustc.status().unwrap().success());
         // What every install has beside it.
         let starter = env!("CARGO_BIN_EXE_lightbulbw");
-        std::fs::copy(starter, canon.with_file_name("lightbulbw.exe")).unwrap();
+        std::fs::copy(starter, canon.with_file_name(named("lightbulbw.exe"))).unwrap();
     }
     canon
 }
@@ -2245,7 +2296,7 @@ fn a_failing_installed_binary_has_no_version() {
     let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(!out(&o).contains("Kept"), "{}", out(&o));
-    assert!(std::fs::read(&canon).unwrap() == std::fs::read(EXE).unwrap());
+    assert!(std::fs::read(&canon).unwrap() == std::fs::read(bin_exe()).unwrap());
 }
 
 /// One that does not answer in time may be a newer one on a slow first start: it is left as it
@@ -2346,7 +2397,7 @@ fn person_with_shim(e: &Env, path: &str, args: &[&str]) -> Output {
         "LIGHTBULB_CONNECT_NO_LAUNCHCTL",
         "LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE=1",
         path,
-        common::EXE,
+        common::bin_exe(),
     ];
     argv.extend_from_slice(args);
     e.detached(&argv, "")
@@ -2435,5 +2486,5 @@ fn only_a_lightbulb_version_line_counts_as_the_installed_version() {
     let o = e.run(&["setup", "--no-model", "--no-downgrade"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(!out(&o).contains("Kept"), "{}", out(&o));
-    assert!(std::fs::read(&canon).unwrap() == std::fs::read(EXE).unwrap());
+    assert!(std::fs::read(&canon).unwrap() == std::fs::read(bin_exe()).unwrap());
 }

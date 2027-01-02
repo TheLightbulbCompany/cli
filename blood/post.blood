@@ -1,0 +1,315 @@
+/// Mail between the socket and the store: `send`, `receipt`, `inbox` and pushing to a session.
+/// Port of the mail half of `src/daemon/ipc.rs`.
+namespace bloodline
+
+const KINDS: [str; 5] = ["message", "assign", "result", "cancel", "progress"]
+const MAX_DEADLINE_S: i64 = 14_400
+/// How long `send` waits for a teammate's computer to confirm.
+const SETTLE_NS: u64 = 5_000_000_000
+
+pub fn send_op(d: Daemon, who: Caller, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    if field(b, "from") is .Some(f) && is_person(f) { must_be_person(d, who)? }
+    if !get(b, "files").is_null() { must_be_person(d, who)? }
+    let from = field(b, "from") ?? fail nope("bad_request")
+    let text = field(b, "text") ?? fail nope("bad_request")
+    let rid = field(b, "request_id") ?? fail nope("bad_request")
+    let me = d.identity.short
+    let kind = "message"
+    if !get(b, "kind").is_null() {
+        kind = text_of(b, "kind")
+        let known = false
+        for k in KINDS { if k == kind { known = true } }
+        if !known { fail nope("unsupported") }
+    }
+    let to: Option<str> = .None
+    if field(b, "to") is .Some(x) { to = .Some(qualify(me, x) ?? fail refusal("bad_address")) }
+    else if field(b, "reply_to") is .None { fail nope("bad_request") }
+    if valid_name(from) { from = "$me/$from" }
+    let plain_kind = kind == "message" && get(b, "status").is_null()
+    let for_spark = (to is .Some(x) && is_spark(x)) || (is_spark(from) && (kind == "result" || kind == "progress" || kind == "cancel"))
+    if !plain_kind && !for_spark && !d.state.with({ mut s => s.config.network_workers }) { fail nope("unsupported") }
+    // What cannot be read as a caller is no claim here.
+    let claimed: Option<(u32, u64)> = claimed_of(b) catch { Nope { .. } => .None }
+    must_own(d, who, claimed, from)?
+    let meta = without(meta_of(b), "deadline_at")
+    for k in ["done_when", "repo", "branch", "status", "reason"] { if field(b, k) is .None { meta = without(meta, k) } }
+    if kind == "assign" {
+        let secs: i64 = 3600
+        if !get(b, "deadline_s").is_null() { secs = int_of(b, "deadline_s") ?? fail nope("bad_request") }
+        if secs < 1 || secs > MAX_DEADLINE_S { fail nope("bad_request") }
+        meta = with(meta, "deadline_at", jn(now() + secs))
+    }
+    let files = staged_files(d, b)?
+    let draft = Draft { from: from.clone(), to, text, request_id: rid.clone(), reply_to: field(b, "reply_to"), kind, meta }
+    let (r, id) = d.state.with { mut s =>
+        match s.store.prepare(draft, now())? {
+            .Done(r) => (r, ""),
+            .Go(m) => if files is .Some(f) && checked_files(f, m.to_key, m.kind) is .Some(_) {
+                // A copy may have gone since: nothing is stored yet, so the same request may be sent again.
+                if !has_all(d, f) { fail Nope { code: "internal", more: obj([("reason", js("file_gone"))]) } }
+                (dispatch(d, s, Message { files: f, ..m.clone() })?, m.id.clone())
+            } else { (s.store.refuse(from, rid, "unsupported", .None, now())?, "") },
+        }
+    }
+    let to = r.to.clone() ?? ""
+    if id != "" && member_of(to) == me && new_harness(to) is .Some(_) { worker_mail(d, id, r.state, from) }
+    else if r.state == "stored" && id != "" && is_spark(to) { release_mail(d, id) } else { wake(d, r) }
+    poke(d)
+    obj([("receipt", finish(d, from, r, is_true(b, "wait"))?)])
+}
+
+/// Puts a checked message where it goes. One for a new worker or for Spark still needs what
+/// `send_op` does after it, with the lock let go.
+pub fn dispatch(d: Daemon, s: State, m: Message) -> Receipt needs { World } fails { Nope, Failed } {
+    let prefix = member_of(m.to_key)
+    if prefix != d.identity.short {
+        let to = s.roster.by_short(prefix) ?? fail nope("not_member")
+        return s.store.enqueue(d.identity, m, to)?
+    }
+    let spark_ask = m.kind == "assign" && is_spark(m.to_key)
+    if spark_ask && s.store.session(m.to_key)? is .None { return s.store.refuse(m.from_key, m.request_id, "no_worker", .None, now())? }
+    if new_harness(m.to_key) is .Some(_) {
+        let t = s.store.db.tx() { take_worker_mail(s, d.identity.short, m, now())? }?
+        if t is .Refused(why) { return s.store.refuse(m.from_key, m.request_id, why, .None, now())? }
+        return s.store.receipt(m.from_key, m.request_id)? ?? fail Failed { why: "receipt missing" }
+    }
+    if spark_ask {
+        // In no mailbox yet: `release_mail` puts it there.
+        let cap = m.sent_at + s.config.workers_max_deadline_s
+        let new_meta = if int_of(m.meta, "deadline_at") is .Some(x) { with(m.meta, "deadline_at", jn(std.num.min(x, cap))) } else { m.meta.clone() }
+        s.store.db.tx() {
+            s.store.put_message(Message { meta: new_meta.clone(), ..m.clone() })?
+            let _ = s.store.advance(m.from_key, m.request_id, "stored", .None, .None, m.sent_at)?
+        }?
+        return s.store.receipt(m.from_key, m.request_id)? ?? fail Failed { why: "receipt missing" }
+    }
+    s.store.store_local(m)?
+}
+
+/// Tells whoever waits that a message is stored, and pushes it when its reader takes that.
+pub fn wake(d: Daemon, r: Receipt) needs { World } {
+    if r.state == "stored" && r.to is .Some(to) { stored(d, to) }
+}
+pub fn stored(d: Daemon, to: str) needs { World } {
+    ring(d)
+    let rest = rest_of(to) ?? ""
+    if rest.starts_with("claude:") || rest.starts_with("codex:") { spawn(d, .Deliver(to.clone())) }
+}
+
+/// Pushes what waits for `to`, one at a time, while its session takes it.
+pub fn deliver(d: Daemon, to: str) needs { World } {
+    try {
+        let rows = d.state.with { mut s => s.store.sessions()? }
+        let .Some(session) = all_live(rows, .None, d.claude_home, d.identity.short).find({ s => s.key == to && s.tier == "push" }) else { return }
+        loop {
+            // One push at a time: this one waits its turn, and then tries even when that one failed.
+            let (busy, next) = d.state.with { mut s =>
+                let none: Option<Message> = .None
+                if s.pushing.contains(to) { return (true, none) }
+                let w = s.store.waiting(to, now())?
+                if w.is_empty() { return (false, none) }
+                s.pushing.push(to.clone())
+                (false, .Some(w[0].clone()))
+            }
+            if busy {
+                if d.is_stopping() { return }
+                sleep_ms(5)
+                continue
+            }
+            let .Some(m) = next else { return }
+            let why = ""
+            try {
+                let text = framed_kind(asked_by_request(d, m)?, sender_label(d, m))
+                if session.provider == "claude" { push_claude(session, text)? } else { push_codex(session, text)? }
+            } catch { Failed { why: w } => why = w }
+            let took = d.state.with { mut s =>
+                s.pushing.retain { k => k != to }
+                s.push_failed.retain { k => k != to }
+                if why == "" { s.store.take_these(to, [m], now())?.len() > 0 } else {
+                    s.push_failed.push(to.clone())
+                    false
+                }
+            }
+            ring(d)
+            if why != "" { log("push to $to: $why") }
+            if !took { return }
+        }
+    } catch { Failed { why } => log("push to $to: $why") }
+}
+
+/// `m` with the request id of what it answers, which is what an agent knows it by.
+priv fn asked_by_request(d: Daemon, m: Message) -> Message needs { World } fails { Failed } {
+    let .Some(id) = m.reply_to else { return m.clone() }
+    let p = d.state.with { mut s => s.store.message(id)? }
+    let rid: Option<str> = if p is .Some(x) { .Some(x.request_id.clone()) } else { .None }
+    Message { reply_to: rid, ..m.clone() }
+}
+
+/// What a teammate's session says it is, for a mailbox with a name.
+priv fn declared(s: State, from: str) -> Option<str> {
+    for l in s.latest { for x in l.sessions { if text_of(x, "session_id") == from { return field(x, "agent") } } }
+    .None
+}
+pub fn sender_label(d: Daemon, m: Message) -> str {
+    d.state.with { mut s =>
+        let from = sender_address(d.identity.short, m)
+        label(s.roster, d.identity.key, from, declared(s, from))
+    }
+}
+
+/// The messages as `inbox` returns them.
+pub fn records(d: Daemon, messages: Vec<Message>) -> Vec<std.json.Value> needs { World } fails { Failed } {
+    let out: Vec<std.json.Value> = []
+    for m in messages {
+        let asked = asked_by_request(d, m)?
+        let l = sender_label(d, m)
+        let from = member_of(sender_address(d.identity.short, m))
+        let (person, verified, computer) = d.state.with { mut s =>
+            if s.roster.by_short(from) is .Some(p) { (member_name(p), p.key == d.identity.key, p.computer.clone()) } else { (user_name(d.v), true, s.config.computer.clone()) }
+        }
+        out.push(obj([("id", js(m.id)), ("request_id", js(m.request_id)), ("from", js(m.from_key)), ("to", js(m.to_key)), ("kind", js(m.kind)), ("thread", jo(m.thread)),
+            ("hops", jn(m.hops)), ("text", js(m.body)), ("sent_at", jn(m.sent_at)), ("label", js(l)), ("person", js(person)), ("person_verified", jb(verified)),
+            ("computer", js(computer)), ("reply_to", jo(m.reply_to)), ("reply_to_request", jo(asked.reply_to)), ("status", get(m.meta, "status")), ("reason", get(m.meta, "reason")),
+            ("done_when", get(m.meta, "done_when")), ("deadline_at", get(m.meta, "deadline_at")), ("framed", js(framed_kind(asked, l)))]))
+    }
+    out
+}
+
+pub fn receipt_op(d: Daemon, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let from = field(b, "from") ?? fail nope("bad_request")
+    let rid = field(b, "request_id") ?? fail nope("bad_request")
+    let (got, kind) = d.state.with { mut s => (s.store.receipt(from, rid)?, s.store.kind_of(from, rid)?) }
+    let r = got ?? fail nope("not_found")
+    obj([("receipt", finish(d, from, r, false)?), ("kind", jo(kind))])
+}
+
+/// A receipt with what else its sender should know: the thread, and where a teammate's mail is.
+pub fn finish(d: Daemon, from: str, first: Receipt, wait: bool) -> std.json.Value needs { World } fails { Failed } {
+    let to = first.to.clone() ?? ""
+    let short = member_of(to)
+    let (thread, member) = d.state.with { mut s =>
+        let m: Option<Member> = if short == d.identity.short { .None } else { s.roster.by_short(short) }
+        (s.store.thread_of(from, first.request_id)?, m)
+    }
+    let r = first.clone()
+    if member is .Some(m) && wait { r = settle(d, from, r, m.key)? }
+    let v = r.json()
+    if thread is .Some(x) { v = with(v, "thread", js(x)) }
+    if (r.state == "queued" || r.state == "stored") && to != "" && known_ended(d, to, member)? { v = with(v, "ended", jb(true)) }
+    let .Some(m) = member else { return v }
+    d.state.with { mut s =>
+        v = with(v, "where", js(m.computer))
+        v = with(v, "person", js(if m.person_id == s.roster.person_of(d.identity.key) { "you" } else { member_name(m) }))
+        if new_harness(to) is .Some(h) { v = with(v, "harness", js(h)) }
+        if is_spark(to) { v = with(v, "spark", jb(true)) }
+        v = with(v, "online", jb(s.peers.online.contains(m.key)))
+        for l in s.latest { if l.member == m.key { for x in l.sessions { if text_of(x, "session_id") == to { v = with(v, "tier", get(x, "tier")) } } } }
+        if r.state == "queued" && r.at is .Some(at) { v = with(v, "until", jn(at + HOLD_S)) }
+    }
+    v
+}
+
+priv fn known_ended(d: Daemon, to: str, member: Option<Member>) -> bool needs { World } fails { Failed } {
+    if member is .Some(m) {
+        return d.state.with { mut s =>
+            let said = false
+            for l in s.latest {
+                if l.member == m.key { said = l.ended.any({ e => text_of(e, "session_id") == to }) && !l.sessions.any({ x => text_of(x, "session_id") == to }) }
+            }
+            said
+        }
+    }
+    let row = d.state.with { mut s => s.store.any_session(to)? }
+    if !(row is .Some(r) && r.ended_at is .Some(_)) { return false }
+    !live_sessions(d)?.any({ s => s.key == to })
+}
+
+/// Waits a little for a teammate's computer that is online to confirm.
+priv fn settle(d: Daemon, from: str, first: Receipt, member: str) -> Receipt needs { World } fails { Failed } {
+    let r = first.clone()
+    let end = std.sys.Clock.now() + SETTLE_NS
+    while r.state == "queued" && std.sys.Clock.now() < end {
+        let (online, got) = d.state.with { mut s => (s.peers.online.contains(member), s.store.receipt(from, r.request_id)?) }
+        if got is .Some(x) { r = x.clone() }
+        if !online || r.state != "queued" { break }
+        // ponytail: looks again every 20 ms; give the ack a bell if this shows.
+        sleep_ms(20)
+    }
+    r
+}
+
+pub fn peek_or_ack(d: Daemon, who: Caller, op: str, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let key = field(b, "key") ?? fail nope("bad_request")
+    let claimed = claimed_of(b)?
+    if claimed is .None { fail nope("bad_request") }
+    must_own(d, who, claimed, key)?
+    // The first message may be on its way to the session right now.
+    while d.state.with({ mut s => s.pushing.contains(key) }) { sleep_ms(5) }
+    if op == "inbox.peek" {
+        let w = d.state.with { mut s => s.store.waiting(key, now())? }
+        return obj([("messages", jlist(records(d, w)?))])
+    }
+    let ids = get(b, "ids")
+    if !ids.is_array() { fail nope("bad_request") }
+    let want: Vec<str> = []
+    for i in items(ids) { want.push((i.as_str() ?? fail nope("bad_request")).clone()) }
+    let n = d.state.with { mut s =>
+        let w = s.store.waiting(key, now())?
+        w.retain { m => want.contains(m.id) }
+        s.store.take_these(key, w, now())?.len()
+    }
+    poke(d)
+    obj([("acked", jn(n.to_i64()))])
+}
+
+/// Takes what waits for a mailbox, or waits up to `wait_secs` for it.
+pub fn inbox(d: Daemon, mut p: Peer, b: std.json.Value) -> std.json.Value needs { World } fails { Nope, Failed } {
+    let key = field(b, "key") ?? fail nope("bad_request")
+    let claimed = claimed_of(b)?
+    let me = d.identity.short
+    if valid_name(key) { key = "$me/$key" }
+    must_own(d, p.who, claimed, key)?
+    let wait: i64 = 0
+    if !get(b, "wait_secs").is_null() { wait = int_of(b, "wait_secs") ?? fail nope("bad_request") }
+    if wait < 0 || wait > 600 { fail nope("bad_request") }
+    if !get(b, "files_to").is_null() {
+        let f = text_of(b, "files_to")
+        if !is_absolute(f) || !is_dir(f) { fail nope("bad_request") }
+    }
+    let rest = rest_of(key) ?? ""
+    if member_of(key) == me && valid_name(rest) && rest != "terminal" { d.state.with { mut s => s.store.put_session(name_row(key))? } }
+    let end = std.sync.wait_clock_ns() + wait.to_u64() * 1_000_000_000
+    loop {
+        if p.hung_up(d)? { return obj([("messages", jlist([]))]) }
+        let files: Vec<(str, std.json.Value, bool)> = []
+        let (lapsed, got) = d.state.with { mut s =>
+            let lapsed = s.store.expire_assignments(me, now())?
+            let none: Vec<Message> = []
+            if s.pushing.contains(key) { return (lapsed, none) }
+            let w = s.store.waiting(key, now())?
+            // Copied out before they are taken, so a message is never gone with its files not there.
+            let told: Vec<(str, std.json.Value, bool)> = []
+            for m in w {
+                if m.files.is_empty() { continue }
+                let f = deliver_files(d, m, field(b, "files_to"))
+                told.push((m.id.clone(), f.0, f.1))
+            }
+            // Once more, right before they are taken: one that hung up meanwhile gets none.
+            if !w.is_empty() && p.hung_up(d)? { return (lapsed, none) }
+            let got = s.store.take_these(key, w, now())?
+            for m in got { if told.any({ x => x.0 == m.id && x.2 }) { drop_copies(d, s, m)? } }
+            files = told
+            (lapsed, got)
+        }
+        for x in lapsed { stored(d, x.0) }
+        if got.len() > 0 {
+            poke(d)
+            let out = records(d, got)?
+            for i in 0..got.len() { if files.find({ x => x.0 == got[i].id }) is .Some(x) { out[i] = with(out[i], "files", x.1) } }
+            return obj([("messages", jlist(out))])
+        }
+        if d.is_stopping() { return obj([("messages", jlist([]))]) }
+        // A client that already sent its next request is not watched.
+        if !p.wait(d, p.rx.len() == 0, .Some(end))? { return obj([("messages", jlist([]))]) }
+    }
+}

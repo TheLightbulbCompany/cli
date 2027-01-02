@@ -1,0 +1,262 @@
+/// The local embedding model: potion-base-8M, a table of one vector per word piece whose mean is a
+/// text's vector. Port of `src/embed_model.rs` and of what `model2vec-rs` and `tokenizers` do for it;
+/// the arithmetic keeps their order, so the vectors are the same bits.
+namespace bloodline
+
+pub const DIM: u64 = 256
+const MODEL_TOKENS: u64 = 512
+const WORD_MAX: u64 = 100
+
+/// Characters `lo` to `hi`, `step` apart, and what the first of them becomes: the others move as far.
+priv struct CharRule { lo: u32, hi: u32, step: u32, to: Vec<u32> }
+
+pub struct Model {
+    ids: Map<str, u32>
+    /// The vectors, as the file holds them: little-endian `f32`s from `at`.
+    raw: Vec<u8>
+    at: u64
+    unknown: u32
+    /// What a text is cut to before it is read.
+    chars_max: u64
+    special: Vec<(str, u32)>
+    drop: Vec<CharRule>
+    space: Vec<CharRule>
+    alone: Vec<CharRule>
+    punct: Vec<CharRule>
+    moved: Vec<CharRule>
+}
+
+/// The model of this process: read at its first use, once; a failure is kept until a restart.
+pub enum ModelSlot { Untried, Broken, Ready(Model) }
+
+priv fn hex_u32(s: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u32()
+        n = n * 16 + (if c >= 97 { c - 87 } else { c - 48 })
+    }
+    n
+}
+priv fn char_rules(text: str) -> Vec<CharRule> {
+    let out: Vec<CharRule> = []
+    for w in text.split(" ") {
+        let p = split_once(w, ">") ?? (w.clone(), "")
+        let q = split_once(p.0, "/") ?? (p.0.clone(), "1")
+        let r = split_once(q.0, "-") ?? (q.0.clone(), q.0.clone())
+        out.push(CharRule { lo: hex_u32(r.0), hi: hex_u32(r.1), step: hex_u32(q.1), to: [hex_u32(x) for x in p.1.split(",") if x != ""] })
+    }
+    out
+}
+priv fn rule_for(rules: Vec<CharRule>, c: u32) -> Option<u64> {
+    let a: u64 = 0
+    let b = rules.len()
+    while a < b {
+        let m = (a + b) / 2
+        if rules[m].hi < c { a = m + 1 } else { b = m }
+    }
+    if a < rules.len() && rules[a].lo <= c && (c - rules[a].lo) % rules[a].step == 0 { .Some(a) } else { .None }
+}
+
+/// The model in `dir`; fails when a file is missing or is not one.
+pub fn Model.load(dir: str) -> Model needs { World } fails { Failed } {
+    let bad = Failed { why: "not a model" }
+    let config = parse_json(read_opt("$dir/config.json") ?? "") ?? fail bad
+    // `normalize` is on in the one model this reads; another is refused, not misread.
+    if !config.is_object() || bool_of(config, "normalize") == .Some(false) { fail Failed { why: "an unknown model" } }
+    let tok = parse_json(read_opt("$dir/tokenizer.json") ?? "") ?? fail Failed { why: "tokenizer.json" }
+    let words = get(tok, "model")
+    let ids: Map<str, u32> = Map.new()
+    let lens: Vec<u64> = []
+    let .Some(vocab) = words.get_view("vocab") else { fail Failed { why: "tokenizer.json" } }
+    if vocab is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let n = values[i].as_i64() ?? fail Failed { why: "tokenizer.json" }
+            lens.push(keys[i].len())
+            ids.insert(keys[i].clone(), n.to_u32())
+        }
+    }
+    if ids.len() == 0 || text_of(words, "type") != "WordPiece" || text_of(get(tok, "normalizer"), "type") != "BertNormalizer" { fail Failed { why: "an unknown tokenizer" } }
+    lens.sort()
+    let unknown = ids.lookup(text_of(words, "unk_token")) ?? fail Failed { why: "tokenizer.json" }
+    let special = [(text_of(x, "content"), (int_of(x, "id") ?? 0).to_u32()) for x in list_of(tok, "added_tokens")]
+    let raw = std.sys.Fs.read("$dir/model.safetensors") catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    if raw.len() < 8 { fail Failed { why: "model.safetensors" } }
+    let head = std.bytes.load_u64_le(raw, 0)
+    if head > raw.len() - 8 { fail Failed { why: "model.safetensors" } }
+    let about = get(parse_json(std.text.from_utf8_lossy(raw.view_range(8, 8 + head))) ?? jnull(), "embeddings")
+    let shape = [x.as_i64() ?? 0 for x in list_of(about, "shape")]
+    let where_ = [x.as_i64() ?? 0 for x in list_of(about, "data_offsets")]
+    let width = DIM.to_i64()
+    if text_of(about, "dtype") != "F32" || shape.len() != 2 || shape[1] != width || where_.len() != 2 || shape[0] < 0 || where_[0] < 0 { fail Failed { why: "model.safetensors" } }
+    let at = 8 + head + where_[0].to_u64()
+    if where_[1] - where_[0] != shape[0] * width * 4 || at + shape[0].to_u64() * DIM * 4 > raw.len() { fail Failed { why: "model.safetensors" } }
+    for n in ids.values_view() { if n.to_i64() >= shape[0] { fail Failed { why: "the words and vectors do not match" } } }
+    Model {
+        ids, raw, at, unknown, chars_max: MODEL_TOKENS * lens[lens.len() / 2], special,
+        drop: char_rules(UNI_DROP), space: char_rules(UNI_SPACE), alone: char_rules(UNI_ALONE), punct: char_rules(UNI_PUNCT), moved: char_rules(UNI_MAP),
+    }
+}
+
+/// The word pieces of one word; none when it has a part the model does not know.
+priv fn Model.pieces(m: Model, word: str, mut out: Vec<u32>) {
+    if word == "" || char_count(word) > WORD_MAX { return }
+    let from: u64 = 0
+    let kept = out.len()
+    while from < word.len() {
+        let to = word.len()
+        let found: Option<u32> = .None
+        while to > from && found is .None {
+            found = if from == 0 { m.ids.lookup_str(word[..to]) } else { m.ids.lookup("##${word[from..to]}") }
+            if found is .None {
+                to -= 1
+                while !word.is_char_boundary(to) { to -= 1 }
+            }
+        }
+        let .Some(id) = found else { out.truncate(kept); return }
+        out.push(id)
+        from = to
+    }
+}
+
+/// The words of plain text: lower case, no accents, punctuation and Chinese characters on their own.
+priv fn Model.read_words(m: Model, text: str, mut out: Vec<u32>) {
+    let word = ""
+    for c in text.chars() {
+        let to: Vec<u32> = []
+        let alone = false
+        if c >= 97 && c <= 122 { word.push_scalar(c); continue }
+        if c >= 65 && c <= 90 { word.push_scalar(c + 32); continue }
+        if rule_for(m.space, c) is .Some(_) {
+            m.pieces(word, mut out)
+            word = ""
+            continue
+        }
+        if rule_for(m.drop, c) is .Some(_) { continue }
+        if c >= 44032 && c <= 55203 {
+            // A Korean syllable is its two or three letters.
+            let s = c - 44032
+            to.push(4352 + s / 588)
+            to.push(4449 + s % 588 / 28)
+            if s % 28 > 0 { to.push(4519 + s % 28) }
+        } else if rule_for(m.alone, c) is .Some(_) {
+            let x: u32 = c
+            to.push(x)
+            alone = true
+        } else if rule_for(m.moved, c) is .Some(i) {
+            for x in m.moved[i].to { to.push(x + (if m.moved[i].to.len() == 1 { c - m.moved[i].lo } else { 0 })) }
+        } else {
+            let x: u32 = c
+            to.push(x)
+        }
+        for x in to {
+            if x == 32 || alone || rule_for(m.punct, x) is .Some(_) {
+                m.pieces(word, mut out)
+                word = ""
+                if x != 32 { m.pieces(std.text.from_scalar(x), mut out) }
+            } else { word.push_scalar(x) }
+        }
+    }
+    m.pieces(word, mut out)
+}
+
+/// The ids of `text`'s word pieces, the unknown ones left out.
+pub fn Model.tokens(m: Model, text: str) -> Vec<u32> {
+    let left = take_chars(text, m.chars_max)
+    let out: Vec<u32> = []
+    // "[CLS]" and the like in a text are the model's own marks.
+    loop {
+        let first: Option<(u64, u64)> = .None
+        for i in 0..m.special.len() {
+            let at = left.find(m.special[i].0) catch { NotFound { .. } => continue }
+            if first is .None || (first is .Some(f) && at < f.0) { first = .Some((at, i)) }
+        }
+        let .Some(f) = first else { break }
+        m.read_words(left[..f.0], mut out)
+        out.push(m.special[f.1].1)
+        left = left[f.0 + m.special[f.1].0.len()..].clone()
+    }
+    m.read_words(left, mut out)
+    out.retain { n => n != m.unknown }
+    if out.len() > MODEL_TOKENS { out.truncate(MODEL_TOKENS) }
+    out
+}
+
+/// `text` as `DIM` numbers of length one together; all zero when no word is known.
+pub fn Model.encode(m: Model, text: str) -> Vec<f32> {
+    let sum: Vec<f32> = Vec.filled(DIM, 0.0)
+    let ids = m.tokens(text)
+    for id in ids {
+        let from = m.at + id.to_u64() * DIM * 4
+        for i in 0..DIM { sum[i] = sum[i] + std.f32.from_bits(std.bytes.load_u32_le(m.raw, from + i * 4)) }
+    }
+    let n = (if ids.len() == 0 { 1 } else { ids.len() }).to_f32()
+    let square: f32 = 0.0
+    for i in 0..DIM {
+        sum[i] = sum[i] / n
+        square += sum[i] * sum[i]
+    }
+    let long = std.f32.max(std.f32.sqrt(square), 0.000000000001)
+    for i in 0..DIM { sum[i] = sum[i] / long }
+    sum
+}
+
+pub fn model_in(dir: str) -> bool needs { std.sys.Fs } { is_file("$dir/model/model.safetensors") }
+
+/// `text`'s vector, when there is a model that loads. Takes the model's lock: never call it inside
+/// `d.state`'s.
+pub fn embed(d: Daemon, text: str) -> Option<Vec<f32>> needs { World } {
+    let dir = d.v.dir.clone()
+    if !model_in(dir) { return .None }
+    d.model.with { mut slot =>
+        if slot is .Untried {
+            slot = try { ModelSlot.Ready(Model.load("$dir/model")?) } catch { Failed { why } => {
+                log("embed: the model did not load: $why")
+                ModelSlot.Broken
+            } }
+        }
+        if slot is .Ready(m) { .Some(m.encode(text)) } else { .None }
+    }
+}
+
+pub fn cosine(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    let dot: f32 = 0.0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        x += a[i] * a[i]
+        y += b[i] * b[i]
+    }
+    let n = std.f32.sqrt(x) * std.f32.sqrt(y)
+    if n == 0.0 { 0.0 } else { dot / n }
+}
+
+/// A vector as `memory_vec` and `turns_vec` keep it.
+pub fn to_blob(v: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len() * 4)
+    for x in v { out.push_u32_le(std.f32.to_bits(x)) }
+    out
+}
+/// The vector in a blob; `None` when it is not one of this model's.
+pub fn from_blob(b: Vec<u8>) -> Option<Vec<f32>> {
+    if b.len() != DIM * 4 { return .None }
+    .Some([std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)) for i in 0..DIM])
+}
+
+test "a text is read as the model's words, and a vector survives its blob" {
+    let m = Model {
+        ids: Map.new(), raw: Vec.filled(9 * DIM * 4, 0), at: 0, unknown: 1, chars_max: 100, special: [("[CLS]", 2)],
+        drop: char_rules(UNI_DROP), space: char_rules(UNI_SPACE), alone: char_rules(UNI_ALONE), punct: char_rules(UNI_PUNCT), moved: char_rules(UNI_MAP),
+    }
+    let n: u32 = 3
+    for w in ["cafe", "un", "##do", "!", "中", "ᄒ"] {
+        m.ids.insert(w.clone(), n)
+        n += 1
+    }
+    assert m.tokens("Café undo!") == [3, 4, 5, 6]
+    assert m.tokens("中中 [CLS]unknown UN") == [7, 7, 2, 4]
+    assert m.encode("nothing here")[0] == 0.0
+    let v: Vec<f32> = Vec.filled(DIM, 0.5)
+    assert from_blob(to_blob(v)) == .Some(v.clone()) && from_blob([1, 2]) is .None
+    assert cosine(v, v) == 1.0 && cosine([1.0, 0.0], [0.0, 2.0]) == 0.0
+}

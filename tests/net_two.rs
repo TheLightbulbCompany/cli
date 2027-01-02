@@ -15,7 +15,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{addr, endpoint, peers, seed_pair, start_pair, until, Env, Peer, EXE};
+use common::{addr, bin_exe, endpoint, peers, seed_pair, start_pair, until, Env, Peer};
 
 const PAGE_BYTES: usize = 512 * 1024;
 
@@ -316,7 +316,7 @@ async fn removed_member_connection_is_closed_on_removal() {
     let p = synced(&ep, &a, &admit).await;
     until(2, "A sees B online", || a.status()["peers"]["online"] == 1);
 
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     // Told first (the `remove`, nothing after it), then closed even though it never closes.
     let mut p = p;
@@ -348,7 +348,7 @@ async fn removal_inside_the_gate_closes_the_connection() {
     let conn = ep.connect(addr(&a), ALPN).await.unwrap();
     // A holds its gate 1.5 s after the handshake; the removal lands in that window and
     // waits for the adoption, so its install closes the adopted connection.
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     tokio::time::timeout(Duration::from_secs(3), conn.closed())
         .await
@@ -455,7 +455,7 @@ async fn removed_member_is_told() {
     b.send(&sb, &sa, "queued at removal", "r1", None);
     assert_eq!(b.state(&sb, "r1"), "queued");
 
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     until(10, "B is on its own network", || {
         b.ask(json!({"id": 1, "op": "team.get"}))["members"]
@@ -468,7 +468,7 @@ async fn removed_member_is_told() {
         (&json!("refused"), &json!("not_member")),
         "{r}"
     );
-    let o = b.detached(&[EXE, "team"], "");
+    let o = b.detached(&[bin_exe(), "team"], "");
     let text = common::out(&o);
     let today = &lightbulb::date::utc(common::now_s())[..10];
     let line = format!(
@@ -483,7 +483,7 @@ async fn removed_member_is_told() {
         "{log}"
     );
     // Alone now, there is nothing to leave.
-    let o = b.detached(&[EXE, "leave"], "y\n");
+    let o = b.detached(&[bin_exe(), "leave"], "y\n");
     assert!(o.status.success(), "{}", common::err(&o));
     assert_eq!(
         common::out(&o),
@@ -504,7 +504,7 @@ async fn a_removed_members_addresses_are_forgotten() {
         std::fs::read_to_string(&file).is_ok_and(|t| t.contains(&bob))
     });
     assert_private(&file);
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     let kept = std::fs::read_to_string(&file).unwrap();
     assert!(!kept.contains(&bob), "{kept}");
@@ -541,7 +541,7 @@ async fn removed_member_hears_its_removal_and_nothing_after() {
     let (a, b) = (Env::new(), Env::new());
     let [genesis, _] = seed_pair(&a, &b);
     a.daemon(false, "", &[]);
-    let o = a.detached(&[EXE, "remove", "bob"], "");
+    let o = a.detached(&[bin_exe(), "remove", "bob"], "");
     assert!(o.status.success(), "{}", common::err(&o));
     let later = common::invite(&a, "reusable");
     let later = lightbulb::ticket::decode(&later).unwrap().ticket_id;

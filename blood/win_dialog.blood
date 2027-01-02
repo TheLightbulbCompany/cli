@@ -1,0 +1,188 @@
+/// The question the service asks the person on Windows, shown by this same program: the service starts
+/// `bloodline ask-person` and reads what that child prints. Nobody else's `ask-person` is heard. Port of
+/// `src/os/windows/dialog.rs`.
+namespace bloodline
+
+@target(os: "windows")
+pub shareable extern service WinUi {
+    fn task_dialog(@ptr config: [u8], @ptr mut pressed: [u8], radio: u64, checked: u64) -> i32 = "TaskDialogIndirect";
+    fn send(window: u64, message: u32, w: u64, l: i64) -> i64 = "SendMessageW";
+    fn front() -> u64 = "GetForegroundWindow";
+    fn to_front(window: u64) -> i32 = "SetForegroundWindow";
+    fn place(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn sharp() -> i32 = "SetProcessDPIAware";
+    fn station() -> u64 = "GetProcessWindowStation";
+    fn desktop(thread: u32) -> u64 = "GetThreadDesktop";
+    fn thread() -> u32 = "GetCurrentThreadId";
+    fn about(of: u64, what: i32, @ptr mut into: [u8], n: u32, needed: u64) -> i32 = "GetUserObjectInformationW";
+    fn make_context(@ptr about: [u8]) -> u64 = "CreateActCtxW";
+    fn use_context(context: u64, mut cookie: u64) -> i32 = "ActivateActCtx";
+    @c_symbol("lb_win_on_event")
+    fn on_event() -> std.ffi.CFn<fn(u64, u32, u64, i64, i64) -> i32>;
+}
+
+/// How long the question stays up, in milliseconds.
+const DIALOG_MS: u64 = 600_000
+/// How long the dialog has the keyboard before a button other than the first can be pressed: what a
+/// person was typing into another window (Tab, Enter) must not be a yes.
+const SETTLE_MS: u64 = 1_500
+/// The first button's id, the others' after it: none is an id Windows uses itself (Esc and the close box
+/// answer 2).
+const FIRST_BUTTON: u32 = 100
+
+/// What `on_event` keeps, eight bytes each: how many buttons, whether time ran out, when the dialog last
+/// came to the front (`NEVER` while it is behind), whether every button can be pressed.
+const BUTTONS: u64 = 0
+const GAVE_UP: u64 = 8
+const FRONT_SINCE: u64 = 16
+const READY: u64 = 24
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The dialog with a manifest of its own, that names the version of Windows' controls which has it.
+const CONTROLS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency></assembly>"
+
+/// `bloodline ask-person -- <title> <text> <button>..`: prints the answer as `answer_of` reads it. The
+/// exit code: 0 with an answer or when nobody gave one in time, 1 where nobody can be asked.
+pub fn ask_person_here(args: Vec<str>) -> u8 needs { World, WinUi } {
+    if args.len() < 3 { return 2 }
+    let buttons: Vec<str> = [args[i].clone() for i in 2..args.len()]
+    let r = show_dialog(args[0], args[1], buttons) catch { Failed { why } => {
+        warn("nobody can be asked here: $why")
+        return 1
+    } }
+    say(if r is .Some(b) { "button returned:$b" } else { "gave up:true" })
+    0
+}
+
+/// Whether a person could see a window of this process: not from a service or over ssh, which have a
+/// desktop nobody looks at, nor on a private desktop some program made.
+priv fn on_a_persons_desktop() -> bool needs { Win, WinUi } {
+    let session: u32 = 0
+    if Win.session_id(Win.my_pid(), mut session) == 0 || session == 0 { return false }
+    // UOI_FLAGS: two numbers, then the flags; WSF_VISIBLE
+    let f = zeros(12)
+    if WinUi.about(WinUi.station(), 1, mut f, 12, 0) == 0 || std.bytes.load_u32_le(f, 8) & 1 == 0 { return false }
+    // UOI_NAME. A longer name does not fit, and is not it.
+    let n = zeros(32)
+    if WinUi.about(WinUi.desktop(WinUi.thread()), 2, mut n, 32, 0) == 0 { return false }
+    let name = ""
+    for i in 0..16u64 {
+        if n[i * 2] == 0 { break }
+        name.push(std.text.from_utf8_lossy([n[i * 2]]))
+    }
+    name.lower() == "default"
+}
+
+/// Loads the version of Windows' controls that has the dialog, for this thread.
+priv fn with_new_controls() needs { World, WinUi } fails { Failed } {
+    let me = self_exe()?
+    let file = "${parent_of(me)}\\.dialog-${my_pid()}.manifest"
+    write_mode(file, CONTROLS, 384) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let name = wide_path(file)?
+    let at = win_alloc(name.len() * 2)?
+    let b: Vec<u8> = []
+    for u in name { b.push((u & 255).to_u8()); b.push((u >> 8).to_u8()) }
+    let _ = Win.poke(at, b, b.len())
+    // ACTCTXW: its size, no flags, the file.
+    let a = zeros(56)
+    put(mut a, 0, 56, 4)
+    put(mut a, 8, at, 8)
+    let context = WinUi.make_context(a)
+    let e = Win.last_error()
+    let _ = Win.local_free(at)
+    let _ = remove_file(file)
+    if context == BAD_HANDLE { fail win_why(e) }
+    let cookie: u64 = 0
+    if WinUi.use_context(context, mut cookie) == 0 { fail win_why(Win.last_error()) }
+}
+
+/// Shows `text` and waits: the button pressed, or `None` when time runs out. Enter, Esc and closing the
+/// window are the first of `buttons`; the others work once it has been in front for `SETTLE_MS`.
+priv fn show_dialog(title: str, text: str, buttons: Vec<str>) -> Option<str> needs { World, WinUi } fails { Failed } {
+    if !on_a_persons_desktop() { fail Failed { why: "no desktop" } }
+    with_new_controls()?
+    // All texts, one after another, each at an address that stays; this process ends after the dialog.
+    let hold: Vec<u64> = []
+    let names: Vec<str> = [title.clone(), text.clone()]
+    names.append_cloned(buttons)
+    for s in names {
+        let b: Vec<u8> = []
+        for u in wide(s) { b.push((u & 255).to_u8()); b.push((u >> 8).to_u8()) }
+        let at = win_alloc(b.len())?
+        let _ = Win.poke(at, b, b.len())
+        hold.push(at)
+    }
+    // TASKDIALOG_BUTTON, packed: an id of 4 bytes, an address of 8.
+    let rows = win_alloc(buttons.len() * 12)?
+    for i in 0..buttons.len() {
+        poke_u32(rows + i * 12, FIRST_BUTTON + i.to_u32())
+        poke_u64(rows + i * 12 + 4, hold[i + 2])
+    }
+    let kept = win_alloc(32)?
+    poke_u64(kept + BUTTONS, buttons.len())
+    poke_u64(kept + GAVE_UP, 0)
+    poke_u64(kept + FRONT_SINCE, NEVER)
+    poke_u64(kept + READY, 0)
+    // TASKDIALOGCONFIG, packed: 160 bytes.
+    let c = zeros(160)
+    put(mut c, 0, 160, 4)
+    // CALLBACK_TIMER | ALLOW_DIALOG_CANCELLATION
+    put(mut c, 20, 0x808, 4)
+    put(mut c, 28, hold[0], 8)
+    put(mut c, 52, hold[1], 8)
+    put(mut c, 60, buttons.len(), 4)
+    put(mut c, 64, rows, 8)
+    put(mut c, 72, FIRST_BUTTON.to_u64(), 4)
+    put(mut c, 140, WinUi.on_event().raw(), 8)
+    put(mut c, 148, kept, 8)
+    let _ = WinUi.sharp()
+    let pressed = zeros(4)
+    let r = WinUi.task_dialog(c, mut pressed, 0, 0)
+    if r != 0 { fail Failed { why: "the dialog failed ($r)" } }
+    if at_u64(kept + GAVE_UP) != 0 { return .None }
+    let id = std.bytes.load_u32_le(pressed, 0)
+    let i = if id >= FIRST_BUTTON { (id - FIRST_BUTTON).to_u64() } else { 0u64 }
+    .Some(buttons[if i < buttons.len() { i } else { 0 }].clone())
+}
+
+/// Lets the buttons after the first be pressed, or not.
+priv fn set_ready(kept: u64, dialog: u64, on: bool) needs { Win, WinUi } {
+    poke_u64(kept + READY, if on { 1 } else { 0 })
+    // TDM_ENABLE_BUTTON
+    for i in 1..at_u64(kept + BUTTONS) { let _ = WinUi.send(dialog, 0x46F, FIRST_BUTTON.to_u64() + i, if on { 1 } else { 0 }) }
+}
+
+/// Puts the dialog over every other window as it opens, holds back its yes until the person can have
+/// seen it, and ends it once its time is up. Windows calls this, on the thread that shows the dialog.
+@c_fn("lb_win_on_event")
+pub fn on_event(dialog: u64, event: u32, w: u64, _l: i64, kept: i64) -> i32 needs { Win, WinUi } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let k = kept.to_u64()
+    match event {
+        // TDN_CREATED. Windows may keep the keyboard where the person is typing; the dialog is in front anyway.
+        0 => {
+            set_ready(k, dialog, false)
+            // HWND_TOPMOST; NOMOVE | NOSIZE
+            let _ = WinUi.place(dialog, NEVER, 0, 0, 0, 0, 3)
+            let _ = WinUi.to_front(dialog)
+        }
+        // TDN_TIMER, about five times a second. `w`: how many milliseconds it has been up.
+        4 => {
+            if w >= DIALOG_MS && at_u64(k + GAVE_UP) == 0 {
+                poke_u64(k + GAVE_UP, 1)
+                // TDM_CLICK_BUTTON
+                let _ = WinUi.send(dialog, 0x466, FIRST_BUTTON.to_u64(), 0)
+                return 0
+            }
+            let since = if WinUi.front() != dialog { NEVER } else if at_u64(k + FRONT_SINCE) == NEVER { w } else { at_u64(k + FRONT_SINCE) }
+            poke_u64(k + FRONT_SINCE, since)
+            let on = since != NEVER && w >= since && w - since >= SETTLE_MS
+            if on != (at_u64(k + READY) != 0) { set_ready(k, dialog, on) }
+        }
+        // TDN_BUTTON_CLICKED. However it was pressed, a yes before its time is not taken (S_FALSE) and
+        // the dialog stays.
+        2 => if w > FIRST_BUTTON.to_u64() && at_u64(k + READY) == 0 { return 1 },
+        _ => {}
+    }
+    0
+}

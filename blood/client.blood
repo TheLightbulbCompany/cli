@@ -1,0 +1,262 @@
+/// One blocking connection to the background service, one JSON object a line each way, and
+/// starting that service when it does not run. Port of `Conn` in `src/hook.rs` and of
+/// `ensure_running` in `src/daemon/mod.rs`.
+namespace bloodline
+
+/// `by_agent` goes with each request: the service sees who is above this program, not what it knows of itself.
+pub linear struct Conn { fd: End, next: u64, wait_ms: u64, rx: std.bytes.Bytes, by_agent: bool }
+
+pub fn no_answer(ms: u64) -> str {
+    if std.os.target() is .Windows { return "The background service did not answer in ${ms / 1000} s. Try again." }
+    "The background service did not answer in ${ms / 1000} s. If macOS is asking whether bloodline may read a folder, click Allow, then try again."
+}
+
+
+/// A connection to a service that is known to run.
+pub fn open_conn(v: Vars) -> Conn needs { World } fails { Failed } {
+    let c = dial(v.sock(), 10_000)?
+    c.by_agent = v.agent
+    move c
+}
+
+priv fn dial(sock: str, wait_ms: u64) -> Conn needs { World } fails { Failed } { conn_of(local_dial(sock)?, wait_ms) }
+pub fn conn_of(move fd: End, wait_ms: u64) -> Conn { Conn { fd: move fd, next: 1, wait_ms, rx: std.bytes.Bytes.new(), by_agent: false } }
+
+/// A connection, after starting the service if need be.
+pub fn connect(v: Vars) -> Conn needs { World } fails { Failed } {
+    ensure_running(v)?
+    open_conn(v)?
+}
+
+pub fn Conn.close(move c: Conn) needs { World } {
+    let Conn { fd, .. } = move c
+    fd.close()
+}
+
+/// The next line, without its end; `None` when the other side is done.
+pub fn Conn.line(mut c: Conn) -> Option<str> needs { World } fails { Failed } {
+    let until = std.sys.Clock.now() + c.wait_ms * 1_000_000
+    let seen: u64 = 0
+    loop {
+        if std.bytes.find_byte_opt(c.rx.view_range(seen, c.rx.len()), '\n') is .Some(i) {
+            let line = c.rx.to_str_range(0, seen + i) catch { _ => fail Failed { why: "stream did not contain valid UTF-8" } }
+            c.rx.consume(seen + i + 1)
+            return .Some(line)
+        }
+        seen = c.rx.len()
+        let at = std.sys.Clock.now()
+        // No end for a wait of 0: `listen` waits as long as it takes.
+        let left: Option<u64> = if c.wait_ms == 0 { .None } else if at >= until { .Some(0) } else { .Some((until - at + 999_999) / 1_000_000) }
+        let n = c.fd.read(mut c.rx, left) catch { Failed { why } => fail Failed { why: if why == TIMED_OUT { no_answer(c.wait_ms) } else { why } } }
+        if n == 0 { return .None }
+    }
+}
+
+pub fn Conn.send(mut c: Conn, op: str, body: std.json.Value) needs { World } fails { Failed } {
+    let v = with(with(body, "id", jn(c.next.to_i64())), "op", js(op))
+    if c.by_agent { v = with(v, "by_agent", jb(true)) }
+    let line = v.encode()
+    c.next += 1
+    c.fd.send("$line\n")?
+}
+
+/// Sends `op` with `body` and reads the answer.
+pub fn Conn.call(mut c: Conn, op: str, body: std.json.Value) -> std.json.Value needs { World } fails { Failed } {
+    c.send(op, body)?
+    let line = c.line()? ?? ""
+    if line == "" { fail Failed { why: "EOF while parsing a value at line 1 column 0" } }
+    parse_json(line) ?? fail Failed { why: "expected value at line 1 column 1" }
+}
+
+/// This computer's member key, short.
+pub fn Conn.member(mut c: Conn) -> str needs { World } fails { Failed } {
+    field(c.call("status", obj([]))?, "member_key_short") ?? fail Failed { why: "status without member_key_short" }
+}
+
+priv fn answers_ping(sock: str) -> bool needs { World } {
+    let c = dial(sock, 1000) catch { _ => return false }
+    defer c.close()
+    let r = c.call("ping", obj([])) catch { _ => return false }
+    is_true(r, "ok")
+}
+
+pub fn ensure_running(v: Vars) needs { World } fails { Failed } { ensure_running_within(v, 5)? }
+
+/// Starts the service unless one answers, and waits up to `secs` for it.
+pub fn ensure_running_within(v: Vars, secs: u64) needs { World } fails { Failed } {
+    v.ready()?
+    let sock = v.sock()
+    if answers_ping(sock) { return }
+    if key_mismatch(v.dir) catch { _ => false } { fail Failed { why: KEY_MISMATCH } }
+    let own_dir = v.has("LIGHTBULB_CONNECT_HOME")
+    if std.os.target() is .Windows { return win_ensure_running(v, secs, !own_dir && job_installed(v))? }
+    if !own_dir && job_installed(v) && job_kick(v) {
+        for _ in 0..secs * 10 {
+            if answers_ping(sock) { return }
+            sleep_ms(100)
+        }
+        fail Failed { why: "launchd's daemon did not answer within $secs s" }
+    }
+    let exe = if !own_dir && is_there(canonical_exe(v.home)) { canonical_exe(v.home) } else { self_exe()? }
+    start_daemon(v, exe, secs)?
+}
+
+/// The same with a scheduled task (`installed`), which can say yes to a start that it then cannot make
+/// (nobody is signed in at the screen, only over ssh): then the service is started directly.
+priv fn win_ensure_running(v: Vars, secs: u64, installed: bool) needs { World } fails { Failed } {
+    let (sock, began) = (v.sock(), std.sys.Clock.now())
+    let canon = canonical_exe(v.home)
+    // The task cannot run a program that an update cut short left only aside.
+    if installed { for p in [starter_of(canon), canon.clone()] { restore_missing(p) } }
+    // From a terminal with more rights than the task's, only the task may start it: one started directly
+    // would run with those rights, and so would every worker of its.
+    let up_there = installed && raised()
+    if installed && job_kick(v) {
+        // 2 s of a hook's 5, so that a service started directly still has its turn.
+        let until = std.sys.Clock.now() + (if up_there { secs * 1000 } else { secs * 400 }) * 1_000_000
+        let looked: u64 = 0
+        while std.sys.Clock.now() < until {
+            if answers_ping(sock) { return }
+            sleep_ms(100)
+            looked += 1
+            // Task Scheduler drops a start asked for while the last run is still ending.
+            if looked % 10 == 0 { let _ = job_kick(v) }
+        }
+    }
+    if up_there { fail Failed { why: RAISED } }
+    let past = (std.sys.Clock.now() - began) / 1_000_000_000
+    let exe = if !v.has("LIGHTBULB_CONNECT_HOME") && is_there(canon) { canon } else { self_exe()? }
+    start_daemon(v, exe, if past + 1 < secs { secs - past } else { 1 })?
+}
+/// What an administrator terminal reads when the scheduled task started no service.
+const RAISED: str = "The background service did not start, and Bloodline does not start it with administrator rights. Run this again in a normal PowerShell window. Over SSH, sign in at that computer's screen first."
+
+/// Runs `exe daemon` apart from this program until it answers. The starter runs it when it is there: it
+/// writes what the service says in `daemon.log`. One that finds another service serving gives up by itself
+/// (`LIGHTBULB_CONNECT_DIRECT`).
+priv fn win_start_daemon(v: Vars, exe: str, secs: u64) needs { World } fails { Failed } {
+    let until = std.sys.Clock.now() + secs * 1_000_000_000
+    // The default folder needs no naming, and a service told its folder is not the installed one.
+    let env = ["${e.0}=${e.1}" for e in v.all.entries() if e.0 != "LIGHTBULB_CONNECT_HOME" && e.0 != DIRECT && !is_mark(e.0)]
+    if v.has("LIGHTBULB_CONNECT_HOME") { env.push("LIGHTBULB_CONNECT_HOME=${v.dir}") }
+    env.push("$DIRECT=1")
+    env.sort_by { a, b => a.upper().cmp(b.upper()) }
+    let starter = starter_of(exe)
+    let program = if is_file(starter) { starter } else { exe.clone() }
+    let child = win_start_apart(program, v.dir, env)?
+    let up = false
+    while !up && std.sys.Clock.now() < until {
+        sleep_ms(100)
+        up = answers_ping(v.sock())
+        // It lost the lock to one that has since gone: start another.
+        if !up && win_ended(child) {
+            let _ = Win.close_handle(child)
+            child = win_start_apart(program, v.dir, env)?
+        }
+    }
+    let _ = Win.close_handle(child)
+    if !up { fail Failed { why: "daemon did not start within $secs s" } }
+}
+/// Set for a service that a program started itself on Windows: it waits 3 s for the lock, not for ever.
+/// Whoever started it may be gone and cannot stop it; it would take over much later, perhaps after an
+/// update, as the old program.
+pub const DIRECT: str = "LIGHTBULB_CONNECT_DIRECT"
+
+/// Once an update put another program there, Linux says so in the path: what is there now is meant.
+pub fn self_exe() -> str needs { World } fails { Failed } {
+    let p = std.sys.Process.self_path() catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    if std.os.target() is .Linux { without_end(p, " (deleted)") } else { p }
+}
+
+/// The engine binary the hooks, tool entries and launchd job run.
+pub fn canonical_exe(home: str) -> str { if std.os.target() is .Windows { "$home\\.lightbulb\\connect\\bin\\bloodline.exe" } else { "$home/.lightbulb/connect/bin/bloodline" } }
+/// `exe` under the name it had before 0.12.0. Hooks of sessions that run, Spark and people still use it.
+pub fn old_exe(exe: str) -> str {
+    for end in ["bloodline", "bloodline.exe"] { if exe.ends_with(end) { return "${exe[..exe.len() - end.len()]}${end.replace("bloodline", "lightbulb")}" } }
+    exe.clone()
+}
+
+/// Runs `exe daemon` apart from this program until it answers.
+pub fn start_daemon(v: Vars, exe: str, secs: u64) needs { World } fails { Failed } {
+    let sock = v.sock()
+    if answers_ping(sock) { return }
+    if std.os.target() is .Windows { return win_start_daemon(v, exe, secs)? }
+    let until = std.sys.Clock.now() + secs * 1_000_000_000
+    try {
+        let child = spawn_daemon(v, exe)?
+        let up = false
+        while !up && std.sys.Clock.now() < until {
+            sleep_ms(100)
+            up = answers_ping(sock)
+            if !up && (try child.try_wait()) is .Ok(x) && x is .Some(_) {
+                let _ = try child.close()
+                child = spawn_daemon(v, exe)?
+            }
+        }
+        // Another one was first: ours only waits for the lock.
+        if up && lock_holder(v.dir) is .Some(h) && h != child.pid() { child.abort() } else {
+            match child.detach() {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: left, .. } = move e
+                    left.abort()
+                }
+            }
+        }
+        if !up { fail Failed { why: "daemon did not start within $secs s" } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+        Failed { why } => fail Failed { why },
+    }
+}
+
+priv fn spawn_daemon(v: Vars, exe: str) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+    let log = "${v.dir}/daemon.log"
+    let env = ["${e.0}=${e.1}" for e in v.all.entries() if e.0 != "LIGHTBULB_CONNECT_HOME" && !is_mark(e.0)]
+    env.push("LIGHTBULB_CONNECT_HOME=${v.dir}")
+    let out: std.sys.Stream = .File { path: log, append: true }
+    std.sys.spawn_io(std.sys.Command { program: exe.clone(), args: ["daemon"], cwd: "", env: .Some(env), stdout: out.clone(), stderr: out.clone(), timeout_ns: 0 },
+        std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: out.clone(), own_group: true, reset_sigpipe: true, detached: true })?
+}
+
+/// The process that wrote itself in `daemon.lock`; beside it on Windows, where a locked file cannot be read.
+pub fn lock_holder(dir: str) -> Option<u32> needs { std.sys.Fs } {
+    if parse_n(std.text.trim(read_opt("$dir/$HOLDER") ?? "")) is .Some(n) { .Some(n.to_u32()) } else { .None }
+}
+
+pub const HOLDER: str = if std.os.target() is .Windows { "daemon.pid" } else { "daemon.lock" }
+
+/// Whether some process holds `daemon.lock`. False when there is none.
+priv fn is_locked(path: str) -> bool needs { World } {
+    let fd = open_mode(path, 0, 420) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err()
+}
+
+/// Asks the running service to stop and waits until it has.
+pub fn stop_daemon(v: Vars) needs { World } fails { Failed } {
+    let lock = "${v.dir}/daemon.lock"
+    if !is_there(lock) || !is_locked(lock) { return }
+    if (try open_conn(v)) is .Ok(c) {
+        let r = try c.call("shutdown", obj([]))
+        c.close()
+        if r is .Ok(a) && text_of(a, "reason") == "not_a_person" { fail Failed { why: NOT_A_PERSON } }
+    }
+    for _ in 0..200 {
+        sleep_ms(50)
+        if !is_locked(lock) { return }
+    }
+    let pid = if lock_holder(v.dir) is .Some(p) { "$p" } else { "" }
+    fail Failed { why: "The old background service did not stop (pid $pid). Run: ${if std.os.target() is .Windows { "taskkill /F /PID" } else { "kill" }} $pid, then bloodline setup again." }
+}
+
+/// Git Bash's window hides what started its shell, so the service cannot tell there.
+pub const NOT_A_PERSON: str = if std.os.target() is .Windows { "Run this from your own terminal, not from an agent. Git Bash's own window does not work for this: use PowerShell." } else { "Run this from your own terminal, not from an agent." }
+
+/// Refuses an agent, when a service that can tell is running.
+pub fn require_person(v: Vars) needs { World } fails { Failed } {
+    let c = open_conn(v) catch { _ => return }
+    defer c.close()
+    let r = c.call("person", obj([])) catch { _ => return }
+    if bool_of(r, "person") == .Some(false) { fail Failed { why: NOT_A_PERSON } }
+}

@@ -1,0 +1,69 @@
+/// Times as people read them. Port of `src/date.rs`.
+namespace bloodline
+
+pub struct Tm { year: i64, mon: i64, day: i64, hour: i64, min: i64, yday: i64 }
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+/// `secs` since 1970 as a UTC calendar date and time; `mon` counts from 1.
+/// A teammate's computer may say any number: outside the years 1 to 9999 it is the nearest one inside.
+pub fn civil(any: i64) -> Tm {
+    let secs = std.num.clamp(any, -62_135_596_800, 253_402_300_799)
+    let days = floor_div(secs, 86_400)
+    let rem = secs - days * 86_400
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let mon = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if mon <= 2 { 1 } else { 0 })
+    Tm { year, mon, day, hour: rem / 3600, min: rem % 3600 / 60, yday: days }
+}
+
+priv fn four(n: i64) -> str { std.text.concat(std.text.repeat("0", 4 - std.num.min("$n".len(), 4)), "$n") }
+
+pub fn utc(secs: i64) -> str {
+    let t = civil(secs)
+    "${four(t.year)}-${two(t.mon)}-${two(t.day)} ${two(t.hour)}:${two(t.min)} UTC"
+}
+
+priv fn local(secs: i64) -> Tm needs { std.sys.Clock } {
+    // Nanoseconds reach the year 2262.
+    let near = std.num.clamp(secs, -9_000_000_000, 9_000_000_000)
+    let off = std.sys.Clock.zone_offset(std.time.Timestamp { ns: near * 1_000_000_000 }) ?? 0
+    civil(std.num.clamp(secs, -99_999_999_999, 999_999_999_999) + off)
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn day(secs: i64) -> str needs { std.sys.Clock } {
+    let t = local(secs)
+    "${t.day} ${MONTHS[(t.mon - 1).to_u64()]}"
+}
+
+/// The time today, or the date and time.
+pub fn local_time(secs: i64) -> str needs { std.sys.Clock } {
+    let t = local(secs)
+    let hm = "${two(t.hour)}:${two(t.min)}"
+    if t.yday == local(now()).yday { hm } else { "${four(t.year)}-${two(t.mon)}-${two(t.day)} $hm" }
+}
+
+/// Seconds since 1970.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+test "utc dates" {
+    assert utc(0) == "1970-01-01 00:00 UTC" && utc(1_709_164_799) == "2024-02-28 23:59 UTC" && utc(-60) == "1969-12-31 23:59 UTC"
+}
+test "no number a teammate may send stops the program" {
+    provide { std.sys.Clock.Live } {
+        for n in [std.i64.MIN, std.i64.MIN + 1, -9_300_000_000, 9_300_000_000, 1_700_000_000_000, std.i64.MAX] {
+            assert utc(n).len() == 20 && day(n) != "" && local_time(n).len() == 16
+        }
+        assert utc(std.i64.MAX) == "9999-12-31 23:59 UTC" && utc(std.i64.MIN) == "0001-01-01 00:00 UTC"
+    }
+}
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000 }) }

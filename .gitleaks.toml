@@ -18,3 +18,9 @@ paths = ['''tests/memory_store\.rs''', '''tests/memory_sync\.rs''', '''tests/cli
 [[allowlists]]
 description = "fake keys and test cookie secrets in the apps tests"
 paths = ['''tests/apps\.rs''', '''starter/src/lib/door\.test\.ts''', '''starter/addons/content/src/lib/content\.test\.ts''']
+
+# The Blood port: the same fake keys as the Rust refusal tests (an AKIA… string), the memory model's checksums,
+# and SQLite's own source; none is a credential.
+[[allowlists]]
+description = "fake keys in the Blood port's tests, its model checksums, and vendored SQLite"
+paths = ['''blood/memory\.blood''', '''blood/capture\.blood''', '''blood/install\.blood''', '''blood/vendor/sqlite/sqlite3\.c''']

@@ -1,8 +1,10 @@
 mod common;
+#[path = "common/serve.rs"]
+mod serve;
 
 use common::{fake_claude, in_folder, path_with, until, Env, PRINT};
 use lightbulb::os::ipc::{self, ReadHalf, WriteHalf};
-use lightbulb::{daemon, os, paths};
+use lightbulb::{os, paths};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
@@ -18,7 +20,7 @@ async fn register_sessions_end_round_trip() {
     let claude_home = tempfile::tempdir().unwrap();
     std::env::set_var("LIGHTBULB_CONNECT_CLAUDE_HOME", claude_home.path());
     let home = dir.path().to_path_buf();
-    tokio::spawn(async move { daemon::run(&home).await.unwrap() });
+    tokio::spawn(async move { serve::run(&home).await.unwrap() });
 
     let sock = dir.path().join(paths::SOCKET);
     let mut stream = None;

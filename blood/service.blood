@@ -1,0 +1,146 @@
+/// The launchd job that keeps the background service running. Port of `service` in `src/os/macos.rs`.
+/// Only for the real home, and never with `LIGHTBULB_CONNECT_NO_LAUNCHCTL`.
+namespace bloodline
+
+/// Whether the system keeps the service running. Linux has none we write: a command starts the service when it
+/// needs it, or a person runs `bloodline daemon`.
+pub const HAS_JOB: bool = !(std.os.target() is .Linux)
+/// What `daemon --install` and `--uninstall` say there.
+pub const NO_JOB: str = "Bloodline's background service is macOS-only; run bloodline daemon."
+
+const LABEL: str = "company.thelightbulb.bloodline"
+/// The job's label before 0.12.0.
+const OLD_LABEL: str = "company.thelightbulb.connect"
+
+pub fn plist_path(home: str) -> str { "$home/Library/LaunchAgents/$LABEL.plist" }
+priv fn old_plist(home: str) -> str { "$home/Library/LaunchAgents/$OLD_LABEL.plist" }
+pub fn job_installed(v: Vars) -> bool needs { std.sys.Fs } { if std.os.target() is .Windows { task_installed(v) } else { HAS_JOB && is_there(plist_path(v.home)) } }
+
+priv fn launchctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    is_ok(std.sys.Process.run_status(command("launchctl", args, 0)) catch { _ => return false })
+}
+/// Whether this is the home of the person who runs it, not one a test made.
+pub fn real_home(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
+    let .Some(own) = passwd_home() else { return false }
+    !v.has("LIGHTBULB_CONNECT_HOME") && (v.get(HOME_VAR) ?? "") != "" && resolved(v.home) == resolved(own)
+}
+
+priv fn use_launchctl(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
+    !v.has("LIGHTBULB_CONNECT_NO_LAUNCHCTL") && (real_home(v) || v.has("LIGHTBULB_CONNECT_DEBUG_LAUNCHCTL_ANYWHERE"))
+}
+priv fn domain() -> str needs { Os, Win } { "gui/${Os.getuid()}" }
+priv fn target() -> str needs { Os, Win } { "${domain()}/$LABEL" }
+priv fn old_target() -> str needs { Os, Win } { "${domain()}/$OLD_LABEL" }
+/// Whether the job of an earlier version is still there: both would run a service.
+pub fn old_job_left(v: Vars) -> bool needs { World } {
+    if std.os.target() is .Windows { return old_task_left(v) }
+    is_there(old_plist(v.home)) || (use_launchctl(v) && launchctl(["print", old_target()]))
+}
+
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn plist(exe: str, log: str) -> str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>Label</key><string>@LABEL</string>
+<key>ProgramArguments</key><array><string>@EXE</string><string>daemon</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>@LOG</string>
+<key>StandardErrorPath</key><string>@LOG</string>
+</dict>
+</plist>
+"#.replace("@LABEL", LABEL).replace("@LOG", xml(log)).replace("@EXE", xml(exe))
+}
+priv fn wanted(v: Vars, exe: str) -> str { plist(exe, "${v.dir}/daemon.log") }
+
+/// Whether the job on disk is the one `job_install` would write.
+pub fn job_current(v: Vars, exe: str) -> bool needs { std.sys.Fs, Win } {
+    if std.os.target() is .Windows { return task_current(v, exe) }
+    read_opt(plist_path(v.home)) == .Some(wanted(v, exe)) }
+
+/// Loads the job when it is not loaded.
+pub fn job_load(v: Vars) needs { World } {
+    if std.os.target() is .Windows {
+        task_load(v)
+        return
+    }
+    if !use_launchctl(v) || launchctl(["print", target()]) { return }
+    let file = plist_path(v.home)
+    let _ = launchctl(["bootstrap", domain(), file.clone()]) || launchctl(["load", "-w", file.clone()])
+}
+
+priv fn write_plist(v: Vars, exe: str) needs { World } fails { Failed } {
+    let path = plist_path(v.home)
+    std.sys.Fs.make_dir_all(parent_of(path)) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    write_mode(path, wanted(v, exe), 420) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+/// Writes and loads the job, after stopping the service that runs now. The file comes first: a
+/// folder that cannot be written fails before anything stops. The loaded job goes before the
+/// service does, or launchd would start it again. False when launchd refused.
+pub fn job_install(v: Vars, exe: str) -> bool needs { World } fails { Failed } {
+    if std.os.target() is .Windows { return task_install(v, exe)? }
+    let file = plist_path(v.home)
+    write_plist(v, exe)?
+    if use_launchctl(v) { for t in [old_target(), target()] { let _ = launchctl(["bootout", t.clone()]) } }
+    let _ = remove_file(old_plist(v.home))
+    stop_daemon(v)?
+    if !use_launchctl(v) {
+        say("Background service: launchctl skipped (would run: bootout ${target()}; bootstrap ${domain()} $file; kickstart -k ${target()})")
+        return true
+    }
+    if !(launchctl(["bootstrap", domain(), file.clone()]) || launchctl(["load", "-w", file.clone()]) || launchctl(["kickstart", "-k", target()])) {
+        say("Background service: could not start it ($file).")
+        return false
+    }
+    say("Background service: running (starts at login).")
+    true
+}
+/// The job's file again, when it is not what this version writes. An earlier version's job may be what
+/// runs the service that asks for this: it runs on until sign-out, and is not there at the next sign-in.
+pub fn job_refresh(v: Vars, exe: str) needs { World } fails { Failed } {
+    if std.os.target() is .Windows { old_task_off(v) } else { let _ = remove_file(old_plist(v.home)) }
+    if job_current(v, exe) { return }
+    if std.os.target() is .Windows { task_refresh(v, exe)? } else { write_plist(v, exe)? }
+}
+
+pub fn job_kick(v: Vars) -> bool needs { World } {
+    if std.os.target() is .Windows { return task_kick(v) }
+    use_launchctl(v) && (launchctl(["kickstart", target()]) || launchctl(["kickstart", old_target()])) }
+
+pub fn job_uninstall(v: Vars) needs { World } fails { Failed } {
+    if std.os.target() is .Windows {
+        task_uninstall(v)?
+        return
+    }
+    if use_launchctl(v) { for t in [old_target(), target()] { let _ = launchctl(["bootout", t.clone()]) } }
+    let _ = remove_file(old_plist(v.home))
+    std.sys.Fs.remove(plist_path(v.home)) catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound { return }
+        fail Failed { why: io_text(kind) }
+    } }
+}
+
+pub struct JobStatus { enabled: bool, loaded: bool }
+pub fn job_status(v: Vars) -> JobStatus needs { World } {
+    if std.os.target() is .Windows {
+        let on = task_enabled(v)
+        return JobStatus { enabled: on, loaded: on }
+    }
+    if !use_launchctl(v) { return JobStatus { enabled: true, loaded: true } }
+    let o = try std.sys.Process.run_status(command("launchctl", ["print-disabled", domain()], 0))
+    JobStatus { enabled: !disabled_in(if o is .Ok(x) { x.stdout.clone() } else { "" }, LABEL), loaded: launchctl(["print", target()]) || launchctl(["print", old_target()]) }
+}
+priv fn disabled_in(listing: str, label: str) -> bool {
+    for l in listing.lines() {
+        if split_once(l, "=>") is .Some(p) && p.0.trim() == "\"$label\"" && (p.1.trim() == "disabled" || p.1.trim() == "true") { return true }
+    }
+    false
+}
+
+test "print-disabled marks only the disabled label" {
+    let l = "\tdisabled services = {\n\t\t\"a.b\" => disabled\n\t\t\"c.d\" => enabled\n\t\t\"e.f\" => true\n\t}\n"
+    assert disabled_in(l, "a.b") && disabled_in(l, "e.f") && !disabled_in(l, "c.d") && !disabled_in(l, "a")
+}

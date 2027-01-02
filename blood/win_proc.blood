@@ -1,0 +1,274 @@
+/// What only Windows does, second part: processes. Port of `src/os/windows/{process,proc}.rs`; std
+/// makes the jobs (`own_group`: a child and all it starts, ended with this process).
+namespace bloodline
+
+/// Opens `pid` to ask about it, or gives Windows' error; while the handle lives, Windows gives that
+/// pid to no other process.
+pub fn win_open(pid: u32) -> (u64, u32) needs { Win } {
+    // PROCESS_QUERY_LIMITED_INFORMATION
+    let h = Win.open_process(0x1000, 0, pid)
+    if h == 0 { return (0, Win.last_error()) }
+    // `OpenProcess` ignores a pid's two lowest bits: 4001 opens process 4000.
+    if Win.process_id(h) != pid {
+        let _ = Win.close_handle(h)
+        return (0, ERROR_INVALID_PARAMETER)
+    }
+    (h, 0)
+}
+
+/// When the process started, in microseconds since 1970; `None` when it has exited.
+priv fn birth_of(h: u64) -> Option<u64> needs { Win } fails { Failed } {
+    let code: u32 = 0
+    if Win.exit_code(h, mut code) == 0 { fail win_why(Win.last_error()) }
+    // STILL_ACTIVE. One that exited with this very code looks alive, and then has no path: an error.
+    if code != 259 { return .None }
+    let born: u64 = 0
+    let ended: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    if Win.process_times(h, mut born, mut ended, mut kernel, mut user) == 0 { fail win_why(Win.last_error()) }
+    // 100 ns steps since 1601.
+    .Some(if born > 116_444_736_000_000_000 { (born - 116_444_736_000_000_000) / 10 } else { 0 })
+}
+
+const GONE: str = "entity not found"
+
+priv fn facts(pid: u32, h: u64, birth_micros: u64) -> Process needs { Win } fails { Failed } {
+    let b: Vec<u16> = Vec.filled(32_768, 0)
+    let n: u32 = 32_768
+    if Win.image_name(h, 0, mut b, mut n) == 0 { fail win_why(Win.last_error()) }
+    if starts_linux(h)? { fail Failed { why: "started from Linux (WSL)" } }
+    Process { pid, birth_micros, executable: long_names(from_wide(b, n.to_u64()))? }
+}
+
+/// Where WSL keeps this user's distributions, a key for each.
+const LINUX_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Lxss"
+
+/// Whether the process is a distribution's own launcher (`ubuntu.exe`): its package is the one WSL
+/// wrote down when that launcher registered the distribution. It has WSL's service start what Linux
+/// starts, so who asked cannot be seen.
+// ponytail: a launcher that is no Store package has no such mark and passes.
+priv fn starts_linux(h: u64) -> bool needs { Win } fails { Failed } {
+    let b: Vec<u16> = Vec.filled(256, 0)
+    let n: u32 = 256
+    let e = Win.package_family(h, mut n, mut b)
+    // APPMODEL_ERROR_NO_PACKAGE
+    if e == 15_700 { return false }
+    if e != 0 { fail win_why(e) }
+    let name = from_wide(b, if n > 0 { n.to_u64() - 1 } else { 0 }).lower()
+    for k in reg_names(LINUX_KEY)? {
+        if reg_text("$LINUX_KEY\\$k", "PackageFamilyName")? is .Some(p) && p.1.lower() == name { return true }
+    }
+    false
+}
+
+/// `path` with its short names (`CURSOR~1`) spelled out, so that what a program is can be read from
+/// its path. An error when Windows will not say: such a path could hide an agent.
+priv fn long_names(path: str) -> str needs { Win } fails { Failed } {
+    if !path.contains("~") { return path.clone() }
+    let b: Vec<u16> = Vec.filled(32_768, 0)
+    let n = Win.long_path(wide_path(path)?, mut b, 32_768)
+    if n == 0 { fail win_why(Win.last_error()) }
+    if n > 32_768 { fail Failed { why: "invalid filename" } }
+    without_verbatim(from_wide(b, n.to_u64()))
+}
+
+/// `pid`'s facts; an error once it has exited, even while something still holds it open.
+pub fn win_process(pid: u32) -> Process needs { Win } fails { Failed } {
+    let (h, e) = win_open(pid)
+    if h == 0 { fail win_why(e) }
+    defer Win.close_handle(h)
+    let birth = birth_of(h)? ?? fail Failed { why: GONE }
+    facts(pid, h, birth)?
+}
+
+pub fn win_started_ms(pid: u32) -> Option<u64> needs { Win } {
+    let (h, _) = win_open(pid)
+    if h == 0 { return .None }
+    let b = try birth_of(h)
+    let _ = Win.close_handle(h)
+    if b is .Ok(x) && x is .Some(m) { .Some(m / 1000) } else { .None }
+}
+
+/// What ends a chain: the walk stops at a pid of 1 or less, as at launchd or init.
+priv fn chain_end() -> Process { Process { pid: 0, birth_micros: 0, executable: "" } }
+
+/// The parent of `child` itself: an error when its pid is another process by now. Pid 0 when there is
+/// none to name: it exited, its id is a later process's now, or it is a service. An error too is a Git
+/// Bash program whose parent is gone, and an agent that has the id of a parent that is gone: after a
+/// clock set back an agent looks later than what it started.
+pub fn win_parent(child: Process) -> Process needs { Win } fails { Failed } {
+    // Held to the end: while a handle is open, Windows gives its pid to no other process.
+    let (h, e) = win_open(child.pid)
+    if h == 0 { fail win_why(e) }
+    defer Win.close_handle(h)
+    let born = birth_of(h)? ?? fail Failed { why: GONE }
+    if born != child.birth_micros { fail Failed { why: "${child.pid} is another process now" } }
+    let ppid = parent_id(child.pid)?
+    if ppid == 0 { return chain_end() }
+    let (p, why) = win_open(ppid)
+    if p == 0 {
+        // No such process; or a service (session 0, where no person's programs run), which can also be
+        // what has the id of a parent that is gone. Anything else might be an agent.
+        if why != ERROR_INVALID_PARAMETER && !(why == ERROR_ACCESS_DENIED && win_session_of(ppid) == .Some(0)) { fail win_why(why) }
+        return no_parent(child.pid, h, born)?
+    }
+    defer Win.close_handle(p)
+    let .Some(b) = birth_of(p)? else { return no_parent(child.pid, h, born)? }
+    let found = facts(ppid, p, b)?
+    if b <= born { return found }
+    // It started after the child: the parent exited and its id was used again.
+    let end = no_parent(child.pid, h, born)?
+    if classify(found.executable) != "" { fail Failed { why: "a later ${classify(found.executable)} has its parent's id" } }
+    end
+}
+
+/// The end of the chain, for a process whose parent is gone. Git Bash's (MSYS2's, Cygwin's) own
+/// programs are known by the library beside them: their `exec` starts another process and exits, so a
+/// parent that is gone says nothing there, and an agent may still be running.
+// ponytail: refuses a person in Git Bash's own window, who has PowerShell.
+priv fn no_parent(pid: u32, h: u64, born: u64) -> Process needs { Win } fails { Failed } {
+    let dir = parent_of(facts(pid, h, born)?.executable)
+    for library in ["msys-2.0.dll", "cygwin1.dll"] {
+        // OPEN_EXISTING, for no access: whether it is there.
+        let f = Win.create_file(wide_path("$dir\\$library")?, 0, 7, .None, 3, 0, 0)
+        if f != BAD_HANDLE {
+            let _ = Win.close_handle(f)
+            fail Failed { why: "$pid runs in Git Bash, which does not show what started it" }
+        }
+        let e = Win.last_error()
+        // ERROR_PATH_NOT_FOUND
+        if e != ERROR_FILE_NOT_FOUND && e != 3 { fail win_why(e) }
+    }
+    chain_end()
+}
+
+/// `pid`'s session, from the service that keeps sessions: `ProcessIdToSessionId` is refused for just
+/// the processes that may not be opened. `None` when it does not say.
+priv fn win_session_of(pid: u32) -> Option<u32> needs { Win } {
+    let list: u64 = 0
+    let n: u32 = 0
+    if Win.sessions_of(0, 0, 1, mut list, mut n) == 0 { return .None }
+    // WTS_PROCESS_INFOW: session, pid, name, SID.
+    let all = bytes_at(list, n.to_u64() * 24)
+    Win.free_sessions(list)
+    for i in 0..n.to_u64() {
+        if std.bytes.load_u32_le(all, i * 24 + 4) == pid { return .Some(std.bytes.load_u32_le(all, i * 24)) }
+    }
+    .None
+}
+
+/// The pid of the process that started `pid`, whether or not it still runs.
+priv fn parent_id(pid: u32) -> u32 needs { Win } fails { Failed } {
+    // TH32CS_SNAPPROCESS
+    let snap = Win.snapshot(2, 0)
+    if snap == BAD_HANDLE { fail win_why(Win.last_error()) }
+    defer Win.close_handle(snap)
+    // PROCESSENTRY32W: its size, .., the pid at 8, .., the parent's at 32.
+    let e = zeros(568)
+    put(mut e, 0, 568, 4)
+    let more = Win.first_process(snap, mut e)
+    while more != 0 {
+        if std.bytes.load_u32_le(e, 8) == pid { return std.bytes.load_u32_le(e, 32) }
+        more = Win.next_process(snap, mut e)
+    }
+    fail Failed { why: GONE }
+}
+
+/// This computer's short host name; empty when Windows will not say.
+pub fn win_hostname() -> str needs { Win } {
+    let b: Vec<u16> = Vec.filled(256, 0)
+    let n: u32 = 256
+    // ComputerNamePhysicalDnsHostname
+    if Win.computer_name(5, mut b, mut n) == 0 { return "" }
+    from_wide(b, n.to_u64())
+}
+
+/// Ends one process. The rest of a worker goes with its job.
+pub fn win_end(pid: u32) needs { Win } {
+    // PROCESS_TERMINATE
+    let h = Win.open_process(1, 0, pid)
+    if h == 0 { return }
+    let _ = Win.terminate(ptr_of(h), 1)
+    let _ = Win.close_handle(h)
+}
+
+/// Starts `exe daemon` in `dir` so that it outlives the caller, and what ends the caller: the caller's
+/// job, its console, a Ctrl-C there. It is given none of the caller's handles: a daemon that held a
+/// caller's pipe would keep that caller waiting for as long as it runs. Answers a handle to it.
+pub fn win_start_apart(exe: str, dir: str, env: Vec<str>) -> u64 needs { Win } fails { Failed } {
+    let block: Vec<u16> = []
+    for e in env { for u in wide(e) { block.push(u) } }
+    block.push(0)
+    let si = zeros(104)
+    put(mut si, 0, 104, 4)
+    let pi = zeros(24)
+    let line = wide("\"$exe\" daemon")
+    let (app, at) = (wide(exe), wide(dir))
+    // NO_WINDOW | NEW_PROCESS_GROUP | UNICODE_ENVIRONMENT, and BREAKAWAY_FROM_JOB at first: a job that
+    // lets nothing leave it refuses that, and then the service lives as long as that job does.
+    for flags in [0x900_0600u32, 0x800_0600] {
+        if Win.create_process(.Some(app), .Some(line), .None, .None, 0, flags, .Some(block), .Some(at), .Some(si), mut pi) != 0 {
+            let _ = Win.close_handle(std.bytes.load_u64_le(pi, 8))
+            return std.bytes.load_u64_le(pi, 0)
+        }
+        let e = Win.last_error()
+        if e != ERROR_ACCESS_DENIED || flags == 0x800_0600 { fail win_why(e) }
+    }
+    0
+}
+pub fn win_ended(h: u64) -> bool needs { Win } { Win.wait_one(h, 0) == 0 }
+
+/// Makes `c` start what its `.cmd` stands for: npm's are not run (cmd.exe would read the arguments
+/// again), but what is in them is, and so is a `.ps1` of the same name (Cursor's). Any other goes
+/// through cmd.exe; one whose arguments cmd.exe cannot take is left as it is, which std refuses.
+pub fn runnable(mut c: std.sys.Command) needs { std.sys.Fs, Win } {
+    if !(std.os.target() is .Windows) || !c.program.lower().ends_with(".cmd") { return }
+    let path = c.program.clone()
+    let dir = parent_of(path)
+    let to = npm_target(read_opt(path) ?? "", dir)
+    if to.lower().ends_with(".exe") {
+        c.program = to
+        return
+    }
+    let ps = "${path[0..path.len() - 4]}.ps1"
+    let all: Vec<str> = []
+    if to != "" {
+        c.program = if is_file("$dir\\node.exe") { "$dir\\node.exe" } else { "node.exe" }
+        all.push(to)
+    } else if is_file(ps) {
+        c.program = powershell_exe()
+        all = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps]
+    } else {
+        if batch_line(path, c.args) is .Some(line) {
+            c.program = system_program("cmd")
+            c.raw_win_args = .Some(line)
+        }
+        return
+    }
+    all.append_cloned(c.args)
+    c.args = all
+}
+
+/// Windows' own folder of programs, as Windows says it.
+priv fn system_dir() -> str needs { Win } {
+    let b: Vec<u16> = Vec.filled(260, 0)
+    let n = Win.system_dir(mut b, 260)
+    if n == 0 || n > 260 { "C:\\Windows\\System32" } else { from_wide(b, n.to_u64()) }
+}
+/// Windows' own program `name`, by its full path: nothing on PATH stands in for it.
+pub fn system_program(name: str) -> str needs { Win } { "${system_dir()}\\$name.exe" }
+pub fn powershell_exe() -> str needs { Win } { "${system_dir()}\\WindowsPowerShell\\v1.0\\powershell.exe" }
+
+/// Runs only on Windows.
+test "on Windows this program has a readable parent, and a shim's program is found" {
+    if std.os.target() is .Windows {
+        provide { Cli } {
+            let me = win_process(my_pid())?
+            assert me.birth_micros > 0 && me.executable.lower().ends_with(".exe") && me.executable.byte(1) == ':'
+            assert win_parent(me)?.pid > 0 && win_started_ms(me.pid) == .Some(me.birth_micros / 1000)
+            assert (try win_parent(Process { pid: me.pid, birth_micros: 5, executable: "" })).is_err() && (try win_process(4001)).is_err()
+            assert win_hostname() != "" && is_dir(win_home() ?? "") && is_file(system_program("schtasks")) && is_file(powershell_exe())
+        }
+    }
+}

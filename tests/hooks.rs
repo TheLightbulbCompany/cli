@@ -3,14 +3,24 @@
 //! an agent. That override is compiled out of release builds, so `cargo test --release`
 //! fails the pinned tests here; run them in a debug build.
 
+#[path = "common/name.rs"]
+mod name;
 use lightbulb::{os, paths};
+use name::named;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-const EXE: &str = env!("CARGO_BIN_EXE_lightbulb");
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 
 struct Net {
     dir: tempfile::TempDir,
@@ -38,7 +48,7 @@ impl Net {
         let dir = tempfile::tempdir().unwrap();
         let claude = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
-        let daemon = Command::new(EXE)
+        let daemon = Command::new(bin_exe())
             .arg("daemon")
             .envs(env.iter().copied())
             .env("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "1")
@@ -182,7 +192,7 @@ impl Net {
         stdin: &[u8],
         pin: Option<&os::Process>,
     ) -> std::process::Output {
-        let mut cmd = Command::new(EXE);
+        let mut cmd = Command::new(bin_exe());
         cmd.env_remove("CLAUDE_CODE_ENTRYPOINT");
         if let Some(e) = entrypoint {
             cmd.env("CLAUDE_CODE_ENTRYPOINT", e);
@@ -228,7 +238,7 @@ impl Drop for Net {
 }
 
 fn frame_of(text: &str) -> String {
-    format!("[Lightbulb teammate contribution from Your Codex {{\"requestId\":\"{text}\"}}]\nReply with send_message(reply_to=\"{text}\") to answer this message.\n\nbody {text}")
+    named(&format!("[Lightbulb teammate contribution from Your Codex {{\"requestId\":\"{text}\"}}]\nReply with send_message(reply_to=\"{text}\") to answer this message.\n\nbody {text}"))
 }
 
 const CLAUDE_CONV: &str = "00000000-0000-4000-8000-0000000000c1";
@@ -673,7 +683,7 @@ fn waiting(exe: &std::path::Path) -> Child {
 
 impl Other {
     fn new() -> Other {
-        let child = waiting(EXE.as_ref());
+        let child = waiting(bin_exe().as_ref());
         let p = os::process(child.id()).unwrap();
         Other(child, p)
     }
@@ -810,7 +820,7 @@ fn a_discovered_claude_session_drains_its_own_inbox() {
 fn claude_start_as(net: &Net, caller: &os::Process) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/hooks/claude-session-start.json");
-    let out = Command::new(EXE)
+    let out = Command::new(bin_exe())
         .args(["hook", "claude", "session-start"])
         .env(
             "LIGHTBULB_CONNECT_HOOK_CALLER",
@@ -832,13 +842,13 @@ fn waiting_copy(exe: &std::path::Path) -> Child {
     // write fd we hold until it execs, and exec of a file open for writing fails (ETXTBSY).
     #[cfg(unix)]
     assert!(Command::new("/bin/cp")
-        .arg(EXE)
+        .arg(bin_exe())
         .arg(exe)
         .status()
         .unwrap()
         .success());
     #[cfg(windows)]
-    std::fs::copy(EXE, exe).unwrap();
+    std::fs::copy(bin_exe(), exe).unwrap();
     waiting(exe)
 }
 
@@ -1506,7 +1516,7 @@ fn a_claude_p_run_is_identified_listed_nowhere_and_gone_when_it_ends() {
 /// A daemon that never came up cannot hear `shutdown`: dropping its `Net` must not wait for it.
 #[test]
 fn dropping_a_net_whose_daemon_never_came_up_does_not_hang() {
-    let daemon = waiting(EXE.as_ref());
+    let daemon = waiting(bin_exe().as_ref());
     let pid = daemon.id();
     let net = Net {
         dir: tempfile::tempdir().unwrap(),
@@ -1585,7 +1595,7 @@ fn every_shell_runs_the_hook() {
     let folder = dir.path().join("Ana María O'Neil");
     std::fs::create_dir(&folder).unwrap();
     let exe = folder.join("lightbulb.exe");
-    std::fs::copy(EXE, &exe).unwrap();
+    std::fs::copy(bin_exe(), &exe).unwrap();
     let ran = folder.join("RAN");
     let payload_file = folder.join("payload.json");
     let line = os::hook_line(exe.to_str().unwrap(), "hook codex user-prompt-submit").unwrap();
@@ -1688,7 +1698,7 @@ fn codex_trusts_the_hooks_setup_wrote() {
     let home = os::resolve(dir.path()).unwrap();
     let codex_home = home.join(".codex");
     std::fs::create_dir(&codex_home).unwrap();
-    let report = lightbulb::setup::run(&home, EXE.as_ref(), None, false);
+    let report = lightbulb::setup::run(&home, bin_exe().as_ref(), None, false);
     let codex = report.agents.iter().find(|a| a.name == "codex").unwrap();
     assert!(codex.connected(), "{codex:?}");
     let mut child = Command::new(if cfg!(windows) { "codex.cmd" } else { "codex" })

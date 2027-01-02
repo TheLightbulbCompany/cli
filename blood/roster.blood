@@ -1,0 +1,418 @@
+/// The team as a signed log: entries replayed in the order they name each other, so every computer
+/// that holds the same entries sees the same team. Port of `src/roster.rs`.
+namespace bloodline
+
+const MAX_SKEW_S: i64 = 86_400
+const MAX_ENTRY_BYTES: u64 = 16_384
+
+/// One signed entry; `kind` is admit, remove, leave, link, meta or other.
+pub struct Entry {
+    v: i64
+    parents: Vec<str>
+    kind: str
+    body: std.json.Value
+    signer: str
+    at: i64
+    sig: str
+}
+
+pub struct Member {
+    key: str
+    short: str
+    name: str
+    computer: str
+    person_id: str
+    founder: bool
+    admitted_at: i64
+    by: Option<str>
+}
+
+/// A standing invite.
+pub struct Link {
+    ticket_id: str
+    secret: str
+    mode: str
+    once: bool
+    expires_at: i64
+    signer: str
+    ends_all: bool
+}
+
+pub struct Roster {
+    team_id: str = ""
+    team_name: str = ""
+    created_at: i64 = 0
+    /// Sorted by key.
+    members: Vec<Member> = []
+    /// Which entry admitted each member.
+    admissions: Map<str, str> = Map.new()
+    heads: Vec<str> = []
+    links: Vec<Link> = []
+    relay: Option<str> = .None
+    /// The entries that took a member out.
+    ended: Vec<str> = []
+    parents: Map<str, Vec<str>> = Map.new()
+    /// Every entry with its hash, parents first.
+    log: Vec<(str, Entry)> = []
+}
+
+pub fn Entry.value(e: Entry) -> std.json.Value {
+    obj([("v", jn(e.v)), ("parents", jstrs(e.parents)), ("kind", js(e.kind)), ("body", e.body.clone()),
+        ("signer", js(e.signer)), ("at", jn(e.at)), ("sig", js(e.sig))])
+}
+
+/// `None` for what the Rust version cannot read as an entry: one of them must not hold what the other refuses.
+pub fn entry_of(v: std.json.Value) -> Option<Entry> {
+    let version = int_of(v, "v") ?? return .None
+    if version < 0 || version > 4_294_967_295 || !get(v, "parents").is_array() || v.get_view("body") is .None { return .None }
+    let parents: Vec<str> = []
+    for p in list_of(v, "parents") { parents.push(p.as_str() ?? return .None) }
+    let kind = field(v, "kind") ?? return .None
+    .Some(Entry {
+        v: version, parents,
+        kind: match kind { "admit" | "remove" | "leave" | "link" | "meta" => kind.clone(), _ => "other" },
+        body: get(v, "body"), signer: field(v, "signer") ?? return .None,
+        at: int_of(v, "at") ?? return .None, sig: field(v, "sig") ?? return .None,
+    })
+}
+
+pub fn signed_entry(id: Identity, parents: Vec<str>, kind: str, body: std.json.Value, at: i64) -> Entry needs { Rust } {
+    let e = Entry { v: 1, parents: parents.clone(), kind: kind.clone(), body: body.clone(), signer: id.key.clone(), at, sig: "" }
+    e.sig = id.sign(e.value())
+    e
+}
+
+pub fn Entry.hash(e: Entry) -> str { std.enc.hex_str(std.crypto.sha256(unsigned(e.value()))) }
+priv fn Entry.text(e: Entry, k: str) -> str { text_of(e.body, k) }
+
+/// The first 12 letters of `key`, when it has them.
+pub fn short_of(key: str) -> Option<str> {
+    if key.len() >= 12 && key.is_char_boundary(12) { .Some(key[..12].clone()) } else { .None }
+}
+
+pub fn Roster.member(r: Roster, key: str) -> Option<Member> { r.members.find { m => m.key == key } }
+pub fn Roster.has(r: Roster, key: str) -> bool { r.members.any { m => m.key == key } }
+pub fn Roster.by_short(r: Roster, short: str) -> Option<Member> { r.members.find { m => m.short == short } }
+pub fn Roster.person_of(r: Roster, key: str) -> str {
+    if r.member(key) is .Some(m) { m.person_id.clone() } else { key.clone() }
+}
+pub fn Roster.is_solo(r: Roster, me: str) -> bool { r.members.len() == 1 && r.has(me) }
+
+/// Whether `name` or `key` would be mistaken for a member's.
+pub fn Roster.collides(r: Roster, name: str, key: str) -> Option<str> needs { Rust } {
+    let low = lower_as_rust(name)
+    if (r.members.any { m => lower_as_rust(m.name) == low }) { return .Some("name") }
+    let short = short_of(key) ?? ""
+    if (r.members.any { m => m.short == short }) { return .Some("key") }
+    .None
+}
+
+/// Every entry `hash` builds on.
+pub fn Roster.ancestors_of(r: Roster, hash: str) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let todo: Vec<str> = [hash.clone()]
+    while todo.try_pop() is .Some(h) {
+        if r.parents.get_view(h) is .Some(ps) {
+            for p in ps {
+                if !seen.contains(p) {
+                    seen.insert(p.clone())
+                    todo.push(p.clone())
+                }
+            }
+        }
+    }
+    seen
+}
+
+priv struct Graph {
+    /// Sorted.
+    hashes: Vec<str>
+    by_hash: Map<str, Entry>
+    anc: Map<str, Set<str>>
+}
+priv fn Graph.above(g: Graph, h: str, other: str) -> bool {
+    if g.anc.get_view(h) is .Some(s) { s.contains(other) } else { false }
+}
+priv fn Graph.target(g: Graph, h: str) -> str { if g.by_hash.get_view(h) is .Some(e) { e.text("member") } else { "" } }
+
+pub fn replay(entries: Vec<Entry>) -> Roster needs { Rust } {
+    let g = Graph { hashes: [], by_hash: Map.new(), anc: Map.new() }
+    let named: Set<str> = Set.new()
+    for e in entries {
+        let h = e.hash()
+        if !g.by_hash.contains(h) { g.hashes.push(h.clone()) }
+        for p in e.parents { named.insert(p.clone()) }
+        g.by_hash.insert(h, e.clone())
+    }
+    g.hashes.sort()
+    let base = Roster {}
+    let removals: u64 = 0
+    for h in g.hashes {
+        if !named.contains(h) { base.heads.push(h.clone()) }
+        if g.by_hash.get_view(h) is .Some(e) {
+            base.parents.insert(h.clone(), e.parents.clone())
+            if e.kind == "remove" { removals += 1 }
+        }
+    }
+    for h in g.hashes { g.anc.insert(h.clone(), base.ancestors_of(h)) }
+    // A removal ends what its target signed beside it, which can undo another removal, so passes
+    // repeat until the removals they apply settle.
+    let known: Vec<str> = []
+    let got = pass(g, known, base)
+    for _ in 0..removals {
+        if (got.1.all { h => known.contains(h) }) { break }
+        for h in got.1 { if !known.contains(h) { known.push(h.clone()) } }
+        got = pass(g, known, base)
+    }
+    if !same_set(got.1, known) {
+        let exact = pass(g, got.1, base)
+        if same_set(exact.1, got.1) { got = move exact }
+    }
+    let r = got.0.clone()
+    r.log = ordered(g)
+    r
+}
+
+priv fn same_set(a: Vec<str>, b: Vec<str>) -> bool { a.len() == b.len() && a.all({ h => b.contains(h) }) }
+
+/// How many parents each entry waits for, and who waits for it.
+priv fn waits(g: Graph) -> (Map<str, u64>, Map<str, Vec<str>>) {
+    let waiting: Map<str, u64> = Map.new()
+    let children: Map<str, Vec<str>> = Map.new()
+    for h in g.hashes {
+        if g.by_hash.get_view(h) is .Some(e) {
+            waiting.insert(h.clone(), e.parents.len())
+            for p in e.parents { let _ = children.push_entry(p.clone(), h.clone()) }
+        }
+    }
+    (waiting, children)
+}
+
+/// The children of `h` that wait for nothing more.
+priv fn freed(mut waiting: Map<str, u64>, children: Map<str, Vec<str>>, h: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if children.get_view(h) is .Some(cs) {
+        for c in cs {
+            let n = (waiting.lookup(c) ?? 1) - 1
+            waiting.insert(c.clone(), n)
+            if n == 0 { out.push(c.clone()) }
+        }
+    }
+    out
+}
+
+priv fn ordered(g: Graph) -> Vec<(str, Entry)> {
+    let w = waits(g)
+    let ready: std.BTreeSet<str> = std.BTreeSet.new()
+    for h in g.hashes { if w.0.lookup(h) == .Some(0) { let _ = ready.insert(h.clone()) } }
+    let out: Vec<(str, Entry)> = []
+    while ready.pop_first() is .Some(h) {
+        for c in freed(mut w.0, w.1, h) { let _ = ready.insert(c.clone()) }
+        if g.by_hash.get_view(h) is .Some(e) { out.push((h.clone(), e.to_owned())) }
+    }
+    out
+}
+
+/// Whether a later link of the same signer, one that `seen` allows, replaced link `lh`.
+priv fn retired(g: Graph, links: Vec<(str, Link)>, lh: str, l: Link, seen: str) -> bool {
+    links.any { n =>
+        n.1.signer == l.signer && (n.1.ends_all || (!l.once && !n.1.once && n.1.mode == l.mode))
+            && g.above(n.0, lh) && (seen == "" || g.above(seen, n.0))
+    }
+}
+
+/// Applies every entry once, given that `known` removals happened; the roster and the removals applied.
+priv fn pass(g: Graph, known: Vec<str>, base: Roster) -> (Roster, Vec<str>) needs { Rust } {
+    let r = base.clone()
+    let w = waits(g)
+    let ready: std.BTreeSet<str> = std.BTreeSet.new()
+    for h in g.hashes { if w.0.lookup(h) == .Some(0) { let _ = ready.insert(ranked(g, h)) } }
+    let removals = known.clone()
+    let applied: Vec<str> = []
+    let gone: Map<str, (Member, str)> = Map.new()
+    let links: Vec<(str, Link)> = []
+    let used_once: Vec<str> = []
+    while ready.pop_first() is .Some(next) {
+        let h = next[1..].clone()
+        for c in freed(mut w.0, w.1, h) { let _ = ready.insert(ranked(g, c)) }
+        let .Some(e) = g.by_hash.get_view(h) else { continue }
+        if r.team_id == "" {
+            if e.parents.is_empty() && is_genesis(e) {
+                r.team_id = h.clone()
+                r.team_name = e.text("team_name")
+                r.created_at = e.at
+                r.members.push(new_member(e, true))
+                r.admissions.insert(e.signer.clone(), h.clone())
+            }
+            continue
+        }
+        if e.parents.is_empty() { continue }
+        let target = e.text("member")
+        let signer: Member = match r.member(e.signer) {
+            .Some(m) => m,
+            .None => {
+                if e.kind != "remove" { continue }
+                let .Some(x) = gone.get_view(e.signer) else { continue }
+                if g.above(h, x.1) { continue }
+                x.0.clone()
+            }
+        }
+        if e.kind != "remove" && removals.any({ rh => g.target(rh) == e.signer && !g.above(rh, h) && !g.above(h, rh) }) { continue }
+        match e.kind {
+            "admit" => {
+                let ticket = e.text("ticket_id")
+                let link = links.find { l => l.1.ticket_id == ticket }
+                if link is .Some(l) && l.1.once && used_once.contains(l.0) { continue }
+                if short_of(target) is .None { continue }
+                let via = link is .Some(l) && g.above(h, l.0) && !retired(g, links, l.0, l.1, h)
+                    && removals.all({ rh => g.above(l.0, rh) || g.above(rh, h) })
+                // A role that is no text is none.
+                let role = field(e.body, "role")
+                let role_ok = role is .None || role == .Some("member")
+                if (ticket == "" || via) && r.collides(e.text("name"), target) is .None && role_ok {
+                    r.admissions.insert(target.clone(), h.clone())
+                    r.members.retain { m => m.key != target }
+                    r.members.push(new_member(e, false))
+                    r.members.sort_by { a, b => a.key.cmp(b.key) }
+                    if link is .Some(l) && l.1.once { used_once.push(l.0.clone()) }
+                }
+            }
+            "remove" => {
+                if target != e.signer && r.member(target) is .Some(m) && !m.founder {
+                    gone.insert(target.clone(), (m.clone(), h.clone()))
+                    r.members.retain { x => x.key != target }
+                    let _ = r.admissions.remove(target)
+                    if !removals.contains(h) { removals.push(h.clone()) }
+                    applied.push(h.clone())
+                    r.ended.push(h.clone())
+                }
+            }
+            "leave" => {
+                if target == e.signer {
+                    r.members.retain { x => x.key != target }
+                    let _ = r.admissions.remove(target)
+                    r.ended.push(h.clone())
+                }
+            }
+            "link" => {
+                let ticket = e.text("ticket_id")
+                if ticket.starts_with("${signer.short}.") && ticket.len() > signer.short.len() + 1 && !links.any({ l => l.1.ticket_id == ticket }) {
+                    links.push((h.clone(), Link {
+                        ticket_id: ticket.clone(), secret: e.text("secret"), mode: e.text("mode"), once: is_true(e.body, "once"),
+                        expires_at: int_of(e.body, "expires_at") ?? 0, signer: e.signer.clone(), ends_all: is_true(e.body, "ends_all"),
+                    }))
+                }
+            }
+            "meta" => {
+                if field(e.body, "name") is .Some(n) && r.is_solo(e.signer) { r.members[0].name = n.clone() }
+                if field(e.body, "team_name") is .Some(n) { r.team_name = n.clone() }
+                if field(e.body, "relay") is .Some(u) { r.relay = .Some(u.clone()) }
+            }
+            _ => {}
+        }
+    }
+    links.sort_by { a, b => a.1.ticket_id.cmp(b.1.ticket_id) }
+    for l in links {
+        if !used_once.contains(l.0) && !retired(g, links, l.0, l.1, "") && removals.all({ rh => g.above(l.0, rh) }) {
+            r.links.push(l.1.clone())
+        }
+    }
+    r.ended.sort()
+    (r, applied)
+}
+
+/// Removals go first among the entries that are ready.
+priv fn ranked(g: Graph, h: str) -> str {
+    if g.by_hash.get_view(h) is .Some(e) && e.kind == "remove" { "0$h" } else { "1$h" }
+}
+
+priv fn is_genesis(e: Entry) -> bool {
+    e.kind == "admit" && e.text("role") == "founder" && e.text("member") == e.signer && short_of(e.signer) is .Some(_)
+}
+
+priv fn new_member(e: Entry, founder: bool) -> Member {
+    let key = e.text("member")
+    let by = field(e.body, "by") ?? ""
+    let ours = by != "" && by.split("/")[0] == (short_of(e.signer) ?? "")
+    Member {
+        short: short_of(key) ?? "", name: e.text("name"), computer: e.text("computer"), person_id: key.clone(),
+        founder, admitted_at: e.at, by: if ours { .Some(by) } else { .None }, key,
+    }
+}
+
+pub fn Member.json(m: Member) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = [("key", js(m.key)), ("short", js(m.short)), ("name", js(m.name)), ("computer", js(m.computer)),
+        ("person_id", js(m.person_id)), ("role", js(if m.founder { "founder" } else { "member" })), ("admitted_at", jn(m.admitted_at))]
+    if m.by is .Some(b) { p.push(("by", js(b))) }
+    obj(move p)
+}
+
+pub fn Store.entries(s: Store) -> Vec<Entry> needs { Sqlite } fails { Failed } {
+    let out: Vec<Entry> = []
+    for text in s.db.query("SELECT entry FROM roster ORDER BY hash", [])?.column_of("entry") {
+        let v = parse_json(text) ?? fail Failed { why: "a roster entry is unreadable" }
+        out.push(entry_of(v) ?? fail Failed { why: "a roster entry is unreadable" })
+    }
+    out
+}
+
+/// Keeps `entry` once it is checked; false when it was held already.
+pub fn Store.accept(s: Store, entry: Entry, at: i64) -> bool needs { Sqlite, Rust } fails { Failed } {
+    let v = entry.value()
+    if canonical(v).len() > MAX_ENTRY_BYTES { fail Failed { why: "roster entry is too large" } }
+    if !verify(entry.signer, v, entry.sig) { fail Failed { why: "roster entry has a bad signature" } }
+    if entry.at > at + MAX_SKEW_S { fail Failed { why: "roster entry is stamped in the future" } }
+    let hash = entry.hash()
+    let held = "SELECT 1 FROM roster WHERE hash = ?1"
+    if s.db.any(held, [t(hash)])? { return false }
+    for p in entry.parents {
+        if !s.db.any(held, [t(p)])? { fail Failed { why: "roster entry names an unknown parent" } }
+    }
+    if entry.parents.is_empty() && s.db.any("SELECT 1 FROM roster WHERE json_array_length(entry, '$$.parents') = 0", [])? {
+        fail Failed { why: "the roster already has a root" }
+    }
+    s.db.run("INSERT OR IGNORE INTO roster (hash, entry, received_at) VALUES (?1, ?2, ?3)", [t(hash), .Text(v.encode()), .Int(at)])? == 1
+}
+
+priv fn test_person(k: str, n: str) -> std.json.Value {
+    obj([("member", js(k)), ("name", js(n)), ("computer", js("m")), ("ticket_id", js(""))])
+}
+
+test "a roster replays: founder, an admission, a removal beside it" {
+    provide { Rust } {
+        let a = identity_of([1; 32])
+        let b = identity_of([2; 32])
+        let c = identity_of([3; 32])
+        let g = signed_entry(a, [], "admit", obj([("member", js(a.key)), ("name", js("Ann")), ("computer", js("mac")), ("role", js("founder")), ("ticket_id", js("")), ("team_name", js("T"))]), 5)
+        let e1 = signed_entry(a, [g.hash()], "admit", test_person(b.key, "Bob"), 6)
+        let r = replay([g.clone(), e1.clone()])
+        assert r.team_name == "T" && r.members.len() == 2 && r.heads == [e1.hash()] && r.log[0].0 == g.hash()
+        assert r.collides("bob", "x") == .Some("name")
+        // A role that is no text counts as none, in the Rust version too: the two must hold the same members.
+        for role in [jnull(), jn(1), js("member")] {
+            assert replay([g.clone(), signed_entry(a, [g.hash()], "admit", with(test_person(b.key, "Bob"), "role", role.clone()), 6)]).members.len() == 2
+        }
+        assert replay([g.clone(), signed_entry(a, [g.hash()], "admit", with(test_person(b.key, "Bob"), "role", js("founder")), 6)]).members.len() == 1
+        // What the Rust version cannot read as an entry is none here either.
+        let whole = with(e1.value(), "sig", js(e1.sig))
+        assert entry_of(whole) is .Some(_)
+        for bad in [with(whole, "v", jn(-1)), with(whole, "v", jn(4_294_967_296)), without(whole, "parents"), with(whole, "parents", js("")), without(whole, "body")] { assert entry_of(bad) is .None }
+        // Bob is removed while, beside it, he admits Cy: Cy is not in.
+        let gone = signed_entry(a, [e1.hash()], "remove", obj([("member", js(b.key))]), 7)
+        let cy = signed_entry(b, [e1.hash()], "admit", test_person(c.key, "Cy"), 7)
+        let after = replay([g.clone(), e1.clone(), gone.clone(), cy.clone()])
+        assert after.members.len() == 1 && after.ended == [gone.hash()] && after.heads.len() == 2
+        provide { Sqlite } {
+            let s = Store.open(":memory:")?
+            assert s.accept(g, 10)? && !s.accept(g, 10)? && s.accept(e1, 10)? && s.entries()?.len() == 2
+            let bad = Entry { at: 9, ..e1.clone() }
+            let said = try s.accept(bad, 10)
+            assert said.is_err()
+        }
+    }
+}
+/// The founder's key; "" when none is left.
+pub fn Roster.founder(r: Roster) -> str {
+    for m in r.members { if m.founder { return m.key.clone() } }
+    ""
+}

@@ -1,0 +1,143 @@
+/// `claude agents --json --all`: what Claude itself says is running. Port of `src/agents/listing.rs`.
+namespace bloodline
+
+pub struct Listed {
+    conversation: str
+    pid: Option<i64>
+    kind: str
+    status: Option<str>
+    waiting_for: Option<str>
+    state: Option<str>
+    job_id: Option<str>
+    name: Option<str>
+    cwd: str
+    /// In milliseconds.
+    started: i64
+}
+
+/// The rows of a listing; `None` when it is not one.
+priv fn parse_listing(text: str) -> Option<Vec<Listed>> {
+    let v = parse_json(text) ?? return .None
+    if !v.is_array() { return .None }
+    let out: Vec<Listed> = []
+    for r in items(v) {
+        let c = text_of(r, "sessionId")
+        if !is_uuid(c) { continue }
+        out.push(Listed {
+            conversation: c, pid: int_of(r, "pid"), kind: text_of(r, "kind"), status: field(r, "status"), waiting_for: field(r, "waitingFor"),
+            state: field(r, "state"), job_id: field(r, "id"), name: field(r, "name"), cwd: text_of(r, "cwd"), started: int_of(r, "startedAt") ?? 0,
+        })
+    }
+    if v.len() == 0 || out.len() > 0 { .Some(out) } else { .None }
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let c = s.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == '-') || (!dash && std.enc.hex_nibble(c) is .None) { return false }
+    }
+    true
+}
+
+/// The Claude programs to ask, best first: the installed one, those running, the one on PATH.
+pub fn claude_programs(home: str, path: str) -> Vec<str> needs { std.sys.Fs, Os, Win } {
+    let out: Vec<str> = []
+    let all: Vec<str> = program_files("$home/.local/bin/claude")
+    for s in scan_claude(home, "") {
+        let exe = (try process(s.pid)).ok().map_or("", { move p => p.executable })
+        if looks_like_claude(exe) { all.push(exe) }
+    }
+    for d in path_dirs(path) {
+        let here = [f.clone() for f in program_files("$d/claude") if is_file(f)]
+        if !here.is_empty() {
+            all.append_move(here)
+            break
+        }
+    }
+    for p in all { if is_file(p) && !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+priv fn looks_like_claude(exe: str) -> bool {
+    let name = if std.os.target() is .Windows { win_names(exe).0 } else { file_name(exe).lower() }
+    match name { "" | "node" | "nodejs" | "bun" | "deno" => return false, _ => {} }
+    if name.starts_with("claude") { return true }
+    for c in slashed(exe).lower().split("/") { if c == "claude" || c == "claude.app" { return true } }
+    false
+}
+
+/// Asks each program until one answers, 3 seconds at most in all.
+pub fn read_listing(exes: Vec<str>) -> Option<Vec<Listed>> needs { World } {
+    let end = std.sys.Clock.now() + 3_000_000_000
+    for exe in exes {
+        let at = std.sys.Clock.now()
+        if at >= end { break }
+        let out: Option<std.sys.Output> = try std.sys.Process.run_status(asking(exe, end - at))
+        if out is .Some(o) && is_ok(o) && parse_listing(o.stdout) is .Some(l) { return .Some(l.clone()) }
+    }
+    .None
+}
+
+priv fn asking(exe: str, within: u64) -> std.sys.Command needs { std.sys.Fs, Win } {
+    let c = command(exe, ["agents", "--json", "--all"], within)
+    runnable(mut c)
+    c
+}
+
+/// A command with no input whose output is kept, stopped after `timeout_ns`.
+pub fn command(program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Null, timeout_ns }
+}
+pub fn is_ok(o: std.sys.Output) -> bool { !o.timed_out && o.status is .Code(0) }
+
+pub fn waiting_word(what: str) -> str {
+    match what { "permission prompt" | "sandbox request" | "worker request" | "dialog open" => what.clone(), _ => "input needed" }
+}
+
+/// The listed sessions whose process runs; `files` are Claude's own, for how to reach each.
+pub fn to_sessions(listed: Vec<Listed>, member: str, files: Vec<Session>) -> Vec<Session> needs { std.sys.Fs, Os, Win } {
+    let out: Vec<Session> = []
+    for l in listed {
+        let .Some(pid) = l.pid else { continue }
+        let p = process(pid.to_u32()) catch { Failed { .. } => continue }
+        let file = files.find { s => s.conversation == l.conversation }
+        if file is .Some(f) && f.sdk_run() { continue }
+        let state = l.state ?? ""
+        let said = l.status ?? ""
+        let status = "idle"
+        let what: Option<str> = .None
+        if l.kind == "background" && state != "" {
+            if state == "working" { status = "live" }
+            if state == "blocked" {
+                status = "waiting"
+                what = .Some(l.waiting_for.clone() ?? "input needed")
+            }
+        } else if said == "busy" || said == "shell" { status = "live" }
+        else if said == "waiting" {
+            status = "waiting"
+            what = l.waiting_for.clone()
+        }
+        let push_via: Option<str> = if file is .Some(f) { f.push_via.clone() } else { .None }
+        out.push(Session {
+            key: session_key(member, "claude", l.conversation), provider: "claude", conversation: l.conversation.clone(),
+            pid: p.pid, birth_micros: p.birth_micros, cwd: l.cwd.clone(), title: l.name.clone(), status,
+            tier: if push_via is .Some(_) { "push" } else { "next_step" }, push_via, waiting_for: what.map({ move w => waiting_word(w) }),
+            kind: if l.kind == "" { .None } else { .Some(l.kind.clone()) },
+            entrypoint: if file is .Some(f) { f.entrypoint.clone() } else { .None },
+            job: if l.job_id is .Some(id) && l.state is .Some(st) { .Some((id.clone(), st.clone())) } else { .None },
+        })
+    }
+    out
+}
+
+/// Whether a background job is over.
+pub fn Listed.over(l: Listed) -> bool { l.state == .Some("done") || l.state == .Some("failed") || l.state == .Some("stopped") }
+
+test "a listing is read, and what is none is refused" {
+    let id = "0f0f0f0f-1111-2222-3333-444444444444"
+    assert (parse_listing("[{\"sessionId\":\"$id\",\"pid\":5,\"state\":\"done\"}]") ?? [])[0].over()
+    assert parse_listing("[]") is .Some(_) && parse_listing("[{\"sessionId\":\"x\"}]") is .None && parse_listing("{}") is .None
+    assert looks_like_claude("/u/.local/share/claude/versions/2.1") && !looks_like_claude("/usr/bin/node")
+}

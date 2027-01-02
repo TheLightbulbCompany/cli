@@ -1,0 +1,439 @@
+/// Messages between sessions: sending, receipts, waiting and reading. Port of `src/mail.rs`; its
+/// `receive` (mail from another computer) is in `receive.blood`, on the same functions.
+namespace bloodline
+
+pub const LOOP_LIMIT: i64 = 12
+const LOOP_WINDOW_S: i64 = 600
+/// How long mail waits for a session that is away.
+pub const HOLD_S: i64 = 86_400
+const MAX_TEXT: u64 = 65_536
+pub const MAX_REQUEST_ID: u64 = 128
+const MAX_HOPS: i64 = 20
+pub const APPROVED: str = "approved by "
+const ENDED_NOTE: str = "That session has ended. It reads this only if resumed within a day."
+pub const MSG_RECEIPT: str = "JOIN receipts r ON r.from_key = m.from_key AND r.request_id = m.request_id"
+
+pub struct Receipt {
+    request_id: str
+    state: str
+    reason: Option<str> = .None
+    place: Option<str> = .None
+    limit: Option<str> = .None
+    to: Option<str> = .None
+    at: Option<i64> = .None
+    /// The request id and status of the result that answers it.
+    result: Option<(str, str)> = .None
+}
+
+/// A message about to be stored: `Go`, or `Done` when a receipt already says all.
+pub enum Prep { Go(Message), Done(Receipt) }
+
+/// How far along a state is; a receipt only moves up.
+pub fn rank(state: str) -> i64 {
+    match state { "queued" => 0, "held" => 1, "stored" => 2, "delivered" => 3, "read" => 4, _ => 5 }
+}
+
+pub fn Receipt.json(r: Receipt) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = [("request_id", js(r.request_id)), ("state", js(r.state)), ("reason", jo(r.reason)), ("where", jo(r.place))]
+    if r.limit is .Some(l) { p.push(("limit", js(l))) }
+    if r.result is .Some(x) { p.push(("result", obj([("request_id", js(x.0)), ("status", js(x.1))]))) }
+    obj(move p)
+}
+
+/// The mail terms in `v` that are set; a null or unknown field is none.
+pub fn meta_of(v: std.json.Value) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = []
+    for k in ["done_when", "deadline_at", "repo", "branch", "status", "reason"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() { p.push((k.clone(), x.to_owned())) }
+    }
+    obj(move p)
+}
+
+priv fn is_live(s: Store, key: str) -> bool needs { std.sys.Fs, Sqlite, Os, Win } fails { Failed } {
+    let .Some(r) = s.session(key)? else { return false }
+    let .Some(pid) = r.pid else { return false }
+    let .Some(b) = r.birth_micros else { return false }
+    is_alive(pid.to_u32(), b.to_u64())
+}
+
+/// Moves a receipt to `state` unless it is already as far; whether it moved.
+pub fn Store.advance(s: Store, from: str, request_id: str, state: str, reason: Option<str>, limit: Option<str>, at: i64) -> bool
+    needs { Sqlite } fails { Failed } {
+    let old = s.db.query("SELECT state, reason FROM receipts WHERE from_key = ?1 AND request_id = ?2", [t(from), t(request_id)])?
+    if old.len() > 0 && rank(state) <= rank(old.text(0, "state")) { return false }
+    if state == "read" {
+        let _ = s.db.run("UPDATE receipts SET state = 'read' WHERE from_key = ?1 AND request_id = ?2", [t(from), t(request_id)])?
+        return true
+    }
+    // Who approved it stays told.
+    let was = if old.len() > 0 { old.text(0, "reason") } else { "" }
+    let why: Option<str> = if reason is .None && was.starts_with(APPROVED) { .Some(was) } else { reason.clone() }
+    let _ = s.db.run("INSERT OR REPLACE INTO receipts (from_key, request_id, state, reason, updated_at, \"limit\") VALUES (?1, ?2, ?3, ?4, ?5, ?6)", [
+        t(from), t(request_id), t(state), opt_text(why), .Int(at), opt_text(limit)])?
+    true
+}
+
+pub fn Store.receipt(s: Store, from: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, Sqlite, Os, Win } fails { Failed } {
+    let r = s.db.query("SELECT r.state, r.reason, r.\"limit\", r.updated_at, m.to_key, m.id FROM receipts r LEFT JOIN messages m ON m.from_key = r.from_key AND m.request_id = r.request_id WHERE r.from_key = ?1 AND r.request_id = ?2", [t(from), t(request_id)])?
+    if r.len() == 0 { return .None }
+    let state = r.text(0, "state")
+    let to = r.opt_text(0, "to_key")
+    let place: Option<str> = if state == "stored" && to is .Some(k) {
+        .Some(if is_live(s, k)? { "recipient" } else { "mailbox" })
+    } else { .None }
+    let result: Option<(str, str)> = if r.opt_text(0, "id") is .Some(id) { s.result_of(id)? } else { .None }
+    .Some(Receipt {
+        request_id: request_id.clone(), state, reason: r.opt_text(0, "reason"), place, limit: r.opt_text(0, "limit"),
+        to, at: r.opt_int(0, "updated_at"), result,
+    })
+}
+
+pub fn Store.refuse(s: Store, from: str, request_id: str, reason: str, limit: Option<str>, at: i64) -> Receipt needs { Sqlite } fails { Failed } {
+    let _ = s.advance(from, request_id, "refused", .Some(reason.clone()), limit, at)?
+    Receipt { request_id: request_id.clone(), state: "refused", reason: .Some(reason.clone()), limit: limit.clone(), at: .Some(at) }
+}
+
+/// Named mailboxes keep mail; a session's waits a day.
+pub fn expires_for(to: str, sent_at: i64) -> i64 {
+    if valid_name(rest_of(to) ?? "") { std.i64.MAX } else { sent_at + HOLD_S }
+}
+
+priv fn answers_assign(m: Message, to: str) -> bool {
+    m.kind == "assign" && (m.to_key == to || Option.Some(m.to_key.clone()) == new_key_of(to))
+}
+
+/// Whether this is the first result or cancel of an assignment, which no loop limit stops.
+priv fn loop_exempt(s: Store, kind: str, parent: Option<Message>, from: str, to: str) -> bool needs { Sqlite } fails { Failed } {
+    let .Some(p) = parent else { return false }
+    let first = match kind {
+        "result" => answers_assign(p, from) && p.from_key == to,
+        "cancel" => p.kind == "assign" && p.from_key == from && p.to_key == to,
+        _ => false,
+    }
+    first && !s.db.any("SELECT 1 FROM messages WHERE kind = ?1 AND reply_to = ?2", [t(kind), t(p.id)])?
+}
+
+priv fn too_long(v: std.json.Value, k: str, max: u64) -> bool { char_count(text_of(v, k)) > max }
+
+/// Why a message of `kind` may not go from `from` to `to`; "" when it may.
+pub fn check_kind(kind: str, meta: std.json.Value, parent: Option<Message>, from: str, to: str) -> str {
+    let status = field(meta, "status")
+    match kind {
+        "message" => {
+            let answers = parent is .Some(p) && p.from_key == to && p.to_key == from
+            if is_spark(to) && !answers { return "policy" }
+            if meta.len() == 0 { "" } else { "bad_request" }
+        }
+        "assign" => {
+            let ok = text_of(meta, "done_when") != "" && !too_long(meta, "done_when", 4096) && int_of(meta, "deadline_at") is .Some(_)
+                && !too_long(meta, "repo", 256) && !too_long(meta, "branch", 256)
+            if ok { "" } else { "bad_request" }
+        }
+        "result" => {
+            if !(parent is .Some(p) && answers_assign(p, from) && p.from_key == to) { return "policy" }
+            let s = status ?? "done"
+            let status_ok = s == "done" || s == "failed" || s == "cancelled"
+            let reason_ok = if field(meta, "reason") is .Some(r) {
+                status == .Some("failed") && (r == "timed_out" || r == "stopped" || r == "error")
+            } else { true }
+            if status_ok && reason_ok { "" } else { "bad_request" }
+        }
+        "cancel" => if parent is .Some(p) && p.kind == "assign" && p.from_key == from && p.to_key == to { "" } else { "policy" },
+        "progress" => {
+            let asked = parent is .Some(p) && p.kind == "assign" && p.from_key == to && p.to_key == from
+            if !(is_spark(from) && is_spark(to) && asked) { "policy" } else if meta.len() == 0 { "" } else { "bad_request" }
+        }
+        _ => "unsupported",
+    }
+}
+
+/// What a sender asks for.
+pub struct Draft {
+    from: str
+    to: Option<str> = .None
+    text: str
+    request_id: str
+    reply_to: Option<str> = .None
+    kind: str = "message"
+    meta: std.json.Value
+}
+
+priv fn done(rid: str, reason: str) -> Prep {
+    .Done(Receipt { request_id: rid.clone(), state: "refused", reason: .Some(reason.clone()) })
+}
+
+/// Checks a draft against every rule and gives it its thread and hops.
+pub fn Store.prepare(s: Store, d: Draft, at: i64) -> Prep needs { World } fails { Failed } {
+    let from = d.from.clone()
+    let rid = d.request_id.clone()
+    // Nothing safe to key a receipt on.
+    if !is_word(rid, MAX_REQUEST_ID) { return done(rid, "bad_request_id") }
+    let worker = s.worker_by_session(from)?
+    let busy = worker is .Some(w) && w.ended_at is .None
+    let parent: Option<Message> = .None
+    if d.reply_to is .Some(r) {
+        if busy && worker is .Some(w) && s.message(w.assignment)? is .Some(a) && (a.request_id == r || a.id == r) { parent = .Some(a) }
+        if parent is .None {
+            let new_key: Option<str> = if busy { .None } else { new_key_of(from) }
+            let id = s.db.query("SELECT id FROM messages WHERE id = ?1 OR (request_id = ?1 AND CASE WHEN ?3 = 'cancel' THEN from_key = ?2 ELSE (to_key = ?2 OR to_key = ?4) END) ORDER BY id = ?1 DESC, rowid DESC LIMIT 1", [t(r), t(from), t(d.kind), opt_text(new_key)])?
+            if id.len() > 0 { parent = s.message(id.text(0, "id"))? }
+        }
+    }
+    let to: str = if d.to is .Some(x) { x.clone() } else if parent is .Some(p) {
+        if d.kind == "cancel" { p.to_key.clone() } else { p.from_key.clone() }
+    } else { return done(rid, "no_recipient") }
+    if s.sent_as(from, rid, d.text)? is .Some(old) {
+        if old.0 != to || !old.1 { return done(rid, "request_id_reused") }
+        return .Done(s.receipt(from, rid)? ?? fail Failed { why: "message without a receipt" })
+    }
+    // An earlier refusal: there is no message to compare.
+    if s.receipt(from, rid)? is .Some(r) { return .Done(r) }
+    if d.text.len() > MAX_TEXT { return .Done(s.refuse(from, rid, "too_long", .None, at)?) }
+    let since = at - LOOP_WINDOW_S
+    let kind = d.kind.clone()
+    let meta = d.meta.clone()
+    if kind == "message" && parent is .Some(p) && answers_assign(p, from) && p.from_key == to {
+        kind = "result"
+        if field(meta, "status") is .None { meta = with(meta, "status", js("done")) }
+    }
+    let recent = s.db.query("SELECT COUNT(*) AS n FROM messages WHERE from_key = ?1 AND to_key = ?2 AND sent_at > ?3", [t(from), t(to), .Int(since)])?.int(0, "n")
+    let exempt = loop_exempt(s, kind, parent, from, to)?
+    if recent >= LOOP_LIMIT && !exempt { return .Done(s.refuse(from, rid, "loop", .Some("rate"), at)?) }
+    if new_harness(to) is .Some(_) && kind != "assign" && kind != "cancel" { return .Done(s.refuse(from, rid, "no_worker", .None, at)?) }
+    let bad = check_kind(kind, meta, parent, from, to)
+    if bad != "" { return .Done(s.refuse(from, rid, bad, .None, at)?) }
+    let n = char_count(d.text)
+    if kind == "progress" && (n == 0 || n > 500) { return .Done(s.refuse(from, rid, "bad_request", .None, at)?) }
+    let id = ulid()
+    let thread = id.clone()
+    let hops: i64 = 0
+    if parent is .Some(p) {
+        thread = p.thread.clone() ?? p.id.clone()
+        hops = p.hops + (if kind == "progress" { 0 } else { 1 })
+    } else {
+        // An agent that was just written to answers that message, whether it says so or not.
+        let tr = s.db.query("SELECT m.id, m.thread, m.hops, m.from_key FROM messages m $MSG_RECEIPT WHERE m.to_key = ?1 AND m.kind NOT IN ('result', 'cancel', 'progress') AND r.state IN ('delivered', 'read') AND r.updated_at > ?2 ORDER BY r.updated_at DESC, m.rowid DESC LIMIT 1", [t(from), .Int(since)])?
+        if tr.len() > 0 {
+            hops = tr.int(0, "hops") + 1
+            if tr.text(0, "from_key") == to { thread = tr.opt_text(0, "thread") ?? tr.text(0, "id") }
+        }
+    }
+    if is_person(from) { hops = 0 }
+    if kind != "progress" && !(kind == "cancel" && exempt) && hops >= MAX_HOPS {
+        return .Done(s.refuse(from, rid, "loop", .Some("hops"), at)?)
+    }
+    let reply_to: Option<str> = if parent is .Some(p) { .Some(p.id.clone()) } else { .None }
+    .Go(Message {
+        id, request_id: rid, from_key: from, to_key: to, kind, thread: .Some(thread), hops, origin: .Some("local"),
+        body: d.text.clone(), sent_at: at, reply_to, meta,
+    })
+}
+
+/// Stores `m` for its reader and marks what it answers read. Call it inside a transaction.
+pub fn Store.record(s: Store, m: Message, answers: bool) needs { Sqlite } fails { Failed } {
+    s.put_message(m)?
+    let _ = s.advance(m.from_key, m.request_id, "stored", .None, .None, m.sent_at)?
+    // Mail with files waits until they are here (`spark::release`).
+    if m.files.is_empty() { s.put_mailbox(m.to_key, m.id, m.sent_at, expires_for(m.to_key, m.sent_at))? }
+    if answers && m.reply_to is .Some(p) && s.message(p)? is .Some(q) && q.to_key == m.from_key { s.mark_read(p)? }
+}
+
+pub fn Store.store_local(s: Store, m: Message) -> Receipt needs { World } fails { Failed } {
+    s.db.tx() { s.record(m, true)? }?
+    s.receipt(m.from_key, m.request_id)? ?? fail Failed { why: "receipt missing after write" }
+}
+
+/// Mail waiting for `to`, oldest first.
+pub fn Store.waiting(s: Store, to: str, at: i64) -> Vec<Message> needs { Sqlite } fails { Failed } {
+    let out: Vec<Message> = []
+    for id in s.db.query("SELECT message_id FROM mailbox WHERE to_key = ?1 AND expires_at >= ?2 ORDER BY id", [t(to), .Int(at)])?.column_of("message_id") {
+        if s.message(id)? is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+/// Who mail waits for, the newest first.
+pub fn Store.waiting_keys(s: Store, at: i64) -> Vec<str> needs { Sqlite } fails { Failed } {
+    s.db.query("SELECT to_key FROM mailbox WHERE expires_at >= ?1 GROUP BY to_key ORDER BY MAX(id) DESC", [.Int(at)])?.column_of("to_key")
+}
+
+/// Takes those of `messages` that still wait: each is then delivered, once.
+pub fn Store.take_these(s: Store, to: str, messages: Vec<Message>, at: i64) -> Vec<Message> needs { Sqlite } fails { Failed } {
+    let out: Vec<Message> = []
+    s.db.tx() {
+        for m in messages {
+            if s.db.run("DELETE FROM mailbox WHERE to_key = ?1 AND message_id = ?2 AND expires_at >= ?3", [t(to), t(m.id), .Int(at)])? > 0 {
+                let _ = s.advance(m.from_key, m.request_id, "delivered", .None, .None, at)?
+                out.push(m.clone())
+            }
+        }
+    }?
+    out
+}
+
+pub fn Store.unread(s: Store, to: str, at: i64) -> i64 needs { Sqlite } fails { Failed } {
+    s.db.query("SELECT COUNT(*) AS n FROM mailbox WHERE to_key = ?1 AND expires_at >= ?2", [t(to), .Int(at)])?.int(0, "n")
+}
+
+/// What was delivered to `to` before now has been read: it is asking for more.
+pub fn Store.mark_read_for(s: Store, to: str, at: i64) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("UPDATE receipts SET state = 'read' WHERE state = 'delivered' AND updated_at < ?2 AND EXISTS (SELECT 1 FROM messages m WHERE m.to_key = ?1 AND m.from_key = receipts.from_key AND m.request_id = receipts.request_id)", [t(to), .Int(at)])?
+}
+pub fn Store.mark_read(s: Store, id: str) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("UPDATE receipts SET state = 'read' WHERE state IN ('stored', 'delivered') AND (from_key, request_id) = (SELECT from_key, request_id FROM messages WHERE id = ?1)", [t(id)])?
+}
+
+/// Drops the text of mail that is done, keeping its hash so a repeat is still known.
+pub fn Store.forget_mail(s: Store) needs { Sqlite } fails { Failed } {
+    s.db.tx() {
+        let r = s.db.query("SELECT id, body FROM messages WHERE body IS NOT NULL AND to_key NOT LIKE '%/terminal' AND EXISTS (SELECT 1 FROM receipts r WHERE r.from_key = messages.from_key AND r.request_id = messages.request_id AND r.state IN ('read', 'refused', 'expired')) AND NOT EXISTS (SELECT 1 FROM mailbox b WHERE b.message_id = messages.id) AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id = messages.id)", [])?
+        for i in 0..r.len() {
+            let _ = s.db.run("UPDATE messages SET body = NULL, body_sha = ?2 WHERE id = ?1", [t(r.text(i, "id")), t(body_sha(r.text(i, "body")))])?
+        }
+    }?
+}
+
+/// Mail nobody came for expires.
+pub fn Store.expire_mail(s: Store, at: i64) needs { Sqlite } fails { Failed } {
+    s.db.tx() {
+        let r = s.db.query("SELECT m.from_key, m.request_id FROM mailbox JOIN messages m ON m.id = mailbox.message_id WHERE mailbox.expires_at < ?1", [.Int(at)])?
+        for i in 0..r.len() { let _ = s.advance(r.text(i, "from_key"), r.text(i, "request_id"), "expired", .None, .None, at)? }
+        let _ = s.db.run("DELETE FROM mailbox WHERE expires_at < ?1", [.Int(at)])?
+    }?
+}
+
+/// Closes assignments past their deadline with a failed result; `(asker, message id)` of each.
+pub fn Store.expire_assignments(s: Store, me: str, at: i64) -> Vec<(str, str)> needs { World } fails { Failed } {
+    let prefix = "$me/"
+    let out: Vec<(str, str)> = []
+    let late = s.db.query("SELECT * FROM messages WHERE kind = 'assign' AND substr(from_key, 1, ?1) = ?2 AND json_extract(meta, '$$.deadline_at') <= ?3 AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.kind = 'result' AND r.reply_to = messages.id) ORDER BY rowid", [.Int(prefix.len().to_i64()), t(prefix), .Int(at)])?
+    for i in 0..late.len() {
+        let a = message_row(late, i)
+        let when = local_time(int_of(a.meta, "deadline_at") ?? 0)
+        out.push((a.from_key.clone(), s.close_assignment(a, "deadline passed: no result from ${a.to_key} by $when", "timeout", "timed_out", at)?))
+    }
+    let no = s.db.query("SELECT m.* FROM messages m JOIN receipts c ON c.from_key = m.from_key AND c.request_id = m.request_id WHERE m.kind = 'assign' AND substr(m.from_key, 1, ?1) = ?2 AND c.state = 'refused' AND c.reason = 'declined' AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.kind = 'result' AND r.reply_to = m.id) ORDER BY m.rowid", [.Int(prefix.len().to_i64()), t(prefix)])?
+    for i in 0..no.len() {
+        let a = message_row(no, i)
+        out.push((a.from_key.clone(), s.close_assignment(a, "declined: ${a.to_key} did not start a worker", "declined", "declined", at)?))
+    }
+    out
+}
+
+priv fn Store.close_assignment(s: Store, a: Message, text: str, tag: str, reason: str, at: i64) -> str needs { World } fails { Failed } {
+    let m = Message {
+        id: ulid(), request_id: "$tag-${a.id}", from_key: a.to_key.clone(), to_key: a.from_key.clone(), kind: "result",
+        thread: .Some(a.thread.clone() ?? a.id.clone()), hops: a.hops + 1, origin: .Some("local"), body: text.clone(), sent_at: at,
+        reply_to: .Some(a.id.clone()), meta: obj([("status", js("failed")), ("reason", js(reason))]),
+    }
+    s.db.tx() { s.record(m, false)? }?
+    m.id
+}
+
+/// Who a receipt is written for: a person who typed `bloodline send` or `receipt`.
+pub struct ForPerson { to: Option<str>, rid: str, kind: Option<str>, check: bool, named: str = "" }
+
+/// A receipt in words: for a person, or for an agent, who gets a sentence only where the fields do
+/// not say it.
+pub fn receipt_note(r: std.json.Value, person: Option<ForPerson>) -> Option<str> needs { std.sys.Clock } {
+    let text = if person is .Some(p) { .Some(for_person(r, p)) } else { for_agent(r) }
+    if is_true(r, "ended") { return .Some(if text is .Some(t) { "$t $ENDED_NOTE" } else { ENDED_NOTE.clone() }) }
+    if text is .Some(t) && person is .Some(_) && text_of(r, "reason").starts_with("approved by ") {
+        return .Some("$t Approved by ${plain(text_of(r, "reason")["approved by ".len()..], NO_MAX)}.")
+    }
+    text
+}
+
+priv fn no_worker(harness: str, hint: str) -> str {
+    if harness == "" { "that computer does not take fresh workers yet$hint" } else { "that computer does not take ${agent_name(harness)} workers (find_workers lists who does)" }
+}
+priv fn limit_text(r: std.json.Value) -> str {
+    match text_of(r, "limit") {
+        "rate" => "loop limit: $LOOP_LIMIT messages in 10 minutes to this session",
+        "hops" => "paused after ${MAX_HOPS - 1} agent replies; a person must speak",
+        _ => "paused by a loop limit",
+    }
+}
+priv fn until_text(r: std.json.Value) -> str needs { std.sys.Clock } { local_time(int_of(r, "until") ?? 0) }
+
+priv fn for_agent(r: std.json.Value) -> Option<str> needs { std.sys.Clock } {
+    let (state, reason, person, computer) = (text_of(r, "state"), text_of(r, "reason"), text_of(r, "person"), text_of(r, "where"))
+    let remote = field(r, "person") is .Some(_)
+    let spark = is_true(r, "spark")
+    if state == "refused" {
+        return match reason {
+            "loop" => .Some(limit_text(r)),
+            "no_worker" => .Some(if spark { "not sent: that computer's Spark is not running" } else { "not sent: ${no_worker(text_of(r, "harness"), " (find_workers lists who takes assignments)")}" }),
+            "busy" => if spark { .Some("not sent: $person's computer has no room for the files right now; try later") } else if remote {
+                .Some("not sent: $person's computer is running all the workers it allows; try later or another worker")
+            } else { .None },
+            "declined" => if remote { .Some("not sent: $person declined to start a worker") } else { .None },
+            _ => .None,
+        }
+    }
+    if !remote { return .None }
+    match state {
+        "queued" => .Some("queued: $computer ${if is_true(r, "online") { "has not confirmed yet" } else { "is offline" }}. Will retry until ${until_text(r)}."),
+        "stored" => .Some("stored on $computer."),
+        "held" => .Some("held until $person allows it"),
+        _ => .None,
+    }
+}
+
+priv fn for_person(r: std.json.Value, p: ForPerson) -> str needs { std.sys.Clock } {
+    let (state, reason) = (text_of(r, "state"), text_of(r, "reason"))
+    let (computer, who) = (one_cell(text_of(r, "where")), one_cell(text_of(r, "person")))
+    let remote = field(r, "person") is .Some(_)
+    let check = if p.check { " Check: bloodline receipt ${p.rid}${if p.named != "" { " --as ${p.named}" } else { "" }}" } else { "" }
+    let name: Option<str> = if p.to is .Some(t) { .Some(rest_of(t) ?? t.clone()) } else { .None }
+    let mailbox: Option<str> = if name is .Some(n) && !n.contains(":") { .Some(plain(n, NO_MAX)) } else { .None }
+    let to_spark = if p.to is .Some(t) { is_spark(t) } else { false }
+    let kind = p.kind ?? ""
+    match state {
+        "refused" => {
+            if reason == "loop" { return "Not sent: ${limit_text(r)}." }
+            let why = match reason {
+                "policy" => if to_spark && kind == "message" { "a Spark takes requests (assign) and answers (reply_to) to what it sent you, no other messages" } else { "they do not take messages from you" },
+                "no_worker" => if to_spark { "their Spark is not running" } else { no_worker(if p.to is .Some(t) { new_harness(t) ?? "" } else { "" }, "") },
+                "declined" => if remote { "$who declined to start a worker" } else { "they declined it" },
+                "busy" => if to_spark { "$who's computer has no room for the files right now; try later" } else { "$who's computer is running all the workers it allows; try later or another worker" },
+                "not_member" => "that computer is not in your team",
+                "request_id_reused" => "that request id was used for another message",
+                "unsupported" => "their computer cannot take it",
+                "bad_request" => if kind == "assign" { "the assignment's terms were refused" } else if kind != "" { "the message was refused as malformed (signature or body)" } else { "bad request" },
+                _ => one_cell(reason).replace("_", " "),
+            }
+            "Not sent: $why."
+        }
+        "held" => "Not yet sent: held until $who allows it.$check",
+        "queued" => if remote {
+            "Not delivered yet: $computer ${if is_true(r, "online") { "has not confirmed it yet" } else { "is offline" }}. Bloodline keeps trying until ${until_text(r)}.$check"
+        } else { "Not delivered yet.$check" },
+        "stored" => if remote {
+            if mailbox is .Some(n) { "Sent. Stored on $computer in the \"$n\" mailbox.$check" } else if name is .Some(_) {
+                "Sent. Stored on $computer for the session's next step.$check"
+            } else { "Sent. Stored on $computer.$check" }
+        } else if computer == "recipient" { "Sent. The session sees it at its next step." } else if mailbox is .Some(n) {
+            "Sent. Waiting in the \"$n\" mailbox until someone reads it."
+        } else if name is .Some(_) { "Sent. It waits until that session is back." } else { "Sent. It waits until it is read." },
+        "delivered" => if remote { "Delivered to $who on $computer." } else { "Delivered." },
+        "read" => if remote { "Read by $who on $computer." } else { "Read." },
+        "expired" => match reason {
+            "not_allowed" => "Nobody answered the Allow for 7 days; the message expired.",
+            "unreachable" => "Not delivered: the other computer could not be reached for 24 hours.",
+            _ => "${plain(name ?? "The session", NO_MAX)} did not come back within 24 hours; the message expired.",
+        },
+        _ => "Sent (${plain(state, NO_MAX)}).",
+    }
+}
+/// Text on one line, safe to print.
+pub fn one_cell(s: str) -> str { plain(s.replace("\n", " ").replace("\t", " "), NO_MAX) }
+
+test "a receipt in words" {
+    provide { Cli } {
+        let p = ForPerson { to: .Some("ab/inbox"), rid: "r1", kind: .Some("message"), check: true }
+        assert receipt_note(obj([("state", js("stored")), ("where", js("mailbox"))]), .Some(p.clone())) == .Some("Sent. Waiting in the \"inbox\" mailbox until someone reads it.")
+        assert receipt_note(obj([("state", js("delivered")), ("reason", js("approved by Ann"))]), .Some(p.clone())) == .Some("Delivered. Approved by Ann.")
+        assert receipt_note(obj([("state", js("stored"))]), .None) is .None
+    }
+}

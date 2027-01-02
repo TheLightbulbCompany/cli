@@ -10,12 +10,13 @@ use serde_json::json;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod common;
+use common::named;
 
+use common::{bin_exe, Env, Peer};
 use common::{
     endpoint, err, identity, out, pair, peers, person, remote, seed_pair, sees, session, ulid,
     until,
 };
-use common::{Env, Peer, EXE};
 
 fn wait_state(e: &Env, from: &str, rid: &str, want: &str) {
     until(10, &format!("{rid} reads {want}"), || {
@@ -706,7 +707,7 @@ async fn leave_reaches_a_peer_or_warns_after_5s() {
     seed_pair(&d, &e);
     e.daemon(false, "", &[]);
     let t = Instant::now();
-    let o = e.detached(&[EXE, "leave"], "y\n");
+    let o = e.detached(&[bin_exe(), "leave"], "y\n");
     assert!(o.status.success(), "{}", err(&o));
     assert!(t.elapsed() >= Duration::from_secs(5));
     assert!(
@@ -788,7 +789,7 @@ async fn an_assignment_crosses_the_wire_and_its_result_comes_back() {
         m["framed"]
             .as_str()
             .unwrap()
-            .starts_with("[Lightbulb assignment from "),
+            .starts_with(&named("[Lightbulb assignment from ")),
         "{m}"
     );
 

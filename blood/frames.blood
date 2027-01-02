@@ -1,0 +1,200 @@
+/// What teammates' computers say to each other, as JSON (`docs/wire.md`), and the checks on what
+/// comes in. Port of `src/net/frames.rs`.
+namespace bloodline
+
+pub const PROTOCOL: i64 = 1
+const PAGE_BYTES: u64 = 524_288
+const PAGE_ENTRIES: u64 = 500
+pub const MAX_ENDED: u64 = 50
+const REASONS: [str; 11] = ["loop", "policy", "declined", "not_member", "not_a_member", "request_id_reused", "unsupported", "no_worker", "bad_request", "busy", "cancelled"]
+
+/// A frame's fields: `s` text, `n` a count, `w` one of 32 bits, `b` yes or no, `l` a list of text, `o` a list of
+/// objects, `m` an object; upper case may be null or missing.
+priv fn shape_of(kind: str) -> Option<str> {
+    .Some(match kind {
+        "hello" => "protocol:w heads:l addrs:L memory:B",
+        "roster" => "entries:o more:b",
+        "memory_heads" => "heads:m",
+        "memory" => "entries:o more:b",
+        "presence" => "member:s seq:n sessions:o known:l kept:l ended:O",
+        "envelope" => "id:s request_id:s kind:s from:s to:s reply_to:S thread:S hops:w body:s files:L sent_at:n meta:M sig:S",
+        "ack" | "receipt" => "id:s state:s reason:S limit:S",
+        "join_request" => "ticket:s secret_proof:s candidate:s name:s computer:s sig:s",
+        "join_decision" => "ticket_id:s candidate:s verdict:s reason:S sig:s",
+        "file_get" => "sha256:s offset:n",
+        "file_head" => "size:n refused:S",
+        "hold_notice" | "decision" | "share_grant" | "stream" => "",
+        _ => return .None,
+    })
+}
+priv fn fits(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "s" => v.is_str(),
+        "n" => if v.as_i64() is .Some(n) { n >= 0 } else { false },
+        "w" => if v.as_i64() is .Some(n) { n >= 0 && n <= 4_294_967_295 } else { false },
+        "b" => v.as_bool() is .Some(_),
+        "l" => v.is_array() && items(v).all({ x => x.is_str() }),
+        "o" => v.is_array() && items(v).all({ x => x.is_object() }),
+        _ => v.is_object(),
+    }
+}
+/// Whether `v` has the fields `shape` names.
+pub fn is_shaped(v: std.json.Value, shape: str) -> bool {
+    for part in shape.split_whitespace() {
+        let .Some(p) = split_once(part, ":") else { continue }
+        let x = get(v, p.0)
+        if x.is_null() {
+            if p.1 == p.1.lower() { return false }
+        } else if !fits(x, p.1.lower()) { return false }
+    }
+    true
+}
+/// A frame that reads as one of the kinds; `None` ends the connection, as a parse error does.
+pub fn frame_of(text: str) -> Option<std.json.Value> needs { Rust } {
+    let v = parse_as_rust(text) ?? return .None
+    let shape = shape_of(field(v, "t") ?? return .None) ?? return .None
+    if is_shaped(v, shape) { .Some(v) } else { .None }
+}
+pub fn frame(kind: str, move p: Vec<(str, std.json.Value)>) -> std.json.Value {
+    p.push(("t", js(kind)))
+    obj(move p)
+}
+
+priv fn is_short(v: std.json.Value, k: str) -> bool {
+    let x = get(v, k)
+    x.is_null() || (x.is_str() && char_count(x.as_str() ?? "") <= 256)
+}
+/// Whether `a` is an address of member `short`.
+pub fn is_own(short: str, a: str) -> bool { qualify(short, a) == .Some(a.clone()) && member_of(a) == short && a.contains("/") }
+/// The harness of a session's address; "" for a named mailbox.
+pub fn harness_of(a: str) -> str {
+    let rest = rest_of(a) ?? ""
+    if split_once(rest, ":") is .Some(p) { p.0 } else { "" }
+}
+
+/// Whether member `short` may say it runs session `s`.
+pub fn is_remote(s: std.json.Value, short: str) -> bool {
+    if !is_shaped(s, "session_id:s agent:s repo:S branch:S folder:s status:s doing:S tier:s title:S free:W waiting_for:S") { return false }
+    let id = text_of(s, "session_id")
+    let agent = text_of(s, "agent")
+    let h = harness_of(id)
+    let named = h == "" && agent != "" && char_count(agent) <= 256 && plain(agent, NO_MAX) == agent
+    let status = text_of(s, "status")
+    let tier = text_of(s, "tier")
+    let ok = is_own(short, id) && !is_person(id) && (if h == "" { named } else { h == agent }) && (get(s, "free").is_null() || id.ends_with(":new"))
+        && (status == "busy" || status == "idle") && (tier == "push" || tier == "next_step" || tier == "pull")
+    if !ok { return false }
+    for k in ["folder", "doing", "title", "repo", "branch", "waiting_for"] { if !is_short(s, k) { return false } }
+    true
+}
+pub fn is_ended(e: std.json.Value, short: str) -> bool needs { std.sys.Clock } {
+    if !is_shaped(e, "session_id:s agent:s folder:s title:S repo:S branch:S ended_at:n reason:s") { return false }
+    let id = text_of(e, "session_id")
+    let reason = text_of(e, "reason")
+    if !is_own(short, id) || harness_of(id) == "" || harness_of(id) != text_of(e, "agent") || reason.len() == 0 || reason.len() > 32 { return false }
+    for i in 0..reason.len() {
+        let c = reason.byte(i)
+        if !((c >= 'a' && c <= 'z') || c == '-') { return false }
+    }
+    for k in ["folder", "title", "repo", "branch"] { if !is_short(e, k) { return false } }
+    (int_of(e, "ended_at") ?? 0) <= now() + 86_400
+}
+
+
+/// Why a member's frame is not served; "" when it is.
+pub fn drop_why(f: std.json.Value, m: Member) -> str needs { std.sys.Clock } {
+    match text_of(f, "t") {
+        "hello" | "roster" | "envelope" | "memory_heads" | "memory" | "share_grant" => "",
+        "ack" | "receipt" => {
+            let (state, reason, limit) = (text_of(f, "state"), field(f, "reason"), field(f, "limit"))
+            let known = false
+            for r in REASONS { if reason == .Some(r.clone()) { known = true } }
+            let is_state = match state { "held" | "stored" | "delivered" | "read" | "refused" | "expired" => true, _ => false }
+            let ok = is_state && (if state == "refused" { known } else { reason is .None }) && (limit is .None || (reason == .Some("loop") && (limit == .Some("hops") || limit == .Some("rate"))))
+            if ok { "" } else { "state" }
+        }
+        "presence" => {
+            let ok = text_of(f, "member") == m.key && (int_of(f, "seq") ?? 0) <= now_ms() + 86_400_000
+                && list_of(f, "sessions").len() <= MAX_ROWS && list_of(f, "known").len() <= MAX_ROWS && list_of(f, "kept").len() <= MAX_ROWS && list_of(f, "ended").len() <= MAX_ENDED
+                && list_of(f, "sessions").all({ s => is_remote(s, m.short) }) && list_of(f, "known").all({ a => is_own(m.short, a.as_str() ?? "") })
+                && list_of(f, "kept").all({ a => is_own(m.short, a.as_str() ?? "") })
+            if ok { "" } else { "presence" }
+        }
+        "file_get" | "file_head" => "a file frame on the main stream",
+        _ => "not served",
+    }
+}
+
+pub fn Roster.knows(r: Roster, h: str) -> bool { r.log.any { x => x.0 == h } }
+
+/// The entries `heads` does not cover, parents first; all when no head is known.
+pub fn delta(r: Roster, heads: Vec<str>) -> Vec<Entry> {
+    let covered: Set<str> = Set.new()
+    for h in heads {
+        if !r.knows(h) { continue }
+        r.ancestors_of(h).for_each { x => { let _ = covered.insert(x.clone()) } }
+        covered.insert(h.clone())
+    }
+    [e.1.clone() for e in r.log if !covered.contains(e.0)]
+}
+
+/// `entries` as frames of at most half a MiB; at least one, `more` on all but the last.
+pub fn roster_pages(entries: Vec<Entry>) -> Vec<str> { paged("roster", [e.value() for e in entries]) }
+pub fn paged(kind: str, entries: Vec<std.json.Value>) -> Vec<str> {
+    let all: Vec<Vec<std.json.Value>> = [[]]
+    let size: u64 = 64
+    for e in entries {
+        let n = e.encode().len() + 1
+        let last = all.len() - 1
+        if all[last].len() > 0 && (size + n > PAGE_BYTES || all[last].len() == PAGE_ENTRIES) {
+            all.push([])
+            size = 64
+        }
+        size += n
+        let at = all.len() - 1
+        all[at].push(e.clone())
+    }
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(frame(kind, [("entries", jlist(all[i].clone())), ("more", jb(i + 1 < all.len()))]).encode()) }
+    out
+}
+
+/// The last removal of `key`.
+pub fn removal(r: Roster, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for e in r.log { if e.1.kind == "remove" && text_of(e.1.body, "member") == key { out = .Some(e.0.clone()) } }
+    out
+}
+/// What a removed `key` is told: its removal and what came before, nothing after.
+pub fn removal_pages(r: Roster, key: str, heads: Vec<str>) -> Vec<str> {
+    let .Some(h) = removal(r, key) else { return [] }
+    let upto = r.ancestors_of(h)
+    upto.insert(h.clone())
+    roster_pages([e.clone() for e in delta(r, heads) if upto.contains(e.hash())])
+}
+
+test "frames that are not shaped as one, or say what a member may not, are not served" {
+    provide { World } {
+        assert frame_of("{\"t\":\"hello\",\"protocol\":1,\"heads\":[]}") is .Some(_)
+        for bad in ["", "[]", "{\"t\":\"hello\"}", "{\"t\":\"nope\"}", "{\"t\":\"ack\",\"id\":\"a\",\"state\":3}", "{\"t\":\"envelope\",\"id\":\"a\"}"] { assert frame_of(bad) is .None }
+        // Past what the Rust version's fields hold: one more hop would stop the program.
+        let e = "{\"t\":\"envelope\",\"id\":\"a\",\"request_id\":\"a\",\"kind\":\"message\",\"from\":\"a\",\"to\":\"a\",\"hops\":HOPS,\"body\":\"\",\"sent_at\":1}"
+        assert frame_of(e.replace("HOPS", "4294967295")) is .Some(_)
+        for n in ["4294967296", "9223372036854775807", "-1", "1.5"] { assert frame_of(e.replace("HOPS", n)) is .None }
+        // Of a repeated key the last counts, as in the Rust version, so what is signed is the same text in both.
+        let twice = frame_of("{\"t\":\"roster\",\"more\":false,\"entries\":[{\"body\":{\"name\":\"a\",\"name\":\"b\"}}]}") ?? jnull()
+        assert get(twice, "entries").encode() == "[{\"body\":{\"name\":\"b\"}}]"
+        let id = identity_of([1; 32])
+        let m = Member { key: id.key.clone(), short: id.short.clone(), name: "a", computer: "a", person_id: id.key.clone(), founder: false, admitted_at: 0, by: .None }
+        let s = obj([("session_id", js("${id.short}/codex:x")), ("agent", js("codex")), ("folder", js("w")), ("status", js("idle")), ("tier", js("pull"))])
+        let p = frame("presence", [("member", js(m.key)), ("seq", jn(1)), ("sessions", jlist([s.clone()])), ("known", jlist([])), ("kept", jlist([]))])
+        assert drop_why(p, m) == ""
+        assert drop_why(with(p, "member", js("other")), m) == "presence"
+        assert drop_why(with(p, "seq", jn(now_ms() + 90_000_000)), m) == "presence"
+        assert drop_why(with(p, "sessions", jlist([with(s, "session_id", js("aaaaaaaaaaaa/codex:x"))])), m) == "presence"
+        assert drop_why(with(p, "sessions", jlist([with(s, "agent", js("claude"))])), m) == "presence"
+        let a = frame("ack", [("id", js("x")), ("state", js("refused")), ("reason", js("loop")), ("limit", js("rate"))])
+        assert drop_why(a, m) == "" && drop_why(with(a, "reason", js("made-up")), m) == "state" && drop_why(with(a, "state", js("stored")), m) == "state"
+        assert drop_why(frame("file_get", [("sha256", js("a")), ("offset", jn(0))]), m) == "a file frame on the main stream"
+    }
+}

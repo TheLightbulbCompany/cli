@@ -1,0 +1,274 @@
+/// This computer's signing key, and signatures over canonical JSON. Port of `src/identity.rs`.
+/// The key is in the Keychain; a debug build (`DEBUG`) keeps it in a file, so tests never touch the
+/// login keychain. On Windows it is always in a file, sealed to the Windows account.
+namespace bloodline
+
+pub struct Identity {
+    seed: [u8; 32]
+    key: str
+    /// The first 12 letters of `key`: how addresses name a member.
+    short: str
+}
+
+/// What every computer of a team must do exactly alike, done by the libraries the Rust version uses
+/// (`iroh-shim/`): Ed25519, how JSON that is signed is read, and lower case.
+shareable extern service Rust {
+    fn public_key(@ptr seed: [u8], @ptr mut out: [u8]) = "lb_public";
+    fn sign(@ptr seed: [u8], message: [u8], @ptr mut out: [u8]) = "lb_sign";
+    fn verify(key: [u8], message: [u8], sig: [u8]) -> i32 = "lb_verify";
+    fn json(text: [u8], mut out: [u8]) -> i64 = "lb_json";
+    fn lower(text: [u8], mut out: [u8]) -> i64 = "lb_lower";
+}
+/// JSON as serde_json reads it: the last of a repeated key counts, and numbers have one spelling.
+pub fn parse_as_rust(text: str) -> Option<std.json.Value> needs { Rust } {
+    let b: Vec<u8> = Vec.filled(text.len() + 64, 0)
+    let n = Rust.json(std.bytes.of_str(text), mut b)
+    if n > b.len().to_i64() {
+        // Numbers can take more room written out.
+        b = Vec.filled(n.to_u64(), 0)
+        n = Rust.json(std.bytes.of_str(text), mut b)
+    }
+    if n < 0 { return .None }
+    parse_json(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]))
+}
+/// `s` in lower case; no letter needs more than three times its room.
+pub fn lower_as_rust(s: str) -> str needs { Rust } {
+    let b: Vec<u8> = Vec.filled(s.len() * 3 + 8, 0)
+    let n = Rust.lower(std.bytes.of_str(s), mut b)
+    std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])
+}
+/// Whether `sig` is `key`'s signature of `message`; not when either has another length than it must.
+pub fn signed_by(key: [u8], message: [u8], sig: [u8]) -> bool needs { Rust } { Rust.verify(key, message, sig) == 1 }
+
+pub fn key_of(pk: [u8]) -> str { std.enc.base32_str(pk, .StandardNoPad).lower() }
+
+pub fn key_bytes(key: str) -> Option<Vec<u8>> {
+    // Upper case is not a key, and the decoder would take it.
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) { return .None }
+    }
+    let b = std.enc.base32_decode_vec(key.upper(), .StandardNoPad) catch { std.Malformed { .. } => return .None }
+    if b.len() == 32 { .Some(move b) } else { .None }
+}
+
+pub fn array32(b: [u8]) -> [u8; 32] {
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = b[i] }
+    a
+}
+
+pub fn identity_of(seed: [u8; 32]) -> Identity needs { Rust } {
+    let public: [u8; 32] = [0; 32]
+    Rust.public_key(seed, mut public)
+    let key = key_of(public)
+    let short = key[0..12].clone()
+    Identity { seed, short, key }
+}
+
+@repr(C)
+struct Size { n: u32 = 0 }
+
+@target(os: "macos")
+shareable extern service Keychain {
+    fn default_one(mut kc: Handle) -> i32 = "SecKeychainCopyDefault";
+    fn open(@ptr path: [u8], mut kc: Handle) -> i32 = "SecKeychainOpen";
+    fn unlock(kc: u64, n: u32, @ptr password: [u8], use_it: u8) -> i32 = "SecKeychainUnlock";
+    fn find(kc: u64, sn: u32, @ptr service: [u8], an: u32, @ptr account: [u8], mut n: Size, mut data: Handle, item: u64) -> i32 = "SecKeychainFindGenericPassword";
+    fn add(kc: u64, sn: u32, @ptr service: [u8], an: u32, @ptr account: [u8], n: u32, @ptr data: [u8], item: u64) -> i32 = "SecKeychainAddGenericPassword";
+    fn free(attributes: u64, data: u64) -> i32 = "SecKeychainItemFreeContent";
+}
+
+const KEYCHAIN_SERVICE: str = "lightbulb-identity"
+const NO_ITEM: i32 = -25300
+
+priv fn keychain_failed(code: i32) -> Failed {
+    Failed { why: "Could not use the Keychain for this computer's key (error $code). Unlock your login keychain, then run: bloodline doctor" }
+}
+
+/// The login keychain; `None`: the file (a debug build, or not a Mac).
+/// ponytail: its reference is never released; a process takes one or two.
+priv fn keychain() -> Option<u64> needs { World } fails { Failed } {
+    if DEBUG || !(std.os.target() is .MacOs) { return .None }
+    let kc = Handle {}
+    let code = Keychain.default_one(mut kc)
+    if code != 0 { fail keychain_failed(code) }
+    .Some(kc.p)
+}
+
+/// The key in keychain `kc` for the state folder `account`.
+priv fn kept_key(kc: u64, account: str) -> Option<[u8; 32]> needs { World } fails { Failed } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let (n, data) = (Size {}, Handle {})
+    let (s, a) = (std.bytes.of_str(KEYCHAIN_SERVICE), std.bytes.of_str(account))
+    let code = Keychain.find(kc, s.len().to_u32(), s, a.len().to_u32(), a, mut n, mut data, 0)
+    if code == NO_ITEM { return .None }
+    if code != 0 { fail keychain_failed(code) }
+    let b = copied(data.p, n.n.to_u64())
+    let _ = Keychain.free(0, data.p)
+    if b.len() != 32 { fail Failed { why: "The Keychain's lightbulb-identity item is not 32 bytes." } }
+    .Some(array32(b))
+}
+
+priv fn add_key(kc: u64, account: str, seed: [u8; 32]) needs { World } fails { Failed } {
+    if !(std.os.target() is .MacOs) { return }
+    let (s, a) = (std.bytes.of_str(KEYCHAIN_SERVICE), std.bytes.of_str(account))
+    let code = Keychain.add(kc, s.len().to_u32(), s, a.len().to_u32(), a, 32, seed, 0)
+    if code != 0 { fail keychain_failed(code) }
+}
+
+pub fn has_identity(dir: str) -> bool needs { World } fails { Failed } { has_identity_in(dir, keychain()?)? }
+priv fn has_identity_in(dir: str, kc: Option<u64>) -> bool needs { World } fails { Failed } {
+    if is_there("$dir/identity.key") { return true }
+    if kc is .Some(k) { kept_key(k, resolved(dir))? is .Some(_) } else { false }
+}
+
+/// The key in `dir`'s file.
+priv fn file_key(dir: str) -> Option<[u8; 32]> needs { World } fails { Failed } {
+    let read = try std.sys.Fs.read("$dir/identity.key")
+    if read is .Ok(kept) {
+        let b = if std.os.target() is .Windows { unseal(kept)? } else { kept.clone() }
+        if b.len() != 32 { fail Failed { why: "identity.key is not 32 bytes" } }
+        return .Some(array32(b))
+    }
+    if read is .Err(e) && !(e.kind is .NotFound) { fail Failed { why: io_text(e.kind) } }
+    .None
+}
+
+/// This computer's key, made when there is none.
+pub fn load_identity(dir: str) -> Identity needs { World } fails { Failed } { load_identity_in(dir, keychain()?)? }
+
+/// The same with the key in `kc`. A file an earlier version left moves there once: written, read
+/// back, compared, then deleted. A Keychain that cannot be read is a failure, never a reason to use
+/// the file.
+priv fn load_identity_in(dir: str, kc: Option<u64>) -> Identity needs { World } fails { Failed } {
+    let path = "$dir/identity.key"
+    let file = file_key(dir)?
+    let account = resolved(dir)
+    if kc is .Some(k) && kept_key(k, account)? is .Some(kept) {
+        // A move that stopped before its delete: finish it, if the two agree.
+        if file is .Some(f) {
+            if f != kept { fail Failed { why: "identity.key and the Keychain hold different keys; nothing changed." } }
+            if !remove_file(path) { fail Failed { why: "identity.key is in the Keychain, but the file could not be deleted" } }
+        }
+        return identity_of(kept)
+    }
+    if kc is .None && file is .Some(f) { return identity_of(f) }
+    let seed = if file is .Some(f) { f } else { std.crypto.ed25519_keygen() catch { std.os.Errno { .. } => fail Failed { why: "no random bytes" } } }
+    if kc is .Some(k) {
+        add_key(k, account, seed)?
+        if kept_key(k, account)? != .Some(seed) { fail Failed { why: "The Keychain did not keep this computer's key." } }
+        let _ = remove_file(path)
+        return identity_of(seed)
+    }
+    try {
+        if std.os.target() is .Windows { write_private("$path.tmp", seal(seed)?)? } else { write_private("$path.tmp", seed)? }
+        rename_file("$path.tmp", path)?
+    } catch {
+        Failed { why } => fail Failed { why },
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+    }
+    identity_of(seed)
+}
+
+/// Whether there is a key that this account cannot open: only on Windows, where it is sealed to the
+/// account that made it.
+pub fn key_locked(dir: str) -> bool needs { World } {
+    if !(std.os.target() is .Windows) { return false }
+    let b = std.sys.Fs.read("$dir/identity.key") catch { std.sys.IoError { .. } => return false }
+    (try unseal(b)).is_err()
+}
+/// Puts such a key aside under a name not yet taken, so that the next start makes a new one. The caller
+/// holds `daemon.lock`.
+pub fn set_key_aside(dir: str) needs { World } fails { Failed } {
+    let to = "$dir/identity.key.unopened"
+    let n: u64 = 1
+    while is_there(to) { n += 1; to = "$dir/identity.key.unopened.$n" }
+    rename_file("$dir/identity.key", to) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+/// What a signature covers: `v` without `sig`, keys sorted, no spaces.
+pub fn unsigned(v: std.json.Value) -> str { canonical(without_sig(v)) }
+
+priv fn without_sig(v: std.json.Value) -> std.json.Value { if v.is_object() { without(v, "sig") } else { v.clone() } }
+
+pub fn canonical(v: std.json.Value) -> str { sorted(v).encode() }
+
+/// `v` with every object's keys sorted.
+pub fn sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let p = pairs(v)
+            obj([(kv.0.clone(), sorted(kv.1)) for kv in p])
+        }
+        .List { .. } => jlist([sorted(x) for x in items(v)]),
+        _ => v.clone(),
+    }
+}
+
+pub fn Identity.sign(id: Identity, v: std.json.Value) -> str needs { Rust } {
+    let sig: [u8; 64] = [0; 64]
+    Rust.sign(id.seed, std.bytes.of_str(unsigned(v)), mut sig)
+    std.enc.base64_str(sig, .UrlNoPad)
+}
+
+pub fn Identity.signed(id: Identity, v: std.json.Value) -> std.json.Value needs { Rust } { with(v, "sig", js(id.sign(v))) }
+
+pub fn verify(key: str, v: std.json.Value, sig: str) -> bool needs { Rust } {
+    let .Some(k) = key_bytes(key) else { return false }
+    let s = std.enc.base64_decode_vec(sig, .UrlNoPad) catch { std.Malformed { .. } => return false }
+    signed_by(k, std.bytes.of_str(unsigned(v)), s)
+}
+
+test "a signed value verifies, and a changed one does not" {
+    provide { Rust } {
+        let id = identity_of([7; 32])
+        assert id.key.len() == 52 && id.short.len() == 12
+        let v = obj([("b", jn(1)), ("a", js("é"))])
+        let s = id.signed(v)
+        assert canonical(v) == "{\"a\":\"é\",\"b\":1}" && unsigned(s) == canonical(v)
+        assert verify(id.key, s, text_of(s, "sig")) && !verify(id.key, with(s, "b", jn(2)), text_of(s, "sig"))
+        assert !verify(id.key.upper(), s, text_of(s, "sig"))
+        // RFC 8032's second test, so what is signed is what everyone else's Ed25519 signs.
+        let seed = std.enc.hex_decode_vec("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+        let sig: [u8; 64] = [0; 64]
+        Rust.sign(seed, [0x72], mut sig)
+        assert std.enc.hex_str(sig) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        assert !signed_by(seed[..31], [0x72], sig) && !signed_by(seed, [0x72], sig[..63]) && !signed_by([0; 32], [0x72], sig)
+        // A key off the main subgroup: the Rust program takes this signature, so a roster entry made with it must
+        // read the same here. Blood's own library refused it.
+        assert verify("d5hvqdttvqqi6btwagiot3og6wiwo5o2xwobzxfdsmlvyllnccbq", obj([("a", jn(1))]), "9H5J-dB60sFga02UBnxB-Xd9T_2nCbcdodiGKPzjTYUpOK_KhjH8qJcS9j1oC1SGFSk5FTQjW3-DQn7Kj1muDw")
+    }
+}
+
+/// `keychain-test.sh` makes the keychain file and names it here; without one there is nothing to do.
+/// Never the login keychain: every call below is given this one.
+test "the key lives in the Keychain, and an old file moves into it once" {
+    provide { World } {
+        if !(std.os.target() is .MacOs) { return }
+        let at = "vendor/test-keychain"
+        if !is_there("$at/on") { return }
+        let kc = Handle {}
+        let here = resolved(at)
+        assert here.starts_with("/") && Keychain.open(c_str("$here/test.keychain"), mut kc) == 0 && kc.p != 0
+        assert Keychain.unlock(kc.p, 0, c_str(""), 1) == 0
+        let k: Option<u64> = .Some(kc.p)
+        for d in ["a", "b", "c"] { std.sys.Fs.make_dir_all("$here/$d")? }
+        // A new computer: no file, the same key next time, and another folder has another.
+        assert !has_identity_in("$here/a", k)?
+        let me = load_identity_in("$here/a", k)?
+        assert !is_there("$here/a/identity.key") && has_identity_in("$here/a", k)?
+        assert load_identity_in("$here/a", k)?.key == me.key
+        assert load_identity_in("$here/b", k)?.key != me.key
+        // A file from before moves in, and is gone.
+        let old = load_identity_in("$here/c", .None)?
+        let bytes = std.sys.Fs.read("$here/c/identity.key")?
+        assert load_identity_in("$here/c", k)?.key == old.key && !is_there("$here/c/identity.key")
+        // A move that stopped before the delete is finished; a different file is refused and kept.
+        write_private("$here/c/identity.key", bytes)?
+        assert load_identity_in("$here/c", k)?.key == old.key && !is_there("$here/c/identity.key")
+        write_private("$here/a/identity.key", bytes)?
+        let bad = try load_identity_in("$here/a", k)
+        assert bad is .Err(e) && e.why.contains("different keys") && is_there("$here/a/identity.key")
+    }
+}

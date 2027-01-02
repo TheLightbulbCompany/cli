@@ -1,0 +1,106 @@
+/// The command `bloodline`. Port of `src/main.rs`.
+namespace bloodline
+
+pub fn main() -> u8 {
+    if std.os.target() is .Windows {
+        let shown: Option<u8> = provide { Cli, WinUi } {
+            let given = std.os.args()
+            if given.len() > 1 && given[0] == "ask-person" && given[1] == "--" { .Some(ask_person_here([g.clone() for g in given[2..]])) } else { .None }
+        }
+        if shown is .Some(code) { return code }
+    }
+    provide { Cli, std.sys.Signals.Live } {
+        run_main(std.os.args()) catch { Failed { why } => {
+            warn(why)
+            1
+        } }
+    }
+}
+
+priv fn run_main(given: Vec<str>) -> u8 needs { Cli, std.sys.Signals } fails { Failed } {
+    if !given.is_empty() && (given[0] == "-V" || given[0] == "--version" || (given.len() == 1 && given[0] == "version")) {
+        say("${called()} $VERSION")
+        // `release.sh` and `build-windows.ps1` refuse to hand out a program that says this.
+        if DEBUG { warn("TEST BUILD: not for people") }
+        return 0
+    }
+    let a = parse_args(given) catch { Usage { text, code } => {
+        if code == 0 { say(without_end(text, "\n")) } else { warn(without_end(text, "\n")) }
+        // A hook never fails its agent.
+        return if !given.is_empty() && given[0] == "hook" { 0 } else { code }
+    } }
+    let v = Vars.load()?
+    let w = a.words
+    // `listen --as` names a mailbox, which people do too. A bad name stops neither a hook nor the service.
+    let serves = a.command == "hook" || (a.command == "daemon" && !a.has("install") && !a.has("uninstall"))
+    if !serves && or_else(if a.command == "listen" { .None } else { a.option("as") }, v.some(NAME_VAR)) is .Some(n) {
+        if !valid_name(n) || n == "terminal" || n == SPARK { fail Failed { why: "--as takes [A-Za-z0-9._-], 1 to 64 characters, and not terminal or $SPARK: \"${one_cell(n)}\"" } }
+        v.named = n
+    }
+    // Spark's app runs these two, and it has no terminal.
+    let unseen = a.command == "service start" || (a.command == "setup" && !a.has("remove"))
+    let seen = std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2) || (DEBUG && !v.has("LIGHTBULB_CONNECT_DEBUG_PIPED"))
+    v.agent = agent_here(v, unseen, seen)
+    match a.command {
+        "daemon" => {
+            if a.has("install") { return cli_daemon_install(v)? }
+            if a.has("uninstall") { return cli_daemon_uninstall(v)? }
+            v.ready()?
+            run_daemon(v)?
+        }
+        "hook" => {
+            let done = try hook_from_stdin(v, w[0], w[1])
+            if done is .Err(e) { warn("bloodline hook ${w[0]} ${w[1]}: ${e.why}") }
+        }
+        "who" => return cli_who(v, a.has("json"), a.has("all"))?,
+        "send" => return cli_send(v, w[0], std.text.join([w[i].clone() for i in 1..w.len()], " "), a)?,
+        "listen" => return cli_listen(v, a.option("as") ?? "", a.has("once"))?,
+        "receipt" => return cli_receipt(v, w[0], a.option("from"), a.has("json"))?,
+        "doctor" => return cli_doctor(v)?,
+        "invite" => return cli_invite(v, if a.has("new") { "new" } else if a.has("once") { "once" } else { "reusable" })?,
+        "team" => return cli_team(v)?,
+        "remove" => return cli_remove(v, w[0])?,
+        "leave" => return cli_leave(v)?,
+        "join" => return cli_join(v, w[0], a.option("name"))?,
+        "update" => {
+            if a.option("auto") is .Some(on) {
+                v.ready()?
+                Config.set(v, "auto_update", if on == "on" { "true" } else { "false" })?
+                say("Automatic updates $on.")
+            } else { return cli_update(v, a.option("version"))? }
+        }
+        "approve" => return cli_answer(v, w[0], true, a.has("always"))?,
+        "decline" => return cli_answer(v, w[0], false, false)?,
+        "held" => return cli_held(v)?,
+        "workers" => return cli_workers(v, a)?,
+        "config" => return cli_config(v, a)?,
+        "folder" => return cli_folder(v, w[0], w[1] == "on")?,
+        "relay" => return cli_relay(v, if a.has("clear") { .Some("") } else if w.is_empty() { .None } else { .Some(w[0].clone()) }, a.has("local"))?,
+        "setup" => return cli_setup(v, a)?,
+        "service start" => return cli_service_start(v)?,
+        "mcp" => {
+            if a.has("tools-json") { std.sys.Stdio.write_out(TOOLS_JSON) catch { _ => {} } } else { run_mcp(v, a.option("server-name") ?? DEFAULT_SERVER)? }
+        }
+        // Windows' way to show a dialog: `main` runs it.
+        "ask-person" => {
+            warn("Unknown command: ask-person. Run bloodline --help.")
+            return 2
+        }
+        c => return if c.starts_with("memory ") { cli_memory(v, a)? } else { cli_sessions(v, a)? },
+    }
+    0
+}
+
+/// The name this program goes by here. An older `lightbulb` reads this line of the copy that kept its
+/// name, to see that a newer one is installed.
+priv fn called() -> str needs { Cli } {
+    let me = if std.sys.Env.arg0_bytes() is .Some(b) { std.text.from_utf8_lossy(b).lower() } else { "" }
+    let p = slashed(me).split("/")
+    if p[p.len() - 1] == "lightbulb" || p[p.len() - 1] == "lightbulb.exe" { "lightbulb" } else { "bloodline" }
+}
+
+priv fn hook_from_stdin(v: Vars, agent: str, event: str) needs { Cli } fails { Failed } {
+    let input = std.sys.Stdio.read_all_bytes(67_108_864) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    let text = input.to_str() catch { _ => fail Failed { why: "stream did not contain valid UTF-8" } }
+    if run_hook(v, agent, event, text)? is .Some(t) { say(t) }
+}

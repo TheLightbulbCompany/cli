@@ -1,0 +1,314 @@
+/// The coding sessions on this computer, from their rows, Claude's own files and its listing.
+/// Port of `src/sessions.rs` and `src/doing.rs`.
+namespace bloodline
+
+pub struct Session {
+    key: str
+    provider: str
+    conversation: str
+    pid: u32
+    birth_micros: u64
+    cwd: str = ""
+    title: Option<str> = .None
+    doing: Option<str> = .None
+    /// live, waiting, idle or gone.
+    status: str = "idle"
+    /// push, next_step or pull.
+    tier: str = "next_step"
+    /// Claude's socket, or the Codex program that queues for its thread.
+    push_via: Option<str> = .None
+    handle: Option<str> = .None
+    repo: Option<str> = .None
+    branch: Option<str> = .None
+    hidden: bool = false
+    headless: bool = false
+    waiting_for: Option<str> = .None
+    kind: Option<str> = .None
+    entrypoint: Option<str> = .None
+    /// A background job's id and state.
+    job: Option<(str, str)> = .None
+}
+
+pub fn Session.sdk_run(s: Session) -> bool { (s.entrypoint ?? "").starts_with("sdk-") }
+
+pub fn Session.json(s: Session) -> std.json.Value {
+    let p: Vec<(str, std.json.Value)> = [
+        ("key", js(s.key)), ("provider", js(s.provider)), ("conversation", js(s.conversation)), ("pid", jn(s.pid.to_i64())),
+        ("birth_micros", jn(s.birth_micros.to_i64())), ("cwd", js(s.cwd)), ("title", jo(s.title)), ("doing", jo(s.doing)),
+        ("status", js(s.status)), ("tier", js(s.tier)),
+    ]
+    for f in [("handle", s.handle.clone()), ("repo", s.repo.clone()), ("branch", s.branch.clone()), ("waiting_for", s.waiting_for.clone()),
+        ("kind", s.kind.clone()), ("entrypoint", s.entrypoint.clone())] {
+        if f.1 is .Some(x) { p.push((f.0.clone(), js(x))) }
+    }
+    if s.hidden { p.push(("hidden", jb(true))) }
+    if s.headless { p.push(("headless", jb(true))) }
+    if s.job is .Some(j) { p.push(("job", obj([("id", js(j.0)), ("state", js(j.1))]))) }
+    obj(move p)
+}
+
+/// What a client reads back of `Session.json`; `None` when it is not one.
+pub fn session_of(v: std.json.Value) -> Option<Session> {
+    let job: Option<(str, str)> = if v.get_view("job") is .Some(j) { .Some((text_of(j, "id"), text_of(j, "state"))) } else { .None }
+    .Some(Session {
+        key: field(v, "key") ?? return .None, provider: field(v, "provider") ?? return .None,
+        conversation: field(v, "conversation") ?? return .None, pid: (int_of(v, "pid") ?? return .None).to_u32(),
+        birth_micros: (int_of(v, "birth_micros") ?? return .None).to_u64(), cwd: text_of(v, "cwd"), title: field(v, "title"),
+        doing: field(v, "doing"), status: text_of(v, "status"), tier: text_of(v, "tier"), handle: field(v, "handle"),
+        repo: field(v, "repo"), branch: field(v, "branch"), hidden: is_true(v, "hidden"), headless: is_true(v, "headless"),
+        waiting_for: field(v, "waiting_for"), kind: field(v, "kind"), entrypoint: field(v, "entrypoint"), job,
+    })
+}
+
+/// The Codex program that serves threads to others, when `exe` is one.
+priv fn codex_daemon(home: str, exe: str) -> Option<str> needs { std.sys.Fs, Win } {
+    let root = real_path("$home/.codex/packages/app-server-daemon/releases") catch { std.sys.IoError { .. } => return .None }
+    let real = real_path(exe) catch { std.sys.IoError { .. } => return .None }
+    if real.starts_with("$root$SEP") && is_file(real) { .Some(real) } else { .None }
+}
+
+priv fn from_row(r: SessionRow, home: str) -> Option<Session> needs { std.sys.Fs, Os, Win } {
+    let conversation = r.conversation.clone() ?? return .None
+    let pid = (r.pid ?? return .None).to_u32()
+    let birth = (r.birth_micros ?? return .None).to_u64()
+    let push_via: Option<str> = .None
+    if r.provider == "codex" {
+        let exe = r.executable.clone() ?? ((try process(pid)).ok().map_or("", { move p => p.executable }))
+        if exe != "" { push_via = codex_daemon(home, exe) }
+    }
+    .Some(Session {
+        key: r.key.clone(), tier: if push_via is .Some(_) { "push" } else { "next_step" }, push_via, handle: r.handle.clone(),
+        repo: r.repo.clone(), branch: r.branch.clone(), headless: r.headless, waiting_for: r.waiting_for.clone(),
+        provider: r.provider.clone(), conversation, pid, birth_micros: birth, cwd: r.cwd.clone(), title: r.title.clone(),
+        status: if !is_alive(pid, birth) { "gone" } else if r.status == "live" || r.status == "waiting" { r.status.clone() } else { "idle" },
+    })
+}
+
+/// A session Claude keeps a file for: whether it is parked, and when it last changed.
+pub struct Filed { s: Session, parked: bool, updated: Option<i64> }
+
+pub fn pid_files(home: str, member: str) -> Vec<Filed> needs { std.sys.Fs, Os, Win } {
+    let dir = "$home/.claude/sessions"
+    let list = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<Filed> = []
+    for e in list {
+        if !e.name.ends_with(".json") { continue }
+        let .Some(v) = parse_json(read_opt("$dir/${e.name}") ?? "") else { continue }
+        let .Some(pid) = int_of(v, "pid") else { continue }
+        let .Some(conversation) = field(v, "sessionId") else { continue }
+        let .Some(began) = int_of(v, "startedAt") else { continue }
+        let p = process(pid.to_u32()) catch { Failed { .. } => continue }
+        // The number belongs to another program now.
+        let .Some(started) = started_ms(p.pid) else { continue }
+        let off = started.to_i64() - began
+        if off > 10_000 || off < -10_000 { continue }
+        // Whose socket it is cannot be checked on Windows: mail waits there for the next hook.
+        let socket = field(v, "messagingSocketPath").filter({ s => !(std.os.target() is .Windows) && is_there(s) })
+        let status = text_of(v, "status")
+        let waiting = status == "waiting"
+        out.push(Filed {
+            s: Session {
+                key: session_key(member, "claude", conversation), provider: "claude", conversation, pid: p.pid,
+                birth_micros: p.birth_micros, cwd: text_of(v, "cwd"), title: field(v, "name"),
+                status: if status == "busy" || status == "shell" { "live" } else if waiting { "waiting" } else { "idle" },
+                tier: if socket is .Some(_) { "push" } else { "next_step" }, push_via: socket,
+                waiting_for: if waiting { field(v, "waitingFor").map({ move w => waiting_word(w) }) } else { .None },
+                kind: field(v, "kind"), entrypoint: field(v, "entrypoint"),
+            },
+            parked: text_of(v, "parkedJobId") != "",
+            updated: int_of(v, "updatedAt").map({ move ms => ms / 1000 }),
+        })
+    }
+    out
+}
+
+pub fn scan_claude(home: str, member: str) -> Vec<Session> needs { std.sys.Fs, Os, Win } {
+    let out: Vec<Session> = []
+    for f in pid_files(home, member) { if !f.parked { out.push(f.s.clone()) } }
+    out
+}
+
+pub fn shell_quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The command that takes a session up again.
+pub fn resume(provider: str, conversation: str, cwd: str) -> Option<str> {
+    let command = match provider {
+        "claude" => "claude --resume",
+        "codex" => "codex resume",
+        "cursor" => "cursor-agent --resume",
+        "grok" => "grok -r",
+        "opencode" => "opencode -s",
+        _ => return .None,
+    }
+    .Some(if cwd == "" { "$command $conversation" } else if std.os.target() is .Windows { powershell_resume(cwd, "$command $conversation") } else { "cd ${shell_quoted(cwd)} && $command $conversation" })
+}
+
+/// For PowerShell, the shell Windows' terminal opens, whose 5.1 has no `&&`: it takes each of these
+/// quotes for the end of the text, unless it is doubled.
+priv fn powershell_resume(cwd: str, command: str) -> str {
+    let folder = cwd.clone()
+    for q in ["'", "‘", "’", "‚", "‛"] { folder = folder.replace(q, "$q$q") }
+    "Set-Location -LiteralPath '$folder'; $command"
+}
+test "the line that resumes in PowerShell is exact" { assert powershell_resume("C:\\it's ‘x", "codex resume 1") == "Set-Location -LiteralPath 'C:\\it''s ‘‘x'; codex resume 1" }
+
+const QUIET_SECS: i64 = 15
+
+/// What Claude's own listing said, and when it was read.
+pub struct Listing { rows: Vec<Listed>, at: i64 }
+
+/// Every session that runs here: the hooks' rows, joined with what Claude says of its own.
+pub fn all_live(rows: Vec<SessionRow>, listing: Option<Listing>, home: str, member: str) -> Vec<Session> needs { std.sys.Fs, Os, Win } {
+    let files = pid_files(home, member)
+    let scanned: Vec<Session> = []
+    for f in files { if !f.parked { scanned.push(f.s.clone()) } }
+    let read_at: Option<i64> = .None
+    let live: Vec<Session> = []
+    if listing is .Some(l) {
+        read_at = .Some(l.at)
+        live = to_sessions(l.rows, member, scanned)
+        // The process moved on to another conversation since the listing was read.
+        for f in files {
+            if !l.rows.any({ x => x.conversation == f.s.conversation }) { live.retain { s => s.pid != f.s.pid } }
+        }
+    }
+    scanned.retain { s => !s.sdk_run() }
+    let out: Vec<Session> = []
+    for r in rows {
+        let .Some(s) = from_row(r, home) else { continue }
+        let held = live.any({ x => x.conversation == s.conversation }) || scanned.any({ x => x.conversation == s.conversation })
+        let has_file = files.any({ f => f.s.pid == s.pid })
+        let moved_on = has_file || (s.status != "waiting" && read_at is .Some(at) && at >= r.seen_at + QUIET_SECS)
+        if s.provider != "claude" || s.headless || s.status == "gone" || held || !moved_on { out.push(s) }
+    }
+    let found: Vec<(Session, bool)> = []
+    for s in live { found.push((s.clone(), true)) }
+    for s in scanned { if !live.any({ x => x.key == s.key }) { found.push((s.clone(), false)) } }
+    for f in found {
+        let new = f.0.clone()
+        let .Some(i) = out.find_index({ s => s.key == new.key }) else {
+            out.push(new)
+            continue
+        }
+        let old = out[i].clone()
+        let known_at: Option<i64> = read_at
+        if !f.1 {
+            known_at = .None
+            for x in files { if x.s.conversation == new.conversation { known_at = x.updated } }
+        }
+        let seen_at: i64 = std.i64.MAX
+        for r in rows { if r.key == new.key { seen_at = r.seen_at } }
+        let newer = known_at is .Some(at) && at > seen_at
+        let hook_waits = old.status == "waiting" && !newer
+        let waits = hook_waits || new.status == "waiting"
+        out[i] = Session {
+            title: if new.title is .Some(_) { new.title.clone() } else { old.title.clone() },
+            cwd: old.cwd.clone(), handle: old.handle.clone(), repo: old.repo.clone(), branch: old.branch.clone(), headless: old.headless,
+            status: if hook_waits { "waiting" } else { new.status.clone() },
+            waiting_for: if !waits { .None } else if new.waiting_for is .Some(_) { new.waiting_for.clone() } else { old.waiting_for.clone() },
+            ..new
+        }
+    }
+    out.retain { s => s.status != "gone" }
+    for i in 0..out.len() {
+        if out[i].provider != "claude" { continue }
+        let told = told_in(tail_text(transcript(home, out[i].cwd, out[i].conversation)))
+        if told.0 is .Some(x) { out[i].title = .Some(x.clone()) }
+        out[i].doing = told.1.clone()
+    }
+    out
+}
+
+const TAIL_BYTES: u64 = 262_144
+
+/// Claude's transcript of a conversation.
+pub fn transcript(home: str, cwd: str, conversation: str) -> str {
+    let dir = ""
+    for c in cwd.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if plain { dir.push_char(c) } else { dir.push("-") }
+    }
+    "$home/.claude/projects/$dir/$conversation.jsonl"
+}
+
+/// The end of a file, from a line's start; "" when it cannot be read.
+pub fn tail_text(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let from = if size > TAIL_BYTES { size - TAIL_BYTES } else { 0 }
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read_exact_at(fd, from, size - from)?)
+        if from == 0 { return text }
+        if split_once(text, "\n") is .Some(p) { p.1.clone() } else { "" }
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+pub fn title_of(home: str, cwd: str, conversation: str) -> Option<str> needs { std.sys.Fs } {
+    let got = told_in(tail_text(transcript(home, cwd, conversation)))
+    got.0.clone()
+}
+
+/// When a transcript last grew, in seconds.
+pub fn last_written(home: str, cwd: str, conversation: str) -> Option<i64> needs { std.sys.Fs } {
+    let st = follow(transcript(home, cwd, conversation)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.modified.ns / 1_000_000_000)
+}
+
+/// The title and the task in hand that a transcript tells.
+priv fn told_in(text: str) -> (Option<str>, Option<str>) {
+    let title: Option<str> = .None
+    let todo: Option<str> = .None
+    let tasks: Vec<str> = []
+    for line in text.split("\n") {
+        // Most lines are large and tell neither.
+        if !(line.contains("-title\"") || line.contains("Todo") || line.contains("\"Task")) { continue }
+        let .Some(v) = parse_json(line) else { continue }
+        match text_of(v, "type") {
+            "ai-title" => title = field(v, "aiTitle"),
+            "custom-title" => title = field(v, "customTitle"),
+            "assistant" => {
+                for b in list_of(get(v, "message"), "content") {
+                    let input = get(b, "input")
+                    match text_of(b, "name") {
+                        "TodoWrite" => {
+                            todo = .None
+                            for x in list_of(input, "todos") {
+                                if text_of(x, "status") == "in_progress" {
+                                    todo = first_field(x, "activeForm", "content")
+                                    break
+                                }
+                            }
+                        }
+                        "TaskCreate" => tasks.push(first_field(input, "activeForm", "subject") ?? ""),
+                        "TaskUpdate" => {
+                            let i = std.text.parse_u64(text_of(input, "taskId")) ?? 0
+                            let name: Option<str> = if i >= 1 && i <= tasks.len() { .Some(tasks[i - 1].clone()) } else { .None }
+                            let status = text_of(input, "status")
+                            if status == "in_progress" && name is .Some(_) { todo = name }
+                            else if (status == "completed" || status == "deleted") && name is .Some(_) && todo == name { todo = .None }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (title, todo)
+}
+
+priv fn first_field(v: std.json.Value, a: str, b: str) -> Option<str> {
+    let x = field(v, a)
+    if x is .Some(_) { x } else { field(v, b) }
+}
+
+test "a transcript tells its title and task" {
+    let text = "{\"type\":\"ai-title\",\"aiTitle\":\"One\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"name\":\"TaskCreate\",\"input\":{\"subject\":\"Fix\"}}]}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"name\":\"TaskUpdate\",\"input\":{\"taskId\":\"1\",\"status\":\"in_progress\"}}]}}"
+    let got = told_in(text)
+    assert got.0 == .Some("One") && got.1 == .Some("Fix")
+    let over = told_in("$text\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"name\":\"TaskUpdate\",\"input\":{\"taskId\":\"1\",\"status\":\"completed\"}}]}}")
+    assert over.1 is .None
+    assert transcript("/h", "/a b/é", "c") == "/h/.claude/projects/-a-b--/c.jsonl"
+    assert resume("codex", "x", "/it's") == .Some(if std.os.target() is .Windows { "Set-Location -LiteralPath '/it''s'; codex resume x" } else { "cd '/it'\\''s' && codex resume x" })
+}

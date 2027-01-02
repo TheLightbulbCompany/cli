@@ -1,0 +1,88 @@
+name: blood-windows
+# Builds the Blood version on a real Windows machine of each processor, and runs the repo's Rust suites there against
+# the Rust program and the Blood one. Nothing is released.
+# Runs when blood/ changes, and by hand. A change to src/ or tests/ alone does not start it: run it by hand then.
+on:
+  push:
+    branches: [main]
+    paths: ['blood/**', '.github/workflows/blood-windows.yml']
+  pull_request:
+    paths: ['blood/**', '.github/workflows/blood-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both are standard runners: not charged for a public repo.
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            blood/iroh-shim
+          cache-on-failure: true
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
+          powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.25 -Arch x64 # it has no arm64 one; this one runs there
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Build
+        id: build
+        shell: pwsh
+        run: blood/build-windows.ps1
+      - name: Build the release
+        shell: pwsh
+        run: blood/build-windows.ps1 -Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodline-windows-${{ matrix.arch }}-release-unsigned
+          path: blood/out-release/*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TEST-ONLY-bloodline-windows-${{ matrix.arch }}
+          path: blood/out/*.exe
+          if-no-files-found: error
+      - name: Tests
+        shell: pwsh
+        working-directory: blood
+        timeout-minutes: 25
+        env:
+          BLOOD_NATIVE_TARGET: windows-${{ matrix.arch }} # else its x64 compiler tests x64 code on ARM
+        run: blood test --timeout 120
+      # Not in PowerShell 7, as in windows.yml.
+      - name: Build the Rust program and its suites
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test --no-run
+      - name: Rust suites, Rust program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 40
+        run: python blood/suites.py "$RUNNER_TEMP/suites" rust
+      - name: Rust suites, Blood program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 60
+        run: python blood/suites.py "$RUNNER_TEMP/suites" blood
+      - name: Compare
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          python blood/suites.py "$RUNNER_TEMP/suites" compare | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suite-logs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/suites

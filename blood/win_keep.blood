@@ -1,0 +1,194 @@
+/// Edits to a settings file that leave the rest of it as the person wrote it, byte for byte: spacing, key
+/// order, how numbers and escapes are spelt, and line ends. Used on Windows, as in the Rust version. Port of
+/// `src/setup/keep.rs`.
+namespace bloodline
+
+/// How new text is laid out: the file's line end, and one step of its indent.
+priv struct Style { newline: str, step: str }
+
+/// One member of an object or item of a list, as it stands in the text: the space before it, its key, `"key": `
+/// ("" in a list), its value and the space before its comma.
+priv struct Piece { lead: str, key: str, name: str, value: str, trail: str }
+
+/// `text` (JSON that parses) changed to say `new`: only the values that differ are written anew.
+pub fn keep_json(text: str, new: std.json.Value) -> str {
+    let start = past_space(text, 0)
+    let end = value_end(text, start)
+    let root = text[start..end].clone()
+    let (all, _) = pieces(root)
+    let step = if all.is_empty() { "" } else { indent_of(all[0].lead) ?? "" }
+    let style = Style { newline: if text.contains("\r\n") { "\r\n" } else { "\n" }, step: if step == "" { "  " } else { step } }
+    "${text[0..start]}${changed(root, new, style, .Some(""))}${text[end..]}"
+}
+
+/// `new`, an edit of `old`, with `old`'s line ends: a line `old` has too is copied from it, and a new one
+/// ends in CR LF.
+// ponytail: a file that mixes line ends can have one changed where a new line equals a later old one.
+pub fn keep_line_ends(old: str, new: str) -> str {
+    if !old.contains("\r\n") { return new.clone() }
+    let was = whole_lines(old)
+    let from: u64 = 0
+    let out = ""
+    for line in whole_lines(new) {
+        let there = false
+        for i in from..was.len() {
+            if was[i].ends_with("\n") && bare_line(was[i]) == bare_line(line) {
+                out.push(was[i])
+                from = i + 1
+                there = true
+                break
+            }
+        }
+        if !there { out.push(if line.ends_with("\n") { "${bare_line(line)}\r\n" } else { line.clone() }) }
+    }
+    out
+}
+priv fn bare_line(l: str) -> str { without_end(without_end(l, "\n"), "\r") }
+/// The lines of `s`, each with its end.
+priv fn whole_lines(s: str) -> Vec<str> {
+    let parts = s.split("\n")
+    let out = ["$p\n" for p in parts]
+    let _ = out.try_pop()
+    if parts[parts.len() - 1] != "" { out.push(parts[parts.len() - 1].clone()) }
+    out
+}
+
+/// The value `x` changed to say `new`. `indent`: that of the line it starts on, `None` when it stands in a
+/// list or object written on one line.
+priv fn changed(x: str, new: std.json.Value, s: Style, indent: Option<str>) -> str {
+    let old = parse_json(x) ?? jnull()
+    if same_json(old, new) { return x.clone() }
+    if !((old.is_object() && new.is_object()) || (old.is_array() && new.is_array())) { return written(new, s, indent) }
+    let (all, tail) = pieces(x)
+    let inner: Option<str> = if !all.is_empty() { indent_of(all[0].lead) } else if indent is .Some(i) { .Some("$i${s.step}") } else { .None }
+    let out: Vec<str> = []
+    // The space before a new item: what its first neighbour has, when it takes that one's place.
+    let on_one_line = if all.is_empty() { "" } else { all[0].lead.clone() }
+    if old.is_object() {
+        for p in all {
+            let .Some(v) = new.get_view(p.key) else { continue }
+            // Compared as the whole object reads: a key written twice counts once, its last.
+            let value = if same_json(get(old, p.key), v) { p.value.clone() } else { changed(p.value, v, s, inner) }
+            out.push("${p.lead}${p.name}$value${p.trail}")
+        }
+        for kv in pairs(new) {
+            if old.get_view(kv.0) is .Some(_) { continue }
+            let lead = if inner is .Some(i) { "${s.newline}$i" } else if out.is_empty() { on_one_line.clone() } else { " " }
+            out.push("$lead${js(kv.0).encode()}: ${written(kv.1, s, inner)}")
+        }
+    } else {
+        let (was, now) = (items(old), items(new))
+        let n: u64 = 0
+        for i in 0..all.len() {
+            if n >= now.len() { break }
+            // An item that is not next while a later one is has been taken out.
+            if !same_json(was[i], now[n]) && was[i + 1..].any({ w => same_json(w, now[n]) }) { continue }
+            out.push("${all[i].lead}${changed(all[i].value, now[n], s, inner)}${all[i].trail}")
+            n += 1
+        }
+        for i in n..now.len() {
+            let lead = if inner is .Some(x) { "${s.newline}$x" } else if out.is_empty() { on_one_line.clone() } else { " " }
+            out.push("$lead${written(now[i], s, inner)}")
+        }
+    }
+    let (open, close) = (x[0..1].clone(), x[x.len() - 1..].clone())
+    if out.is_empty() { return "$open$close" }
+    let last = if all.is_empty() && indent is .Some(i) { "${s.newline}$i" } else { tail }
+    "$open${std.text.join(out, ",")}$last$close"
+}
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool { sorted(a).encode() == sorted(b).encode() }
+
+/// `v` as new text, over several lines when it starts on one indented by `indent`.
+priv fn written(v: std.json.Value, s: Style, indent: Option<str>) -> str {
+    let .Some(at) = indent else { return v.encode() }
+    // A line end inside a string is written `\n`, so these are all between values.
+    let lines = std.json.encode_pretty(v).split("\n")
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        let depth: u64 = 0
+        while l.starts_with("  ") { l = l[2..].clone(); depth += 1 }
+        out.push(if i == 0 { l } else { "$at${std.text.repeat(s.step, depth)}$l" })
+    }
+    std.text.join(out, s.newline)
+}
+/// What follows the last line end of `lead`; `None` when it has none.
+priv fn indent_of(lead: str) -> Option<str> {
+    let p = lead.split("\n")
+    if p.len() < 2 { .None } else { .Some(p[p.len() - 1].clone()) }
+}
+
+/// The items of the object or list `x`, and the space before its closing bracket. None for another value.
+priv fn pieces(x: str) -> (Vec<Piece>, str) {
+    let out: Vec<Piece> = []
+    if x == "" || (x.byte(0) != '{' && x.byte(0) != '[') { return (out, "") }
+    let at: u64 = 1
+    loop {
+        let start = past_space(x, at)
+        // Empty: no comma is ever the last thing in it.
+        if start >= x.len() || x.byte(start) == '}' || x.byte(start) == ']' { return (out, x[at..std.num.min(start, x.len())].clone()) }
+        let from = start
+        let key = ""
+        if x.byte(0) == '{' {
+            let end = value_end(x, start)
+            from = past_space(x, past_space(x, end) + 1)
+            key = (parse_json(x[start..end].clone()) ?? jnull()).as_str() ?? ""
+        }
+        let end = value_end(x, from)
+        let next = past_space(x, end)
+        let more = next < x.len() && x.byte(next) == ','
+        out.push(Piece { lead: x[at..start].clone(), key, name: x[start..from].clone(), value: x[from..end].clone(), trail: if more { x[end..next].clone() } else { "" } })
+        if !more { return (out, x[end..next].clone()) }
+        at = next + 1
+    }
+}
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+priv fn past_space(x: str, at: u64) -> u64 {
+    let i = at
+    while i < x.len() && is_space(x.byte(i)) { i += 1 }
+    i
+}
+/// Where the string whose text starts at `at` ends, past its closing quote.
+priv fn string_end(x: str, at: u64) -> u64 {
+    let i = at
+    while i < x.len() && x.byte(i) != '"' { i += if x.byte(i) == '\\' { 2 } else { 1 } }
+    i + 1
+}
+/// Where the value that starts at `at` ends.
+priv fn value_end(x: str, at: u64) -> u64 {
+    let c = x.byte(at)
+    if c == '"' { return string_end(x, at + 1) }
+    let i = at
+    if c == '{' || c == '[' {
+        let depth: u64 = 0
+        while i < x.len() {
+            let b = x.byte(i)
+            if b == '"' { i = string_end(x, i + 1); continue }
+            if b == '{' || b == '[' { depth += 1 } else if b == '}' || b == ']' { depth -= 1 }
+            i += 1
+            if depth == 0 { return i }
+        }
+        return i
+    }
+    while i < x.len() && !is_space(x.byte(i)) && x.byte(i) != ',' && x.byte(i) != '}' && x.byte(i) != ']' { i += 1 }
+    i
+}
+
+test "only what changed in a settings file is written" {
+    let text = "{\r\n\t\"z\": 1.0e2,\r\n\r\n\t\"dup\": 1, \"dup\": 2,\r\n\t\"p\": {\"allow\": [\"Shell(\\u006cs)\" , \"b\"]},\r\n\t\"a\" : [ ]\r\n}\r\n\r\n"
+    let doc = parse_json(text) ?? jnull()
+    let more = with(with(doc, "p", obj([("allow", jstrs(["Shell(ls)", "b", "new"]))])), "hooks", obj([("Stop", jlist([obj([("t", jn(5))])]))]))
+    let out = keep_json(text, more)
+    let want = text.replace("\"b\"]", "\"b\", \"new\"]").replace("[ ]\r\n}", "[ ],\r\n\t\"hooks\": {\r\n\t\t\"Stop\": [\r\n\t\t\t{\r\n\t\t\t\t\"t\": 5\r\n\t\t\t}\r\n\t\t]\r\n\t}\r\n}")
+    assert out == want
+    // Taken out again, the file is the one we started from.
+    assert keep_json(out, doc) == text
+    assert keep_json("{}", obj([("a", obj([("b", jlist([]))]))])) == "{\n  \"a\": {\n    \"b\": []\n  }\n}"
+    assert keep_json("[\"old\",  \"\\u0062\"]", jstrs(["b", "new"])) == "[  \"\\u0062\", \"new\"]"
+    assert keep_json("{\"a\":\"}\\\\\\\"]\",\"b\":1}", obj([("a", js("}\\\"]")), ("b", jnull())])) == "{\"a\":\"}\\\\\\\"]\",\"b\":null}"
+}
+
+test "line ends stay as they were" {
+    assert keep_line_ends("a = 1\r\nb = 2\nc = 3\r\nlast = 4", "a = 1\nb = 2\nnew = 0\nc = 3\nlast = 4\n") == "a = 1\r\nb = 2\nnew = 0\r\nc = 3\r\nlast = 4\r\n"
+    assert keep_line_ends("a = 1\n", "a = 1\nb = 2\n") == "a = 1\nb = 2\n"
+}

@@ -1,0 +1,410 @@
+/// One end of a connection on this computer. Port of `src/os/windows/ipc.rs`; elsewhere it is a Unix
+/// socket. On Windows it is a named pipe that only this user, on this computer, can open. Its name is
+/// random, new at every start, and kept in the state folder's `sock` file, so nobody else can make it
+/// first. Beside the name is a second random value, the proof: the service says it first on every
+/// connection, and a client sends nothing before it has heard it, nor to a pipe that another user owns.
+///
+/// Windows waits for a pipe in no way std's `wait_any` knows, and a call that blocks keeps a runner's
+/// thread. So one task (`pipe_pump`) takes what every pipe did from a completion port, and rings the
+/// bell of the connection it is about.
+namespace bloodline
+
+/// A socket, or the address of a pipe's block (below).
+pub linear enum End { Sock(std.os.Fd), Pipe(u64) }
+
+/// A pipe's block, at an address Windows may write to while a read or write is under way: what it needs
+/// for a read (`OVERLAPPED`), the same for a write, and these.
+const WRITING: u64 = 32
+const HANDLE: u64 = 64
+const EVENT: u64 = 72
+/// A handle to the process at the other end: while it is open no other process gets its pid.
+const HELD: u64 = 80
+const PIPE_BUF: u64 = 96
+const PIPE_ROOM: u64 = 65_536
+
+const ERROR_IO_PENDING: u32 = 997
+const ERROR_PIPE_CONNECTED: u32 = 535
+const ERROR_PIPE_BUSY: u32 = 231
+const WAIT_TIMEOUT: u32 = 258
+/// The most one answer may take a client to read, which it does at once.
+// ponytail: a blocking wait, so a client that does not read holds one runner this long.
+const WRITE_MS: u32 = 10_000
+
+/// The service's side of one connection.
+priv struct PipeRow {
+    at: u64
+    /// The connection's bell.
+    bell: u64 = 0
+    /// A read is under way.
+    reading: bool = false
+    /// What the last one brought and nobody took yet.
+    got: u64 = 0
+    eof: bool = false
+    /// Its connection is over: the block goes when the read that is under way ends.
+    over: bool = false
+}
+/// All pipes of the service: the completion port, the pipe's name and its first line.
+pub struct Pipes {
+    port: std.sync.Atomic<u64>
+    name: std.sync.Mutex<(str, str)>
+    rows: std.sync.Mutex<Vec<PipeRow>>
+}
+pub fn no_pipes() -> Pipes { Pipes { port: std.sync.Atomic.new(0), name: std.sync.Mutex.new(("", "")), rows: std.sync.Mutex.new([]) } }
+
+priv fn at_u64(at: u64) -> u64 needs { Win } { std.bytes.load_u64_le(bytes_at(at, 8), 0) }
+
+/// The block of the pipe `h`, which it owns from here on.
+priv fn pipe_block(h: u64) -> u64 needs { Win } fails { Failed } {
+    let event = Win.create_event(.None, 1, 0, .None)
+    let at = Win.local_alloc(0x40, PIPE_BUF + PIPE_ROOM)
+    if event == 0 || at == 0 {
+        let e = Win.last_error()
+        if event != 0 { let _ = Win.close_handle(event) }
+        let _ = Win.close_handle(h)
+        fail win_why(e)
+    }
+    poke_u64(at + HANDLE, h)
+    poke_u64(at + EVENT, event)
+    at
+}
+/// Lets go of the pipe; the block stays while a read is under way.
+priv fn pipe_shut(at: u64, reading: bool) needs { Win } {
+    let h = at_u64(at + HANDLE)
+    if reading { let _ = Win.cancel_io(h, .None) }
+    let _ = Win.close_handle(h)
+    let _ = Win.close_handle(at_u64(at + EVENT))
+    if at_u64(at + HELD) != 0 { let _ = Win.close_handle(at_u64(at + HELD)) }
+    if !reading { let _ = Win.local_free(at) }
+}
+/// Waits for the `OVERLAPPED` at `ov` of `h`, up to `ms`; how many bytes, or Windows' error. Nothing is
+/// under way when it returns.
+priv fn finished(h: u64, ov: u64, event: u64, ms: u32) -> Result<u32, u32> needs { Win } {
+    let late = Win.wait_one(event, ms) != 0
+    if late { let _ = Win.cancel_io(h, ptr_of(ov)) }
+    let n = zeros(4)
+    if Win.overlapped_result(h, ptr_of(ov), mut n, 1) != 0 { return .Ok(std.bytes.load_u32_le(n, 0)) }
+    .Err(if late { WAIT_TIMEOUT } else { Win.last_error() })
+}
+
+priv fn pipe_send(at: u64, b: [u8]) needs { Win } fails { Failed } {
+    let (h, event) = (at_u64(at + HANDLE), at_u64(at + EVENT))
+    let n = b.len()
+    let from = win_alloc(n + 1)?
+    defer Win.local_free(from)
+    let _ = Win.poke(from, b, n)
+    let sent: u64 = 0
+    while sent < n {
+        let _ = Win.poke(at + WRITING, zeros(32), 32)
+        // The low bit keeps this write out of the completion port.
+        poke_u64(at + WRITING + 24, event | 1)
+        let ok = Win.write_file(ptr_of(h), ptr_of(from + sent), (n - sent).to_u32(), .None, ptr_of(at + WRITING))
+        let e = Win.last_error()
+        if ok == 0 && e != ERROR_IO_PENDING { fail win_why(e) }
+        match finished(h, at + WRITING, event, WRITE_MS) {
+            .Ok(m) => if m == 0 { fail Failed { why: "write zero" } } else { sent += m.to_u64() },
+            .Err(e) => fail win_why(e),
+        }
+    }
+}
+
+// ---- a client -----------------------------------------------------------------------------------
+
+/// Connects to the service whose `sock` this is.
+pub fn local_dial(sock: str) -> End needs { World } fails { Failed } {
+    if std.os.target() is .Windows { return pipe_dial(sock)? }
+    .Sock(std.os.unix_connect(sock) catch { std.os.Errno { code } => fail Failed { why: errno_text(code) } })
+}
+priv fn pipe_dial(sock: str) -> End needs { World } fails { Failed } {
+    let text = std.sys.Fs.read_text(sock) catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+        std.Malformed { .. } => "",
+    }
+    let .Some(p) = read_sock(text) else { fail Failed { why: "$sock does not name a Bloodline pipe" } }
+    let h = pipe_open(p.0)?
+    // Nothing is written before this. SE_KERNEL_OBJECT
+    let owner = try sid_owner(h, 6)
+    let me = (try user_sid()).ok()
+    let mine = me is .Some(_) && owner.ok() == me
+    if !mine {
+        let _ = Win.close_handle(h)
+        fail Failed { why: "the pipe belongs to another user" }
+    }
+    let at = pipe_block(h)?
+    // Just its bytes, so that what follows them is the caller's.
+    let said = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while said.len() < p.1.len() {
+        let now = std.sys.Clock.now()
+        let n = if now >= until { 0u64 } else { pipe_read(at, mut said, p.1.len() - said.len(), ((until - now) / 1_000_000).to_u32() + 1) catch { _ => 0u64 } }
+        if n == 0 { break }
+    }
+    if !std.bytes.eq(said.view_of(), std.bytes.of_str(p.1)) {
+        pipe_shut(at, false)
+        fail Failed { why: "the pipe did not prove it is the background service's" }
+    }
+    .Pipe(at)
+}
+/// Opens the pipe `name`, waiting up to 2 s while it is between one client and the next.
+priv fn pipe_open(name: str) -> u64 needs { Win } fails { Failed } {
+    for i in 0..41 {
+        // GENERIC_READ | GENERIC_WRITE; OPEN_EXISTING; OVERLAPPED, and the server may ask who we are but
+        // never act as us (SQOS_PRESENT | IDENTIFICATION).
+        let h = Win.create_file(wide(name), 0xC000_0000, 0, .None, 3, 0x4011_0000, 0)
+        if h != BAD_HANDLE { return h }
+        let e = Win.last_error()
+        if e != ERROR_PIPE_BUSY || i == 40 { fail win_why(e) }
+        Win.sleep(50)
+    }
+    0
+}
+
+/// Reads what comes next, at most `most` bytes, into `rx`: how many, 0 at the end; `TIMED_OUT` once `ms`
+/// pass.
+priv fn pipe_read(at: u64, mut rx: std.bytes.Bytes, most: u64, ms: u32) -> u64 needs { Win } fails { Failed } {
+    let (h, event) = (at_u64(at + HANDLE), at_u64(at + EVENT))
+    let _ = Win.poke(at, zeros(32), 32)
+    poke_u64(at + 24, event)
+    let ok = Win.read_file(ptr_of(h), ptr_of(at + PIPE_BUF), std.num.min(most, PIPE_ROOM).to_u32(), .None, ptr_of(at))
+    let e = Win.last_error()
+    let got: Result<u32, u32> = if ok == 0 && e != ERROR_IO_PENDING { .Err(e) } else { finished(h, at, event, ms) }
+    match got {
+        .Ok(n) => {
+            rx.push_bytes(bytes_at(at + PIPE_BUF, n.to_u64()))
+            n.to_u64()
+        }
+        // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED
+        .Err(109) | .Err(232) | .Err(233) => 0,
+        .Err(WAIT_TIMEOUT) => fail Failed { why: TIMED_OUT },
+        .Err(e) => fail win_why(e),
+    }
+}
+
+/// Reads what comes next into `rx`: how many bytes, 0 at the end; `TIMED_OUT` after `ms`, or as long as
+/// it takes for `None`. A client's only: the service waits with `Peer.wait`.
+pub fn End.read(c: End, mut rx: std.bytes.Bytes, ms: Option<u64>) -> u64 needs { World } fails { Failed } {
+    match c {
+        .Sock(fd) => {
+            if std.os.term_poll(fd.borrow().raw_fd(), 1, if ms is .Some(m) { m.to_i32() } else { -1 }) == 0 { fail Failed { why: TIMED_OUT } }
+            std.sys.Net.recv_upto(fd, mut rx, 65_536) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+        }
+        .Pipe(at) => if std.os.target() is .Windows { pipe_read(at, mut rx, PIPE_ROOM, if ms is .Some(m) { m.to_u32() } else { 0xFFFF_FFFFu32 })? } else { 0 },
+    }
+}
+pub fn End.send(c: End, text: str) needs { World } fails { Failed } {
+    match c {
+        .Sock(fd) => std.os.send_all(fd, text) catch { std.os.Errno { code } => fail Failed { why: errno_text(code) } },
+        .Pipe(at) => if std.os.target() is .Windows { pipe_send(at, text)? },
+    }
+}
+/// Ends a client's connection. The service's pipes end with `pipe_over`.
+pub fn End.close(move c: End) needs { World } {
+    match move c {
+        .Sock(fd) => std.os.close_quiet(move fd),
+        .Pipe(at) => if std.os.target() is .Windows { pipe_shut(at, false) },
+    }
+}
+
+// ---- the service --------------------------------------------------------------------------------
+
+/// Closes what the service listened on. A pipe is not this one's any more: it went to `pipe_pump`, which
+/// gave it to the first client.
+pub fn End.let_go(move c: End) needs { World } { match move c { .Sock(fd) => std.os.close_quiet(move fd), .Pipe(_) => {} } }
+
+/// Makes the pipe and writes its name and proof in the file `sock`, where nothing may be yet. Answers
+/// the instance the first client gets.
+pub fn pipes_open(p: Pipes, sock: str) -> u64 needs { World } fails { Failed } {
+    let name = "$PIPE_START${secret()?}"
+    let proof = secret()?
+    let port = Win.completion_port(BAD_HANDLE, 0, 0, 0)
+    if port == 0 { fail win_why(Win.last_error()) }
+    p.port.store(port, .Release)
+    p.name.with { mut n => n = (name.clone(), pipe_hello(proof)) }
+    let first = pipe_instance(p, true)?
+    let new = "$sock.new"
+    try {
+        // Private before the proof is in it, whatever the folder is.
+        write_private(new, "")?
+        make_private(new)?
+        write_private(new, "$name\n$proof")?
+        win_rename(new, sock)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+        Failed { why } => fail Failed { why },
+    }
+    first
+}
+pub fn Pipes.close(move p: Pipes) {
+    let Pipes { name, rows, .. } = move p
+    let _ = name.into_inner()
+    let _ = rows.into_inner()
+}
+/// Where clients come: a socket at `sock`, on Windows a pipe that `sock` names.
+pub fn local_listen(p: Pipes, sock: str) -> End needs { Cli } fails { Failed } {
+    if std.os.target() is .Windows { return .Pipe(pipes_open(p, sock)?) }
+    .Sock(std.sys.Unix.listen_with_mode(sock, 1024, 384) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } })
+}
+/// 32 hex digits nobody can guess.
+priv fn secret() -> str needs { World } fails { Failed } {
+    std.enc.hex_str(std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail Failed { why: errno_text(code) } })
+}
+
+/// Another instance of the pipe, for this user on this computer only, that waits for a client. With
+/// `first` it is an error when that name exists, whoever made it.
+priv fn pipe_instance(p: Pipes, first: bool) -> u64 needs { Win } fails { Failed } {
+    let name = p.name.with { mut n => n.0.clone() }
+    let me = user_sid()?
+    // Owned by the user also in an administrator terminal, where the group would own it.
+    let sd = descriptor("O:${me}D:P(A;;GA;;;$me)")?
+    // DUPLEX | OVERLAPPED (| FIRST_PIPE_INSTANCE); REJECT_REMOTE_CLIENTS, bytes
+    let h = Win.create_pipe(wide(name), if first { 0x4008_0003 } else { 0x4000_0003 }, 8, 255, 65_536, 65_536, 0, .Some(attributes(sd)))
+    let e = Win.last_error()
+    let _ = Win.local_free(sd)
+    if h == BAD_HANDLE { fail win_why(e) }
+    let at = pipe_block(h)?
+    if Win.completion_port(h, p.port.load(.Acquire), at, 0) == 0 {
+        let e = Win.last_error()
+        pipe_shut(at, false)
+        fail win_why(e)
+    }
+    at
+}
+/// Lets a client come to the instance `at`; true when one is there already, and no completion tells of it.
+priv fn pipe_await(at: u64) -> bool needs { Win } fails { Failed } {
+    let _ = Win.poke(at, zeros(32), 32)
+    if Win.connect_pipe(at_u64(at + HANDLE), at) != 0 { return false }
+    let e = Win.last_error()
+    if e == ERROR_PIPE_CONNECTED { return true }
+    if e != ERROR_IO_PENDING { fail win_why(e) }
+    false
+}
+
+/// Starts the next read of a connection. The caller holds the rows.
+priv fn pipe_more(mut r: PipeRow) needs { Win } {
+    if r.reading || r.got > 0 || r.eof { return }
+    let _ = Win.poke(r.at, zeros(32), 32)
+    let ok = Win.read_file(ptr_of(at_u64(r.at + HANDLE)), ptr_of(r.at + PIPE_BUF), PIPE_ROOM.to_u32(), .None, ptr_of(r.at))
+    // One that is done at once tells the completion port too.
+    if ok != 0 || Win.last_error() == ERROR_IO_PENDING { r.reading = true } else { r.eof = true }
+}
+
+/// Hands every client and all they say to its connection, until the service stops.
+pub fn pipe_pump(d: Daemon, first: u64) needs { World } {
+    if !(std.os.target() is .Windows) { return }
+    let next = first
+    let there = pipe_await(next) catch { Failed { why } => {
+        log("accept: $why")
+        stop(d)
+        return
+    } }
+    loop {
+        if there {
+            let came = next
+            // The next instance before this one is let go: while one of ours lives the name is ours, and no
+            // client finds it missing.
+            loop {
+                let new = try pipe_instance(d.pipes, false)
+                if new is .Ok(at) {
+                    next = at
+                    break
+                }
+                if new is .Err(e) { log("accept: ${e.why}") }
+                if d.is_stopping() { return }
+                Win.sleep(100)
+            }
+            // The process that opened the other end, read once and held open: the pipe goes on naming one
+            // that has exited, and another could get its pid.
+            let pid: u32 = 0
+            if Win.client_pid(at_u64(came + HANDLE), mut pid) != 0 { poke_u64(came + HELD, win_open(pid).0) }
+            d.pipes.rows.with { mut v => v.push(PipeRow { at: came }) }
+            spawn(d, .Conn(.Pipe(came)))
+            there = pipe_await(next) catch { Failed { why } => {
+                log("accept: $why")
+                stop(d)
+                return
+            } }
+            continue
+        }
+        if d.is_stopping() { return }
+        let entries = zeros(32 * 32)
+        let count = zeros(4)
+        if Win.next_completions(d.pipes.port.load(.Acquire), mut entries, 32, mut count, 250, 0) == 0 { continue }
+        for i in 0..std.bytes.load_u32_le(count, 0).to_u64() {
+            let at = std.bytes.load_u64_le(entries, i * 32)
+            let n = zeros(4)
+            let ok = at != 0 && Win.overlapped_result(at_u64(at + HANDLE), ptr_of(at), mut n, 0) != 0
+            // A client that came and went in between is one that is there and says nothing.
+            if at == next {
+                there = true
+                continue
+            }
+            let bell = d.pipes.rows.with { mut v => pipe_said(mut v, at, if ok { std.bytes.load_u32_le(n, 0).to_u64() } else { 0 }) }
+            ring_one(d, bell)
+        }
+    }
+}
+pub fn ring_one(d: Daemon, id: u64) { if id != 0 { d.bells.with { mut b => for x in b.all { if x.id == id { let _ = x.sig.signal() } } } } }
+/// Notes that the read of `at` ended with `n` bytes, 0 for none ever again; its bell.
+priv fn pipe_said(mut v: Vec<PipeRow>, at: u64, n: u64) -> u64 needs { Win } {
+    let .Some(i) = v.find_index({ r => r.at == at }) else { return 0 }
+    v[i].reading = false
+    if v[i].over {
+        let _ = v.try_remove(i)
+        let _ = Win.local_free(at)
+        return 0
+    }
+    if n == 0 { v[i].eof = true } else { v[i].got = n }
+    v[i].bell
+}
+
+/// The connection with the bell `bell` begins: the service proves itself, and reads.
+pub fn pipe_begin(d: Daemon, at: u64, bell: u64) -> Option<u32> needs { World } fails { Failed } {
+    let hello = d.pipes.name.with { mut n => n.1.clone() }
+    let held = at_u64(at + HELD)
+    pipe_send(at, hello)?
+    d.pipes.rows.with { mut v =>
+        if v.find_index({ r => r.at == at }) is .Some(i) {
+            v[i].bell = bell
+            pipe_more(mut v[i])
+        }
+    }
+    if held == 0 { .None } else { .Some(Win.process_id(held)) }
+}
+/// Whether something came of `at` that nobody took, or its end.
+pub fn pipe_ready(d: Daemon, at: u64) -> bool { d.pipes.rows.with { mut v => if v.find_index({ r => r.at == at }) is .Some(i) { v[i].got > 0 || v[i].eof } else { true } } }
+/// Takes what came into `rx`; how many bytes, 0 at the end.
+pub fn pipe_take(d: Daemon, at: u64, mut rx: std.bytes.Bytes) -> u64 needs { World } {
+    d.pipes.rows.with { mut v =>
+        let .Some(i) = v.find_index({ r => r.at == at }) else { return 0 }
+        let n = v[i].got
+        rx.push_bytes(bytes_at(at + PIPE_BUF, n))
+        v[i].got = 0
+        pipe_more(mut v[i])
+        n
+    }
+}
+/// The connection is over.
+pub fn pipe_over(d: Daemon, at: u64) needs { World } {
+    d.pipes.rows.with { mut v =>
+        let .Some(i) = v.find_index({ r => r.at == at }) else { return }
+        let reading = v[i].reading
+        v[i].over = true
+        pipe_shut(at, reading)
+        if !reading { let _ = v.try_remove(i) }
+    }
+}
+
+/// The socket behind the number the transport's library gave. On Windows that is a port of its own on
+/// this computer: we connect to it and say from where, and it takes no one else's connection.
+pub fn handed(raw: i32) -> std.os.Fd needs { World } fails { Failed } {
+    if !(std.os.target() is .Windows) { return std.os.from_raw(raw) }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(raw.to_u16()), .None) catch { std.sys.IoError { kind, .. } => {
+        let _ = Iroh.took(raw, 0)
+        fail Failed { why: io_text(kind) }
+    } }
+    let from = std.sys.Net.local_port(fd) catch { _ => 0u16 }
+    if from == 0 || Iroh.took(raw, from.to_i32()) != 0 {
+        std.sys.Net.close_quiet(move fd)
+        fail Failed { why: "no socket for the transport" }
+    }
+    fd
+}

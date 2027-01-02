@@ -1,0 +1,166 @@
+/// What every file here shares: the service bundles, the one failure type and JSON building.
+namespace bloodline
+
+/// What code on any task may use. `std.sys.Env`, `std.sys.Unix` and `std.sys.Signals` cannot be
+/// shared with a forked task, so they are only in `Cli`.
+pub bundle World = {
+    std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess,
+    std.sys.SystemStdio, std.sys.Random.Live, std.sys.Dns.Live, std.os.Libc, Os, Win, Sqlite, Iroh, Rust, Keychain, std.tasks.PoolTasks
+}
+
+/// What the main task has.
+pub bundle Cli = { World, std.sys.SystemEnv, std.sys.Unix.Live }
+
+/// A failure told to a person, or to a program as `internal`.
+pub struct Failed { why: str }
+
+/// The words Rust's `io::Error` prints, which users and tests read.
+pub fn io_text(kind: std.sys.IoKind) -> str {
+    if std.os.target() is .Windows {
+        match kind {
+            .NotFound => return "The system cannot find the file specified. (os error 2)",
+            .Denied | .NotPermitted => return "Access is denied. (os error 5)",
+            .Exists => return "Cannot create a file when that file already exists. (os error 183)",
+            .NotEmpty => return "The directory is not empty. (os error 145)",
+            _ => {}
+        }
+    }
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .NotEmpty => "Directory not empty (os error ${std.os.ENOTEMPTY})",
+        .Invalid => "Invalid argument (os error 22)",
+        .TimedOut => "timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error ${std.os.EAGAIN})",
+        .Other { code } => "os error $code",
+    }
+}
+
+/// The same, for a plain system call.
+pub fn errno_text(code: i32) -> str {
+    let e = std.os.Errno { code }
+    "${e.message()} (os error $code)"
+}
+
+/// A line for the person.
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => return } }
+pub fn warn(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// An object with its keys sorted, as serde_json writes them: signatures and tests rely on it.
+pub fn obj(move kv: Vec<(str, std.json.Value)>) -> std.json.Value {
+    kv.sort_by { a, b => a.0.cmp(b.0) }
+    let o = std.json.object()
+    for p in kv {
+        o.push(p.0, p.1)
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn js(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn jn(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn jb(b: bool) -> std.json.Value { .Bool(b) }
+pub fn jnull() -> std.json.Value { .Null }
+/// `v` as text, or null.
+pub fn jo(v: Option<str>) -> std.json.Value { if v is .Some(s) { .Str(s.clone()) } else { .Null } }
+pub fn jon(v: Option<i64>) -> std.json.Value { if v is .Some(n) { std.json.Value.from_i64(n) } else { .Null } }
+pub fn jlist(move v: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new()
+    for x in move v { b.push(move x) }
+    .List { items: move b }
+}
+pub fn jstrs(v: [str]) -> std.json.Value { jlist([js(s) for s in v]) }
+
+/// Field `k` of `v` as text; `None` when absent or not text.
+pub fn field(v: std.json.Value, k: str) -> Option<str> {
+    if v.get_view(k) is .Some(x) { x.as_str() } else { .None }
+}
+pub fn text_of(v: std.json.Value, k: str) -> str { field(v, k) ?? "" }
+pub fn int_of(v: std.json.Value, k: str) -> Option<i64> {
+    if v.get_view(k) is .Some(x) { x.as_i64() } else { .None }
+}
+pub fn bool_of(v: std.json.Value, k: str) -> Option<bool> {
+    if v.get_view(k) is .Some(x) { x.as_bool() } else { .None }
+}
+pub fn is_true(v: std.json.Value, k: str) -> bool { bool_of(v, k) == .Some(true) }
+pub fn list_of(v: std.json.Value, k: str) -> Vec<std.json.Value> {
+    if v.get_view(k) is .Some(x) { items(x) } else { [] }
+}
+pub fn items(x: std.json.Value) -> Vec<std.json.Value> {
+    if !x.is_array() { return [] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(e) { out.push(e.to_owned()) }
+    }
+    out
+}
+pub fn get(v: std.json.Value, k: str) -> std.json.Value {
+    if v.get_view(k) is .Some(x) { x.to_owned() } else { .Null }
+}
+/// The keys and values of an object; none of anything else.
+pub fn pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+/// `v` with `k` set to `x`.
+pub fn with(v: std.json.Value, k: str, move x: std.json.Value) -> std.json.Value {
+    let p = pairs(v)
+    p.retain { e => e.0 != k }
+    p.push((k.clone(), move x))
+    obj(move p)
+}
+pub fn without(v: std.json.Value, k: str) -> std.json.Value {
+    let p = pairs(v)
+    p.retain { e => e.0 != k }
+    obj(move p)
+}
+pub fn parse_json(s: str) -> Option<std.json.Value> { (try std.json.Value.parse(s)).ok() }
+
+/// `s` cut to at most `n` characters.
+pub fn take_chars(s: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) {
+            if seen == n { return s[0..i].clone() }
+            seen += 1
+        }
+    }
+    s.clone()
+}
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.is_char_boundary(i) { n += 1 } }
+    n
+}
+/// `s` around its first `sep`.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) catch { NotFound { .. } => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len()..].clone()))
+}
+pub fn upper_first(s: str) -> str {
+    if s == "" { return "" }
+    let c = s.byte(0)
+    if c >= 'a' && c <= 'z' { "${std.text.from_scalar((c - 32).to_u32())}${s[1..]}" } else { s.clone() }
+}
+/// `n` in two digits.
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "objects sort their keys, and text splits as Rust's does" {
+    assert obj([("b", jn(1)), ("a", js("x\"")), ("c", jstrs(["p", "q"]))]).encode() == "{\"a\":\"x\\\"\",\"b\":1,\"c\":[\"p\",\"q\"]}"
+    let v = with(obj([("b", jn(1))]), "a", jnull())
+    assert v.encode() == "{\"a\":null,\"b\":1}" && without(v, "a").encode() == "{\"b\":1}"
+    assert "a,,b".split(",").len() == 3 && "a\r\nb\n".lines().len() == 2 && " a  bé\n".split_whitespace().len() == 2
+    assert take_chars("éab", 2) == "éa" && char_count("éab") == 3
+}
+
+/// A number, when `s` is one.
+pub fn parse_n(s: str) -> Option<u64> { .Some(std.text.parse_u64(s) catch { _ => return .None }) }
+pub fn or_else(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(_) { a.clone() } else { b.clone() } }

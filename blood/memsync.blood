@@ -1,0 +1,60 @@
+/// Shared memory between teammates: each says how far it has read each author, and is sent what it
+/// lacks. Port of `src/net/memsync.rs`; the memory itself is `memory.blood`.
+namespace bloodline
+
+pub fn memory_heads_json(s: Store) -> std.json.Value needs { Sqlite } fails { Failed } { obj([(h.0.clone(), jn(h.1)) for h in s.memory_heads()?]) }
+
+/// Whether an entry may leave this computer: what is only for its author stays.
+priv fn is_shared(e: MemEntry) -> bool { !(e.op is .Remember(r) && r.scope == "me") }
+
+/// A teammate said what it holds: sends the rest.
+pub fn on_memory_heads(d: Daemon, key: str, theirs: std.json.Value) needs { World } fails { Failed } {
+    if !d.state.with({ mut s => s.config.memory_sync }) { return }
+    if int_of(theirs, d.identity.key) is .Some(n) && n >= 0 {
+        // What it holds of ours numbers our next entry.
+        if !d.state.with({ mut s => s.store.saw_memory(d.identity.key, n)? }) { log("net: ignored a peer's memory head for our key ($n): out of range") }
+    }
+    push_memory(d, key)?
+}
+
+/// Sends member `key` what it does not hold yet, as far as it said, and notes that it has it now.
+pub fn push_memory(d: Daemon, key: str) needs { World } fails { Failed } {
+    let ours = d.state.with { mut s => s.store.memory_heads()? }
+    let none: Option<std.json.Value> = .None
+    // Claimed first, so two that send at once do not send the same.
+    let had = d.net.links.with { mut v =>
+        let .Some(i) = v.find_index({ r => r.key == key && r.memory && r.heads is .Some(_) }) else { return none }
+        let was = v[i].held.clone()
+        // It has not said yet: what it lacks goes when it does.
+        if was.is_null() { return none }
+        for h in ours { if h.1 > (int_of(was, h.0) ?? 0) { v[i].held = with(v[i].held, h.0, jn(h.1)) } }
+        .Some(was)
+    }
+    let .Some(theirs) = had else { return }
+    for h in ours {
+        let after = std.num.max(int_of(theirs, h.0) ?? 0, 0)
+        while after < h.1 {
+            let some = d.state.with { mut s => s.store.memory_since(h.0, after, 500)? }
+            if some.is_empty() { break }
+            after = some[some.len() - 1].seq
+            let out = [e.value() for e in some if is_shared(e)]
+            // ponytail: a full queue ends the connection, and the next one goes on from what arrived;
+            // wait for room instead if a team's memory ever passes 100 MB at once.
+            if out.len() > 0 { for p in paged("memory", out) { if !send_to(d, key, p) { return } } }
+            if some.len() < 500 { break }
+        }
+    }
+}
+
+pub fn on_memory(d: Daemon, m: Member, entries: Vec<std.json.Value>) needs { World } fails { Failed } {
+    d.state.with { mut s =>
+        if !s.config.memory_sync { return }
+        for v in entries {
+            let .Some(e) = mem_entry_of(v) else {
+                log("net: dropped a memory entry from ${m.short}: not one")
+                continue
+            }
+            if (try s.store.accept_memory(s.roster, e, .None, now())) is .Err(x) { log("net: dropped a memory entry from ${m.short}: ${x.why}") }
+        }
+    }
+}

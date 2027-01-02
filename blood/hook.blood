@@ -1,0 +1,356 @@
+/// `hook <agent> <event>`: what an agent's hook runs. Registers the session, records the turn, hands
+/// over waiting mail. Port of `src/hook.rs` and `src/agents/cursor_grok.rs`.
+namespace bloodline
+
+pub enum Event { SessionStart, UserPromptSubmit, PostToolUse, Stop, SessionEnd, PermissionRequest, Notification }
+
+/// The events installed for Claude; Codex has no `Notification`, the other three only the first five.
+pub const EVENTS: [Event; 7] = [.SessionStart, .UserPromptSubmit, .PostToolUse, .Stop, .SessionEnd, .PermissionRequest, .Notification]
+
+pub fn Event.name(e: Event) -> str {
+    match e {
+        .SessionStart => "SessionStart",
+        .UserPromptSubmit => "UserPromptSubmit",
+        .PostToolUse => "PostToolUse",
+        .Stop => "Stop",
+        .SessionEnd => "SessionEnd",
+        .PermissionRequest => "PermissionRequest",
+        .Notification => "Notification",
+    }
+}
+pub fn Event.arg(e: Event) -> str {
+    match e {
+        .SessionStart => "session-start",
+        .UserPromptSubmit => "user-prompt-submit",
+        .PostToolUse => "post-tool-use",
+        .Stop => "stop",
+        .SessionEnd => "session-end",
+        .PermissionRequest => "permission-request",
+        .Notification => "notification",
+    }
+}
+/// Only says that the agent waits for its person.
+pub fn Event.waits(e: Event) -> bool { e is .PermissionRequest || e is .Notification }
+
+priv fn event_by(name: str, arg: bool) -> Option<Event> {
+    for e in EVENTS { if (if arg { e.arg() } else { e.name() }) == name { return .Some(e.clone()) } }
+    .None
+}
+
+priv struct Hook { provider: str, event: Event, conversation: str, cwd: str, transcript: Option<str> }
+
+priv fn full(v: std.json.Value, k: str) -> Option<str> {
+    if field(v, k) is .Some(s) && s != "" { .Some(s.clone()) } else { .None }
+}
+
+/// `None` for a payload to ignore.
+priv fn normalize(agent: str, arg: str, p: std.json.Value) -> Option<Hook> {
+    let from_arg = event_by(arg, true)
+    if agent == "claude" || agent == "codex" {
+        let event = if field(p, "hook_event_name") is .Some(n) { event_by(n, false) } else { from_arg.clone() }
+        let .Some(e) = event else { return .None }
+        let .Some(conversation) = full(p, "session_id") else { return .None }
+        return .Some(Hook { provider: agent.clone(), event: e.clone(), conversation, cwd: text_of(p, "cwd"), transcript: field(p, "transcript_path") })
+    }
+    let .Some(event) = from_arg else { return .None }
+    if event.waits() { return .None }
+    let folder = full(p, "cwd")
+    let id: Option<str> = .None
+    let transcript: Option<str> = .None
+    match agent {
+        "cursor" => {
+            id = or_else(full(p, "conversation_id"), full(p, "session_id"))
+            let roots = list_of(p, "workspace_roots")
+            if folder is .None && !roots.is_empty() { folder = roots[0].as_str() }
+            transcript = full(p, "transcript_path")
+        }
+        "grok" => {
+            if !get(p, "subagentType").is_null() || (event is .Stop && text_of(p, "reason") != "end_turn") { return .None }
+            id = full(p, "sessionId")
+            folder = or_else(folder, full(p, "workspaceRoot"))
+            transcript = full(p, "transcriptPath")
+        }
+        "opencode" => id = full(p, "session_id"),
+        _ => return .None,
+    }
+    let .Some(conversation) = id else { return .None }
+    .Some(Hook { provider: agent.clone(), event: event.clone(), conversation: conversation.clone(), cwd: folder ?? "", transcript })
+}
+
+const NUDGE: str = "Before you stop: if this session settled a fact, made a decision or learned a lesson worth keeping, call remember for each (subject, fact, kind; replaces when a fact changed). Personal unless the person said to share. Then stop."
+
+/// Whether this hook can hand text to its agent.
+priv fn takes_mail(h: Hook) -> bool {
+    if h.event is .SessionEnd || h.event.waits() { return false }
+    if h.provider == "claude" || h.provider == "codex" { return true }
+    h.event is .PostToolUse || h.event is .Stop
+}
+
+priv fn output(h: Hook, text: str) -> std.json.Value {
+    let stop = h.event is .Stop
+    match h.provider {
+        "cursor" => obj([(if stop { "followup_message" } else { "additional_context" }, js(text))]),
+        "opencode" => obj([("text", js(text))]),
+        _ => if stop { obj([("decision", js("block")), ("reason", js(text))]) } else {
+            obj([("hookSpecificOutput", obj([("hookEventName", js(h.event.name())), ("additionalContext", js(text))]))])
+        },
+    }
+}
+
+/// The folder a Windows agent's hook means by `cwd`, whose letters outside the code page came as `?`:
+/// the one folder on disk that fits; `None` when none or several do. In the East Asian code pages a
+/// lost letter's second byte can look like any other, so nothing can be told.
+priv fn on_disk(cwd: str, code_page: u32) -> Option<str> needs { std.sys.Fs } {
+    let path = if cwd.len() > 2 && cwd.byte(0) == '/' && std.text.is_ascii_alpha(cwd.byte(1)) && cwd.byte(2) == ':' { cwd[1..].clone() } else { cwd.clone() }
+    if loose(path) == path || is_there(path) { return .Some(path) }
+    match code_page { 932 | 936 | 949 | 950 | 1361 => return .None, _ => {} }
+    let at = ""
+    for part in slashed(path).split("/") {
+        let next = if at == "" { part.clone() } else { "${without_end(at, "/")}/$part" }
+        // The drive, and what is there as it is spelled.
+        if at == "" || part == "" || is_there(next) { at = if at == "" { "$next/" } else { next }; continue }
+        let found: Vec<str> = []
+        for e in std.sys.Fs.list(at) catch { std.sys.IoError { .. } => return .None } {
+            let one = "${without_end(at, "/")}/${e.name}"
+            if loose(e.name) == loose(part) && is_dir(one) { found.push(one) }
+        }
+        if found.len() != 1 { return .None }
+        at = found[0].clone()
+    }
+    .Some(native(at))
+}
+test "a folder whose letters were lost is found when only one fits" {
+    provide { Cli } {
+        let t = std.test.TempDir.with_prefix("lb-disk")?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = real_path(t.path())?
+        for n in ["Ольга", "zwölf", "zwalf", "a b"] { std.sys.Fs.make_dir_all("$h/$n/in")? }
+        assert on_disk("$h/?????/in", 1252) == .Some(native("$h/Ольга/in")) && on_disk("$h/zw?lf/in", 1252) == .Some(native("$h/zwölf/in"))
+        assert on_disk("$h/a b", 1252) == .Some("$h/a b") && on_disk("$h/?/in", 932) is .None && on_disk("$h/x?/in", 1252) is .None
+        std.sys.Fs.make_dir_all("$h/李雷")?
+        assert on_disk("$h/??", 1252) is .None && on_disk("/c:/x", 1252) == .Some("c:/x")
+    }
+}
+
+pub fn proc_json(p: Process) -> std.json.Value { obj([("pid", jn(p.pid.to_i64())), ("birth_micros", jn(p.birth_micros.to_i64()))]) }
+
+/// The agent that ran this program: `agent`, or any for "".
+pub fn calling_agent(v: Vars, agent: str) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
+    if pinned_caller(v) is .Some(r) {
+        return match r {
+            .Ok(p) => {
+                let exe = (try process(p.pid)).ok().map_or("", { move q => q.executable })
+                Process { pid: p.pid, birth_micros: p.birth_micros, executable: exe }
+            }
+            .Err(_) => fail CallerError.Lookup("LIGHTBULB_CONNECT_HOOK_CALLER is not <pid>:<birth_micros>"),
+        }
+    }
+    if agent == "" { identify_any(v)? } else { identify(v, agent)? }
+}
+
+/// Text for the agent on stdout, if any.
+pub fn run_hook(v: Vars, agent: str, arg: str, stdin: str) -> Option<str> needs { Cli } fails { Failed } {
+    let from: u64 = 0
+    while stdin[from..].starts_with("\u{feff}") { from += 3 }
+    let p = parse_json(stdin[from..]) ?? fail Failed { why: "the payload is not JSON" }
+    if agent == "opencode" && arg == "ack" {
+        ack_opencode(v, p)?
+        return .None
+    }
+    let .Some(h) = normalize(agent, arg, p) else { return .None }
+    if agent == "claude" && fired_by_cursor(v) {
+        warn("hook: claude $arg fired by Cursor; Cursor's hooks own this session")
+        return .None
+    }
+    let caller = try calling_agent(v, agent)
+    if h.event is .SessionEnd {
+        let me: Option<Process> = if caller is .Ok(c) { .Some(c.clone()) } else { .None }
+        end_of_session(v, h, p, me)?
+        return .None
+    }
+    let me = match caller {
+        .Ok(c) => c.clone(),
+        .Err(e) => match e { .NotThatAgent => return .None, .Lookup(why) => fail Failed { why: why.clone() } },
+    }
+    let status = "idle"
+    let waiting: Option<str> = .None
+    match h.event {
+        .PermissionRequest => { status = "waiting"; waiting = .Some("permission prompt") }
+        .Notification => match text_of(p, "notification_type") {
+            "permission_prompt" => { status = "waiting"; waiting = .Some("permission prompt") }
+            "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" => { status = "waiting"; waiting = .Some("input needed") }
+            "idle_prompt" => {}
+            _ => return .None,
+        },
+        .UserPromptSubmit | .PostToolUse => status = "busy",
+        _ => {}
+    }
+    if std.os.target() is .Windows {
+        // Never recorded under a folder we cannot name: it could be one the person turned off.
+        h.cwd = on_disk(h.cwd, Win.acp()) ?? fail Failed { why: "cannot tell which folder ${h.cwd} is" }
+    }
+    let c = connect(v)?
+    defer c.close()
+    let s: Vec<(str, std.json.Value)> = [("provider", js(h.provider)), ("conversation", js(h.conversation)), ("pid", jn(me.pid.to_i64())), ("birth_micros", jn(me.birth_micros.to_i64())),
+        ("cwd", js(resolved_folder(h.cwd))), ("status", js(status)), ("executable", js(me.executable))]
+    if waiting is .Some(w) { s.push(("waiting_for", js(w))) }
+    if h.event is .SessionStart || h.event is .UserPromptSubmit {
+        let g = git(h.cwd)
+        s.push(("repo", jo(g.repo)))
+        s.push(("branch", jo(g.branch)))
+    }
+    if h.provider == "claude" && (v.get("CLAUDE_CODE_ENTRYPOINT") ?? "").starts_with("sdk-") { s.push(("headless", jb(true))) }
+    let session = obj(move s)
+    let r = c.call("register", obj([("session", session.clone()), ("caller", proc_json(me))]))?
+    let key = field(r, "key") ?? fail Failed { why: "register: ${r.encode()}" }
+    if h.event.waits() { return .None }
+    // Cursor and OpenCode take only the memory block at the start; OpenCode's plugin says when it
+    // cannot take mail.
+    let block_only = h.event is .SessionStart && (h.provider == "cursor" || h.provider == "opencode")
+    let no_mail = h.provider == "opencode" && bool_of(p, "mail") == .Some(false)
+    let hands_over = takes_mail(h) && !no_mail
+    if hands_over && h.event is .Stop { session = with(session, "key", js(key)) }
+    let nudge = capture(v, h, p, session)
+    if !(takes_mail(h) || block_only) || no_mail { return .None }
+    let mine = obj([("key", js(key)), ("caller", proc_json(me))])
+    let messages: Vec<std.json.Value> = []
+    if !block_only {
+        let op = if h.provider == "opencode" { "inbox.peek" } else { "inbox" }
+        let got = c.call(op, mine)?
+        if !get(got, "messages").is_array() { fail Failed { why: "$op: ${got.encode()}" } }
+        messages = list_of(got, "messages")
+    }
+    let texts: Vec<str> = []
+    for m in messages { if field(m, "framed") is .Some(t) { texts.push(t.clone()) } }
+    if h.event is .SessionStart && field(session, "repo") is .Some(repo) {
+        let b = try c.call("memory.recall", obj([("question", js("")), ("repo", js(repo)), ("budget_chars", jn(1600)), ("session", js(key))]))
+        if b is .Ok(r) && full(r, "block") is .Some(t) { texts.push(t.clone()) }
+    }
+    if h.event is .Stop {
+        let g = try c.call("assignments.guard", mine)
+        if g is .Ok(r) && field(r, "block") is .Some(t) { texts.push(t.clone()) }
+    }
+    if texts.is_empty() && nudge { texts.push(NUDGE.clone()) }
+    if texts.is_empty() { return .None }
+    let out = output(h, std.text.join(texts, "\n\n"))
+    if h.provider == "opencode" { out = with(out, "ids", jlist([get(m, "id") for m in messages])) }
+    .Some(out.encode())
+}
+
+priv fn end_of_session(v: Vars, h: Hook, p: std.json.Value, me: Option<Process>) needs { Cli } fails { Failed } {
+    let c = connect(v)?
+    defer c.close()
+    let key = session_key(c.member()?, h.provider, h.conversation)
+    let _ = capture(v, h, p, obj([]))
+    let why = text_of(p, "reason")
+    let reason = if h.provider == "claude" && (why == "clear" || why == "resume") { "moved-on" } else { "session-end" }
+    let body = obj([("key", js(key)), ("reason", js(reason))])
+    let r = c.call("end", if me is .Some(m) { with(body, "caller", proc_json(m)) } else { with(body, "if_gone", jb(true)) })?
+    if !is_true(r, "ok") && text_of(r, "error") != "not_found" { fail Failed { why: "end: ${r.encode()}" } }
+}
+
+/// OpenCode's plugin says which peeked messages its agent got.
+priv fn ack_opencode(v: Vars, p: std.json.Value) needs { Cli } fails { Failed } {
+    let .Some(conversation) = full(p, "session_id") else { return }
+    let me = calling_agent(v, "opencode") catch {
+        CallerError.NotThatAgent => return,
+        CallerError.Lookup(why) => fail Failed { why },
+    }
+    let c = connect(v)?
+    defer c.close()
+    let key = session_key(c.member()?, "opencode", conversation)
+    let r = c.call("inbox.ack", obj([("key", js(key)), ("caller", proc_json(me)), ("ids", get(p, "ids"))]))?
+    if !is_true(r, "ok") { fail Failed { why: "ack: ${r.encode()}" } }
+}
+
+/// Records what happened on a connection of its own, waiting only this long, so that a slow store
+/// never holds up the agent. A stop waits longer: its answer says whether to nudge.
+priv fn capture(v: Vars, h: Hook, p: std.json.Value, session: std.json.Value) -> bool needs { Cli } {
+    let wait: u64 = if h.event is .Stop && field(session, "key") is .Some(_) { 250 } else { 10 }
+    let c = capture_conn(v) catch { _ => return false }
+    defer c.close()
+    c.wait_ms = wait
+    record(mut c, h, p, session) catch { Failed { why } => {
+        if why == no_answer(wait) { warn("bloodline hook ${h.provider} ${h.event.arg()}: capture took over $wait ms; not waiting for it") }
+        false
+    } }
+}
+priv fn capture_conn(v: Vars) -> Conn needs { Cli } fails { Failed } {
+    if !v.has("LIGHTBULB_CONNECT_DEBUG_CAPTURE_DOWN") { return open_conn(v)? }
+    if std.os.target() is .Windows { fail Failed { why: "down" } }
+    let (a, b) = std.sys.Unix.pair() catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    std.os.close_quiet(move b)
+    conn_of(.Sock(move a), 0)
+}
+
+/// A tool's input cut down for its summary: its text fields, 256 characters of each, 4 KB in all.
+priv fn capped_args(args: std.json.Value) -> str {
+    let kept: Vec<(str, std.json.Value)> = []
+    let size: u64 = 2
+    for e in pairs(args) {
+        let .Some(t) = e.1.as_str() else { continue }
+        let one = (e.0.clone(), js(take_chars(t, 256)))
+        let n = obj([one.clone()]).encode().len()
+        if size + n > 4096 { break }
+        size += n
+        kept.push(one)
+    }
+    obj(move kept).encode()
+}
+
+priv fn record(mut c: Conn, h: Hook, p: std.json.Value, session: std.json.Value) -> bool needs { World } fails { Failed } {
+    let b: Vec<(str, std.json.Value)> = [("harness", js(h.provider)), ("conversation", js(h.conversation))]
+    let cwd = get(session, "cwd")
+    match h.event {
+        .SessionStart => {
+            b.append_move([("cwd", cwd), ("repo", get(session, "repo")), ("branch", get(session, "branch"))])
+            let _ = c.call("capture.session_start", obj(move b))?
+        }
+        .PostToolUse => {
+            let .Some(tool) = or_else(field(p, "tool_name"), or_else(field(p, "toolName"), field(p, "tool"))) else { return false }
+            let args = if get(p, "tool_input").is_null() { get(p, "args") } else { get(p, "tool_input") }
+            let g = git(cwd.as_str() ?? "")
+            b.append_move([("tool", js(tool)), ("args", if args.is_null() { jnull() } else { js(capped_args(args)) }), ("duration_ms", jon(int_of(p, "duration"))),
+                ("ok", jb(!is_true(get(p, "tool_response"), "is_error"))), ("cwd", cwd), ("repo", jo(g.repo)), ("branch", jo(g.branch))])
+            let _ = c.call("capture.tool_call", obj(move b))?
+        }
+        .Stop => {
+            let u = get(p, "usage")
+            let (i, o) = (int_of(u, "input_tokens"), int_of(u, "output_tokens"))
+            let reply = field(p, "last_assistant_message")
+            if reply is .None && h.provider == "claude" && h.transcript is .Some(t) { reply = last_assistant_text(t) }
+            let text: Option<str> = if reply is .Some(t) && t.trim() != "" { .Some(turn_text(t)?) } else { .None }
+            let key = get(session, "key")
+            if i is .None && o is .None && text is .None && key.is_null() { return false }
+            b.append_move([("prompt_tokens", jon(i)), ("completion_tokens", jon(o)), ("text", jo(text)), ("key", key)])
+            return is_true(c.call("capture.stop", obj(move b))?, "nudge")
+        }
+        .SessionEnd => {
+            if h.provider == "claude" && h.transcript is .Some(t) && transcript_tokens(t) is .Some(n) {
+                b.append_move([("prompt_tokens", jn(n.0)), ("completion_tokens", jn(n.1))])
+            }
+            let _ = c.call("capture.session_end", obj(move b))?
+        }
+        .UserPromptSubmit => {
+            let text = text_of(p, "prompt")
+            if text.trim() == "" { return false }
+            b.append_move([("role", js("user")), ("text", js(turn_text(text)?))])
+            let _ = c.call("capture.turn", obj(move b))?
+        }
+        _ => {}
+    }
+    false
+}
+/// A turn as it is kept: cut, or only named when it holds a secret.
+priv fn turn_text(text: str) -> str fails { Failed } {
+    let p = secret_in(text)?
+    if p != "" { "$REFUSED$p]" } else { cut_turn(text) }
+}
+
+test "payloads of the five agents give the same hook" {
+    let h = normalize("cursor", "stop", parse_json("{\"session_id\":\"c\",\"workspace_roots\":[\"/w\"]}") ?? jnull())
+    assert h is .Some(x) && x.conversation == "c" && x.cwd == "/w"
+    assert normalize("grok", "stop", parse_json("{\"sessionId\":\"g\",\"reason\":\"cancelled\"}") ?? jnull()) is .None
+    assert normalize("codex", "stop", parse_json("{\"session_id\":\"x\",\"hook_event_name\":\"PostToolUse\"}") ?? jnull()) is .Some(y) && y.event is .PostToolUse
+    assert normalize("opencode", "notification", parse_json("{\"session_id\":\"o\"}") ?? jnull()) is .None
+}

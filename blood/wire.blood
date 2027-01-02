@@ -1,0 +1,205 @@
+/// The connections between teammates' computers: iroh's QUIC, as in the Rust version, through the small
+/// Rust library in `iroh-shim/`. It proves who the peer is, encrypts, finds a way through (local
+/// network, routers, relays) and nothing more; every rule is in this program.
+///
+/// A connection is a number, a stream a socket. On a stream go frames: u32 length, then JSON.
+namespace bloodline
+
+shareable extern service Iroh {
+    fn events() -> i32 = "lb_events";
+    fn default_relays(mut out: [u8]) -> i64 = "lb_default_relays";
+    fn open(@ptr secret: [u8], alpns: [u8], relays: [u8], flags: u32) -> i64 = "lb_open";
+    fn stop(ep: i64) = "lb_stop";
+    fn port(ep: i64) -> i32 = "lb_port";
+    fn addrs(ep: i64, mut out: [u8]) -> i64 = "lb_addrs";
+    fn home_up(ep: i64) -> i32 = "lb_home_up";
+    fn relays(ep: i64, add: [u8], remove: [u8]) = "lb_relays";
+    fn dial(ep: i64, keys: [u8], addrs: [u8], relays: [u8], alpn: [u8], ms: u64) -> i64 = "lb_dial";
+    fn who(conn: i64, @ptr mut key: [u8], @ptr mut alpn: [u8], @ptr mut alpn_n: [u32]) -> i64 = "lb_who";
+    fn direct(conn: i64) -> i32 = "lb_direct";
+    fn stream(conn: i64, open: i32, bulk: i32, ms: u64) -> i32 = "lb_stream";
+    fn acked(conn: i64, ms: u64) -> i32 = "lb_acked";
+    fn gone(conn: i64, ms: u64) -> i64 = "lb_gone";
+    fn close(conn: i64, code: u32, why: [u8]) = "lb_close";
+    @target(os: "windows")
+    fn took(port: i32, from: i32) -> i32 = "lb_took";
+}
+
+pub const TIMED_OUT: str = "timed out"
+pub const HUNG_UP: str = "the peer hung up"
+const MAX_FRAME: u64 = 1_048_576
+
+/// What a connection is for; the other side serves nothing else on it.
+pub const FOR_MEMBER: str = "lightbulb/1"
+pub const FOR_JOIN: str = "lightbulb/join/1"
+pub const FOR_CODE: str = "lightbulb/code/1"
+
+pub const LAN: u32 = 1
+pub const RELAYS_ALONE: u32 = 2
+
+/// Who called, for what, and which of our endpoints.
+pub struct Call { key: str, what: str, ep: i64 }
+
+/// An endpoint with the key `id`, that takes connections for `what`.
+pub fn endpoint(id: Identity, what: str, relays: Vec<str>, flags: u32) -> i64 needs { World } fails { Failed } {
+    let ep = Iroh.open(id.seed, what, std.text.join(relays, ","), flags)
+    if ep < 0 { fail Failed { why: "no endpoint for teammates" } }
+    ep
+}
+pub fn peer_of(conn: i64) -> Option<Call> needs { World } {
+    let (key, what, n): (Vec<u8>, Vec<u8>, Vec<u32>) = (Vec.filled(32, 0), Vec.filled(64, 0), Vec.filled(1, 0))
+    let ep = Iroh.who(conn, mut key, mut what, mut n)
+    if ep < 0 { return .None }
+    .Some(Call { key: key_of(key), what: std.text.from_utf8_lossy(what.view_of()[0..n[0].to_u64()]), ep })
+}
+/// What the library writes in a buffer, as the parts of a list.
+priv fn parts_of(b: Vec<u8>, n: i64) -> Vec<str> {
+    if n <= 0 { return [] }
+    [x.clone() for x in (std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])).split(",")]
+}
+pub fn addrs_at(ep: i64) -> Vec<str> needs { World } {
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    let n = Iroh.addrs(ep, mut b)
+    parts_of(b, n)
+}
+pub fn default_relays() -> Vec<str> needs { World } {
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    let n = Iroh.default_relays(mut b)
+    parts_of(b, n)
+}
+
+/// The next stream of `conn`: one we open, or the peer's.
+pub fn stream_of(conn: i64, ours: bool, bulk: bool, ms: u64) -> std.os.Fd needs { World } fails { Failed } {
+    let raw = Iroh.stream(conn, if ours { 1 } else { 0 }, if bulk { 1 } else { 0 }, ms)
+    if raw < 0 { fail Failed { why: HUNG_UP } }
+    handed(raw)?
+}
+pub fn hang_up(conn: i64) needs { World } { Iroh.close(conn, 0, "") }
+
+/// The reading half of a stream. The socket itself stays with whoever made it.
+pub linear struct Rx {
+    slot: std.sync.IoSlot
+    io: std.sync.WaitSource
+    buf: std.bytes.Bytes
+}
+pub fn rx_of(fd: std.os.Fd) -> Rx needs { World } fails { Failed } {
+    let slot = std.sync.IoSlot.new()
+    let io = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => {
+            close_slot(move slot)
+            fail Failed { why: "poll" }
+        }
+    }
+    Rx { slot: move slot, io, buf: std.bytes.Bytes.new() }
+}
+pub fn Rx.close(move r: Rx) needs { World } {
+    let Rx { slot, .. } = move r
+    close_slot(move slot)
+}
+
+/// Reads until `n` bytes are here; `until` is on the wait clock.
+priv fn Rx.fill(mut r: Rx, fd: std.os.Fd, n: u64, until: Option<u64>) needs { World } fails { Failed } {
+    while r.buf.len() < n {
+        let got = std.sync.wait_any(mut r.slot, [r.io], until) catch { _ => fail Failed { why: "wait" } }
+        if got is .None { fail Failed { why: TIMED_OUT } }
+        let m = std.sys.Net.recv_upto(fd, mut r.buf, 262_144) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+        if m == 0 { fail Failed { why: HUNG_UP } }
+    }
+}
+priv fn by(ns: Option<u64>) -> Option<u64> needs { World } { if ns is .Some(n) { .Some(std.sync.wait_clock_ns() + n) } else { .None } }
+
+/// The next frame's text, within `ns` when given.
+pub fn Rx.next(mut r: Rx, fd: std.os.Fd, ns: Option<u64>) -> str needs { World } fails { Failed } {
+    let until = by(ns)
+    r.fill(fd, 4, until)?
+    let n = std.bytes.load_u32_be(r.buf.view_of(), 0).to_u64()
+    if n > MAX_FRAME { fail Failed { why: "a frame of $n bytes" } }
+    r.fill(fd, 4 + n, until)?
+    let text = r.buf.to_str_range(4, 4 + n) catch { _ => fail Failed { why: "a frame that is not text" } }
+    r.buf.consume(4 + n)
+    text
+}
+/// What comes next of a stream that is not frames, within `ns`: at most `max` bytes, none at its end.
+pub fn Rx.some(mut r: Rx, fd: std.os.Fd, ns: u64, max: u64) -> std.bytes.Bytes needs { World } fails { Failed } {
+    let got = try r.fill(fd, 1, by(.Some(ns)))
+    let out = std.bytes.Bytes.new()
+    if got is .Err(e) { if e.why == HUNG_UP { return out } else { fail Failed { why: e.why } } }
+    let n = std.num.min(max, r.buf.len())
+    out.push_bytes(r.buf.view_range(0, n))
+    r.buf.consume(n)
+    out
+}
+/// All that comes until the stream's end, as text; at most `max` bytes.
+pub fn Rx.rest(mut r: Rx, fd: std.os.Fd, ns: u64, max: u64) -> str needs { World } fails { Failed } {
+    let all = std.bytes.Bytes.new()
+    loop {
+        let b = r.some(fd, ns, max + 1)?
+        if b.len() == 0 { break }
+        all.push_bytes(b.view_of())
+        if all.len() > max { fail Failed { why: "too long" } }
+    }
+    all.to_str() catch { _ => fail Failed { why: "not text" } }
+}
+
+pub fn send_raw(fd: std.os.Fd, b: [u8]) needs { World } fails { Failed } {
+    std.sys.Net.send(fd, b) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+pub fn send_frame(fd: std.os.Fd, f: str) needs { World } fails { Failed } {
+    if f.len() > MAX_FRAME { fail Failed { why: "frame over 1 MiB" } }
+    let b = std.bytes.Bytes.with_capacity(f.len() + 4)
+    b.push_u32_be(f.len().to_u32())
+    b.push_str(f)
+    send_raw(fd, b.view_of())?
+}
+
+test "two endpoints of this computer know each other, and a stream carries frames both ways" {
+    provide { World } {
+        let coming = handed(Iroh.events())?
+        defer std.sys.Net.close_quiet(move coming)
+        let (a, b) = (identity_of([1; 32]), identity_of([2; 32]))
+        let at_a = endpoint(a, "$FOR_MEMBER,$FOR_JOIN", [], 0)?
+        let at_b = endpoint(b, FOR_MEMBER, [], 0)?
+        let conn = Iroh.dial(at_b, key_bytes(a.key) ?? [], "127.0.0.1:${Iroh.port(at_a)}", "", FOR_JOIN, 5_000)
+        assert conn > 0 && Iroh.direct(conn) == 1
+        let out = stream_of(conn, true, false, 1_000)?
+        defer std.sys.Net.close_quiet(move out)
+        send_frame(out, "{\"t\":\"é\"}")?
+        let _ = std.sys.Net.shutdown_write(out)?
+        let came = next_call(coming) ?? 0
+        let who = peer_of(came) ?? fail Failed { why: "nobody" }
+        assert who.key == b.key && who.what == FOR_JOIN && who.ep == at_a
+        let fd = stream_of(came, false, false, 1_000)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = rx_of(fd)?
+        defer rx.close()
+        assert rx.next(fd, .Some(1_000_000_000))? == "{\"t\":\"é\"}"
+        assert rx.some(fd, 1_000_000_000, 9)?.len() == 0
+        send_raw(fd, [255, 255, 255, 255])?
+        let back = rx_of(out)?
+        defer back.close()
+        assert (try back.next(out, .Some(1_000_000_000))).is_err()
+        Iroh.close(came, 2, "superseded")
+        assert Iroh.gone(conn, 1_000) == 2 && peer_of(came) is .None
+        // By an IPv6 address alone, when this computer has one.
+        for at in addrs_at(at_a) {
+            if !at.starts_with("[") { continue }
+            let six = Iroh.dial(at_b, key_bytes(a.key) ?? [], at, "", FOR_JOIN, 5_000)
+            assert six > 0 && Iroh.direct(six) == 1
+            Iroh.close(six, 0, "")
+        }
+        // One with another key does not pass for it.
+        assert Iroh.dial(at_b, key_bytes(identity_of([3; 32]).key) ?? [], "127.0.0.1:${Iroh.port(at_a)}", "", FOR_JOIN, 1_000) < 0
+        Iroh.stop(at_a)
+        Iroh.stop(at_b)
+    }
+}
+
+/// The number of the next connection that came in, from the socket of `Iroh.events`.
+pub fn next_call(events: std.os.Fd) -> Option<i64> needs { World } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 8 {
+        let n = std.sys.Net.recv_upto(events, mut b, 8 - b.len()) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+    .Some(std.bytes.load_u64_be(b.view_of(), 0).to_i64())
+}

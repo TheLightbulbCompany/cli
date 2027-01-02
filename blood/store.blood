@@ -1,0 +1,428 @@
+/// `state.db`: every table, and the rows most callers share. Port of `src/store.rs`; the SQL
+/// is copied from it, so either program opens the other's file. A file that owns a table has
+/// its own functions, on `Store.db`.
+namespace bloodline
+
+pub const VERSION: str = "0.12.0"
+
+/// `user_version` counts these; none is ever changed, only added.
+const MIGRATIONS: [str; 15] = [
+    "CREATE TABLE IF NOT EXISTS sessions (\n key TEXT PRIMARY KEY, provider TEXT, conversation TEXT, pid INTEGER,\n birth_micros INTEGER, cwd TEXT, title TEXT, status TEXT, seen_at INTEGER, executable TEXT\n);\nCREATE TABLE IF NOT EXISTS messages (\n id TEXT PRIMARY KEY, request_id TEXT, from_key TEXT, to_key TEXT,\n kind TEXT DEFAULT 'message', thread TEXT, hops INTEGER DEFAULT 0, origin TEXT,\n body TEXT, sent_at INTEGER, UNIQUE (from_key, request_id)\n);\nCREATE TABLE IF NOT EXISTS receipts (\n from_key TEXT, request_id TEXT, state TEXT, reason TEXT, updated_at INTEGER,\n PRIMARY KEY (from_key, request_id)\n);\nCREATE TABLE IF NOT EXISTS mailbox (\n id INTEGER PRIMARY KEY, to_key TEXT, message_id TEXT, queued_at INTEGER, expires_at INTEGER\n);\nCREATE TABLE IF NOT EXISTS team (\n id TEXT PRIMARY KEY, name TEXT, founder_key TEXT, created_at INTEGER\n);",
+    "CREATE TABLE IF NOT EXISTS roster (hash TEXT PRIMARY KEY, entry TEXT, received_at INTEGER);\nCREATE TABLE IF NOT EXISTS team_link (\n ticket_id TEXT PRIMARY KEY, secret TEXT, secret_hash TEXT, mode TEXT, once INTEGER,\n expires_at INTEGER, used_by TEXT\n);\nCREATE TABLE IF NOT EXISTS join_requests (\n id INTEGER PRIMARY KEY, ticket_id TEXT, inviter TEXT, candidate TEXT, name TEXT,\n computer TEXT, kind TEXT, proof TEXT, via TEXT, created_at INTEGER, state TEXT\n);\nCREATE TABLE IF NOT EXISTS peers_sessions (\n member TEXT PRIMARY KEY, seq INTEGER, presence TEXT, seen_at INTEGER\n);\nCREATE TABLE IF NOT EXISTS outbox (\n message_id TEXT PRIMARY KEY, to_member TEXT, frame TEXT, attempts INTEGER,\n next_at INTEGER, created_at INTEGER\n);\nCREATE TABLE IF NOT EXISTS receipt_out (\n member TEXT, envelope_id TEXT, state TEXT, reason TEXT, PRIMARY KEY (member, envelope_id)\n);\nCREATE TABLE IF NOT EXISTS seen_ids (\n sender TEXT, envelope_id TEXT, state TEXT, seen_at INTEGER, PRIMARY KEY (sender, envelope_id)\n);\nCREATE TABLE IF NOT EXISTS holds (\n id INTEGER PRIMARY KEY, message_id TEXT, target_session TEXT, from_session TEXT,\n from_member TEXT, created_at INTEGER, state TEXT\n);\nCREATE TABLE IF NOT EXISTS approvals (\n hold_id INTEGER, verdict TEXT, scope TEXT, \"by\" TEXT, nonce TEXT UNIQUE,\n decided_at INTEGER, record TEXT\n);\nCREATE TABLE IF NOT EXISTS grants (grant_id TEXT PRIMARY KEY, \"grant\" TEXT, expires_at INTEGER);",
+    "ALTER TABLE sessions ADD COLUMN ended_at INTEGER;",
+    "ALTER TABLE holds ADD COLUMN shown TEXT;",
+    "ALTER TABLE receipts ADD COLUMN \"limit\" TEXT;",
+    "ALTER TABLE sessions ADD COLUMN repo TEXT;\nALTER TABLE sessions ADD COLUMN branch TEXT;\nALTER TABLE sessions ADD COLUMN handle TEXT;\nCREATE TABLE IF NOT EXISTS hidden_sessions (key TEXT PRIMARY KEY, updated_at INTEGER);\nCREATE INDEX IF NOT EXISTS messages_to_sent ON messages (to_key, sent_at);",
+    "ALTER TABLE messages ADD COLUMN body_sha TEXT;",
+    "CREATE TABLE IF NOT EXISTS persons (key TEXT PRIMARY KEY, person TEXT, at INTEGER);",
+    "CREATE TABLE IF NOT EXISTS memory_entries (\n rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, author TEXT, seq INTEGER, entry TEXT,\n received_at INTEGER, tombstone INTEGER DEFAULT 0, UNIQUE(author, seq)\n);\nCREATE TABLE IF NOT EXISTS memory_tombstones (target TEXT PRIMARY KEY);\nCREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(\n subject, fact, content='memory_entries', content_rowid='rowid'\n);\nCREATE TRIGGER IF NOT EXISTS memory_ai AFTER INSERT ON memory_entries BEGIN\n INSERT INTO memory_fts(rowid, subject, fact)\n VALUES (new.rowid, json_extract(new.entry, '$$.op.subject'), json_extract(new.entry, '$$.op.fact'));\nEND;\nCREATE TRIGGER IF NOT EXISTS memory_ad AFTER DELETE ON memory_entries BEGIN\n INSERT INTO memory_fts(memory_fts, rowid, subject, fact)\n VALUES ('delete', old.rowid, json_extract(old.entry, '$$.op.subject'), json_extract(old.entry, '$$.op.fact'));\nEND;\nCREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE ON memory_entries BEGIN\n INSERT INTO memory_fts(memory_fts, rowid, subject, fact)\n VALUES ('delete', old.rowid, json_extract(old.entry, '$$.op.subject'), json_extract(old.entry, '$$.op.fact'));\n INSERT INTO memory_fts(rowid, subject, fact)\n VALUES (new.rowid, json_extract(new.entry, '$$.op.subject'), json_extract(new.entry, '$$.op.fact'));\nEND;\nCREATE VIEW IF NOT EXISTS memory_heads AS\n SELECT author, MAX(seq) AS seq FROM memory_entries WHERE seq IS NOT NULL GROUP BY author;",
+    "CREATE TABLE IF NOT EXISTS memory_last (session TEXT PRIMARY KEY, block TEXT, at INTEGER);",
+    "CREATE TABLE IF NOT EXISTS capture_sessions (\n id TEXT PRIMARY KEY, harness TEXT NOT NULL, computer TEXT NOT NULL, repo TEXT, branch TEXT,\n started INTEGER NOT NULL, ended INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER\n);\nCREATE TABLE IF NOT EXISTS capture_tool_calls (\n session_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, tool TEXT NOT NULL,\n summary TEXT, duration_ms INTEGER, ok INTEGER NOT NULL, PRIMARY KEY (session_id, seq)\n);",
+    "DROP TABLE IF EXISTS memory_fts;\nCREATE VIRTUAL TABLE memory_fts USING fts5(\n subject, fact, content='memory_entries', content_rowid='rowid', tokenize='porter unicode61'\n);\nINSERT INTO memory_fts(rowid, subject, fact)\n SELECT rowid, json_extract(entry, '$$.op.subject'), json_extract(entry, '$$.op.fact')\n FROM memory_entries;\nCREATE TABLE IF NOT EXISTS memory_seen (author TEXT PRIMARY KEY, seq INTEGER NOT NULL);",
+    "CREATE TABLE IF NOT EXISTS memory_vec (\n id TEXT PRIMARY KEY REFERENCES memory_entries(id), v BLOB NOT NULL\n);",
+    "CREATE TABLE IF NOT EXISTS capture_turns (\n rowid INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL,\n text TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE (session_id, seq)\n);\nCREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(\n text, content='capture_turns', content_rowid='rowid', tokenize='porter unicode61'\n);\nCREATE TRIGGER IF NOT EXISTS turns_ai AFTER INSERT ON capture_turns BEGIN\n INSERT INTO turns_fts(rowid, text) VALUES (new.rowid, new.text);\nEND;\nCREATE TRIGGER IF NOT EXISTS turns_ad AFTER DELETE ON capture_turns BEGIN\n INSERT INTO turns_fts(turns_fts, rowid, text) VALUES ('delete', old.rowid, old.text);\n DELETE FROM turns_vec WHERE turn = old.rowid;\nEND;\nCREATE TABLE IF NOT EXISTS turns_vec (turn INTEGER PRIMARY KEY, v BLOB NOT NULL);\nALTER TABLE capture_sessions ADD COLUMN nudged INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE memory_entries ADD COLUMN reason TEXT;",
+]
+
+/// Columns and tables later releases added without a new version, so an older program still opens the file.
+const ADDED_COLUMNS: [(str, str); 20] = [
+    ("sessions", "reason TEXT"),
+    ("sessions", "waiting_for TEXT"),
+    ("sessions", "headless INTEGER"),
+    ("sessions", "stop_guard_at INTEGER"),
+    ("messages", "reply_to TEXT"),
+    ("messages", "meta TEXT"),
+    ("messages", "a2a TEXT"),
+    ("messages", "sig TEXT"),
+    ("messages", "signed_at INTEGER"),
+    ("messages", "authority_id TEXT"),
+    ("messages", "files TEXT"),
+    ("approvals", "resource TEXT"),
+    ("approvals", "skill TEXT"),
+    ("approvals", "requester TEXT"),
+    ("approvals", "operands_hash TEXT"),
+    ("holds", "kind TEXT"),
+    ("holds", "requester TEXT"),
+    ("holds", "skill TEXT"),
+    ("holds", "relayed_by TEXT"),
+    ("memory_entries", "left_team INTEGER"),
+]
+const ADDED_TABLES: str = "CREATE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);\nCREATE TABLE IF NOT EXISTS workers (\n id INTEGER PRIMARY KEY, assignment TEXT NOT NULL UNIQUE, session TEXT NOT NULL,\n provider TEXT NOT NULL, folder TEXT NOT NULL, pid INTEGER, started_at INTEGER NOT NULL,\n ended_at INTEGER, state TEXT NOT NULL, by TEXT\n);\nCREATE INDEX IF NOT EXISTS workers_session ON workers (session);\nCREATE TABLE IF NOT EXISTS rules (\n workspace TEXT PRIMARY KEY, revision TEXT NOT NULL, iat INTEGER NOT NULL,\n jws TEXT NOT NULL, doc TEXT NOT NULL\n);"
+/// The open state. A plain handle: it lives in `Daemon.state`, behind that lock.
+@derive(Copy)
+pub struct Store { db: Db }
+
+/// A row of `sessions`.
+pub struct SessionRow {
+    key: str
+    provider: str
+    conversation: Option<str> = .None
+    pid: Option<i64> = .None
+    birth_micros: Option<i64> = .None
+    cwd: str = ""
+    title: Option<str> = .None
+    status: str = "idle"
+    seen_at: i64 = 0
+    executable: Option<str> = .None
+    repo: Option<str> = .None
+    branch: Option<str> = .None
+    handle: Option<str> = .None
+    reason: Option<str> = .None
+    ended_at: Option<i64> = .None
+    waiting_for: Option<str> = .None
+    headless: bool = false
+}
+
+/// A row of `messages`; `meta` is an object with only the terms that are set.
+pub struct Message {
+    id: str
+    request_id: str
+    from_key: str
+    to_key: str
+    kind: str = "message"
+    thread: Option<str> = .None
+    hops: i64 = 0
+    origin: Option<str> = .None
+    body: str = ""
+    sent_at: i64 = 0
+    reply_to: Option<str> = .None
+    meta: std.json.Value
+    sig: Option<str> = .None
+    signed_at: Option<i64> = .None
+    files: Vec<str> = []
+}
+
+pub struct Worker {
+    id: i64
+    assignment: str
+    session: str
+    provider: str
+    folder: str
+    pid: Option<i64>
+    started_at: i64
+    ended_at: Option<i64>
+    state: str
+    by: Option<str>
+}
+
+pub fn body_sha(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+pub fn session_row(r: Rows, i: u64) -> SessionRow {
+    SessionRow {
+        key: r.text(i, "key"), provider: r.text(i, "provider"), conversation: r.opt_text(i, "conversation"),
+        pid: r.opt_int(i, "pid"), birth_micros: r.opt_int(i, "birth_micros"), cwd: r.text(i, "cwd"),
+        title: r.opt_text(i, "title"), status: r.text(i, "status"), seen_at: r.int(i, "seen_at"),
+        executable: r.opt_text(i, "executable"), repo: r.opt_text(i, "repo"), branch: r.opt_text(i, "branch"),
+        handle: r.opt_text(i, "handle"), reason: r.opt_text(i, "reason"), ended_at: r.opt_int(i, "ended_at"),
+        waiting_for: r.opt_text(i, "waiting_for"), headless: r.int(i, "headless") != 0,
+    }
+}
+
+pub fn message_row(r: Rows, i: u64) -> Message {
+    let files: Vec<str> = []
+    if parse_json(r.text(i, "files")) is .Some(f) {
+        for x in items(f) { if x.as_str() is .Some(s) { files.push(s.clone()) } }
+    }
+    Message {
+        id: r.text(i, "id"), request_id: r.text(i, "request_id"), from_key: r.text(i, "from_key"),
+        to_key: r.text(i, "to_key"), kind: r.text(i, "kind"), thread: r.opt_text(i, "thread"),
+        hops: r.int(i, "hops"), origin: r.opt_text(i, "origin"), body: r.text(i, "body"),
+        sent_at: r.int(i, "sent_at"), reply_to: r.opt_text(i, "reply_to"),
+        meta: parse_json(r.text(i, "meta")) ?? obj([]), sig: r.opt_text(i, "sig"),
+        signed_at: r.opt_int(i, "signed_at"), files,
+    }
+}
+
+priv fn worker_row(r: Rows, i: u64) -> Worker {
+    Worker {
+        id: r.int(i, "id"), assignment: r.text(i, "assignment"), session: r.text(i, "session"),
+        provider: r.text(i, "provider"), folder: r.text(i, "folder"), pid: r.opt_int(i, "pid"),
+        started_at: r.int(i, "started_at"), ended_at: r.opt_int(i, "ended_at"), state: r.text(i, "state"),
+        by: r.opt_text(i, "by"),
+    }
+}
+
+priv fn has_column(db: Db, table: str, column: str) -> bool needs { Sqlite } fails { Failed } {
+    db.any("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", [t(table), t(column)])?
+}
+
+priv fn add_schema(db: Db) needs { Sqlite } fails { Failed } {
+    for c in ADDED_COLUMNS {
+        let name = c.1.split(" ")[0].clone()
+        if has_column(db, c.0, name)? { continue }
+        let r = try db.batch("ALTER TABLE ${c.0} ADD COLUMN ${c.1}")
+        // Another program may have added it in between.
+        if r is .Err(e) && !has_column(db, c.0, name)? { fail Failed { why: e.why.clone() } }
+    }
+    db.batch(ADDED_TABLES)?
+}
+
+priv fn user_version(db: Db) -> i64 needs { Sqlite } fails { Failed } {
+    db.query("PRAGMA user_version", [])?.int(0, "user_version")
+}
+
+/// Opens `path` and brings its tables up to date.
+pub fn Store.open(path: str) -> Store needs { Sqlite } fails { Failed } {
+    let db = Db.open(path)?
+    errdefer db.close()
+    let known = MIGRATIONS.len().to_i64()
+    let found = user_version(db)?
+    if found > known {
+        fail Failed { why: "State is from a newer version (v$found). Install a newer Bloodline than $VERSION." }
+    }
+    if found < known {
+        db.tx() {
+            for i in user_version(db)?..known {
+                db.batch(MIGRATIONS[i.to_u64()])?
+                db.batch("PRAGMA user_version = ${i + 1}")?
+            }
+            add_schema(db)?
+        }?
+    } else {
+        add_schema(db)?
+    }
+    Store { db }
+}
+
+pub fn t(s: str) -> Sql { .Text(s.clone()) }
+
+/// Column `name` of every row.
+pub fn Rows.column_of(r: Rows, name: str) -> Vec<str> { [r.text(i, name) for i in 0..r.len()] }
+
+pub fn Store.put_session(s: Store, r: SessionRow) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("INSERT INTO sessions (key, provider, conversation, pid, birth_micros, cwd, title, status, seen_at, executable, repo, branch, waiting_for, headless, handle) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, CASE WHEN ?2 = '' OR ?14 IS NOT NULL THEN NULL ELSE ?2 || '-' || (SELECT 1 + coalesce(max( CAST(substr(handle, length(?2) + 2) AS INTEGER)), 0) FROM sessions WHERE provider = ?2) END) ON CONFLICT(key) DO UPDATE SET provider = ?2, conversation = ?3, pid = ?4, birth_micros = ?5, cwd = ?6, title = ?7, status = ?8, seen_at = ?9, executable = ?10, repo = ?11, branch = ?12, waiting_for = ?13, ended_at = NULL, reason = NULL, headless = headless AND excluded.headless, handle = coalesce(handle, excluded.handle)", [
+        t(r.key), t(r.provider), opt_text(r.conversation), opt_int(r.pid), opt_int(r.birth_micros),
+        t(r.cwd), opt_text(r.title), t(r.status), .Int(r.seen_at), opt_text(r.executable),
+        opt_text(r.repo), opt_text(r.branch), opt_text(r.waiting_for), if r.headless { .Int(1) } else { .Null },
+    ])?
+}
+
+/// Whether hiding or showing `key` changed anything.
+pub fn Store.set_hidden(s: Store, key: str, hidden: bool, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    let was = s.db.any("SELECT 1 FROM hidden_sessions WHERE key = ?1", [t(key)])?
+    let _ = if hidden {
+        s.db.run("INSERT OR REPLACE INTO hidden_sessions VALUES (?1, ?2)", [t(key), .Int(at)])?
+    } else { s.db.run("DELETE FROM hidden_sessions WHERE key = ?1", [t(key)])? }
+    was != hidden
+}
+
+pub fn Store.prune_hidden(s: Store, since: i64, live: Vec<str>) needs { Sqlite } fails { Failed } {
+    let old = s.db.query("SELECT key FROM hidden_sessions WHERE updated_at < ?1 AND key NOT IN (SELECT key FROM sessions WHERE ended_at IS NOT NULL)", [.Int(since)])?
+    for k in old.column_of("key") {
+        if !live.contains(k) { let _ = s.db.run("DELETE FROM hidden_sessions WHERE key = ?1", [t(k)])? }
+    }
+}
+
+pub fn Store.hidden_keys(s: Store) -> Vec<str> needs { Sqlite } fails { Failed } {
+    s.db.query("SELECT key FROM hidden_sessions", [])?.column_of("key")
+}
+
+pub fn Store.set_memory_last(s: Store, session: str, block: str, at: i64) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("INSERT OR REPLACE INTO memory_last VALUES (?1, ?2, ?3)", [t(session), t(block), .Int(at)])?
+}
+
+pub fn Store.memory_last(s: Store, session: Option<str>) -> Option<str> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT block FROM memory_last WHERE session = ?1 UNION ALL SELECT block FROM (SELECT block FROM memory_last ORDER BY at DESC LIMIT 1) LIMIT 1", [opt_text(session)])?
+    if r.len() == 0 { .None } else { r.opt_text(0, "block") }
+}
+
+priv fn one_session(r: Rows) -> Option<SessionRow> { if r.len() == 0 { .None } else { .Some(session_row(r, 0)) } }
+priv fn all_sessions(r: Rows) -> Vec<SessionRow> { [session_row(r, i) for i in 0..r.len()] }
+
+/// The session `key` that has not ended.
+pub fn Store.session(s: Store, key: str) -> Option<SessionRow> needs { Sqlite } fails { Failed } {
+    one_session(s.db.query("SELECT * FROM sessions WHERE key = ?1 AND ended_at IS NULL", [t(key)])?)
+}
+/// The session `key`, ended or not.
+pub fn Store.any_session(s: Store, key: str) -> Option<SessionRow> needs { Sqlite } fails { Failed } {
+    one_session(s.db.query("SELECT * FROM sessions WHERE key = ?1", [t(key)])?)
+}
+pub fn Store.sessions(s: Store) -> Vec<SessionRow> needs { Sqlite } fails { Failed } {
+    all_sessions(s.db.query("SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY rowid", [])?)
+}
+pub fn Store.holds(s: Store, key: str) -> bool needs { Sqlite } fails { Failed } {
+    s.db.any("SELECT 1 FROM sessions WHERE key = ?1", [t(key)])?
+}
+
+/// Ends `key`; a headless one is forgotten. Whether it was open.
+pub fn Store.end_session(s: Store, key: str, at: i64, reason: str, title: Option<str>) -> bool needs { Sqlite } fails { Failed } {
+    if s.db.run("DELETE FROM sessions WHERE key = ?1 AND headless = 1 AND ended_at IS NULL", [t(key)])? > 0 { return true }
+    s.db.run("UPDATE sessions SET ended_at = ?2, reason = ?3, title = coalesce(?4, title) WHERE key = ?1 AND ended_at IS NULL", [t(key), .Int(at), t(reason), opt_text(title)])? > 0
+}
+
+pub fn Store.fill_title(s: Store, key: str, title: str) -> u64 needs { Sqlite } fails { Failed } {
+    s.db.run("UPDATE sessions SET title = ?2 WHERE key = ?1 AND title IS NULL AND ended_at IS NULL", [t(key), t(title)])?
+}
+
+pub fn Store.put_ended_job(s: Store, key: str, conversation: str, cwd: str, title: Option<str>, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    s.db.run("INSERT OR IGNORE INTO sessions (key, provider, conversation, cwd, title, status, seen_at, reason, ended_at) VALUES (?1, 'claude', ?2, ?3, ?4, 'idle', ?5, 'job-done', ?5)", [t(key), t(conversation), t(cwd), opt_text(title), .Int(at)])? > 0
+}
+pub fn Store.ended_job_keys(s: Store) -> Vec<str> needs { Sqlite } fails { Failed } {
+    s.db.query("SELECT key FROM sessions WHERE ended_at IS NOT NULL AND pid IS NULL", [])?.column_of("key")
+}
+
+/// The sessions that ended since `since`, newest first; older ones are forgotten but for `keep`.
+pub fn Store.ended_since(s: Store, since: i64, keep: Vec<str>) -> Vec<SessionRow> needs { Sqlite } fails { Failed } {
+    for k in s.db.query("SELECT key FROM sessions WHERE ended_at < ?1", [.Int(since)])?.column_of("key") {
+        if !keep.contains(k) { let _ = s.db.run("DELETE FROM sessions WHERE key = ?1", [t(k)])? }
+    }
+    all_sessions(s.db.query("SELECT * FROM sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC", [])?)
+}
+
+/// `(member, presence, seen_at)` of every peer.
+pub fn Store.peers_presence(s: Store) -> Vec<(str, str, i64)> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT member, presence, seen_at FROM peers_sessions", [])?
+    [(r.text(i, "member"), r.text(i, "presence"), r.int(i, "seen_at")) for i in 0..r.len()]
+}
+
+pub fn Store.worker_by_session(s: Store, session: str) -> Option<Worker> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT * FROM workers WHERE session = ?1", [t(session)])?
+    if r.len() == 0 { .None } else { .Some(worker_row(r, 0)) }
+}
+pub fn Store.worker_by_assignment(s: Store, id: str) -> Option<Worker> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT * FROM workers WHERE assignment = ?1", [t(id)])?
+    if r.len() == 0 { .None } else { .Some(worker_row(r, 0)) }
+}
+/// Adds a worker that is starting; its row's id.
+pub fn Store.insert_worker(s: Store, w: Worker) -> i64 needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("INSERT INTO workers (assignment, session, provider, folder, pid, started_at, ended_at, state, \"by\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        [t(w.assignment), t(w.session), t(w.provider), t(w.folder), opt_int(w.pid), .Int(w.started_at), opt_int(w.ended_at), t(w.state), opt_text(w.by)])?
+    s.db.last_rowid()
+}
+/// Whether it was still open.
+pub fn Store.set_worker_running(s: Store, id: i64, pid: i64) -> bool needs { Sqlite } fails { Failed } {
+    s.db.run("UPDATE workers SET state = 'running', pid = ?2 WHERE id = ?1 AND ended_at IS NULL", [.Int(id), .Int(pid)])? == 1
+}
+pub fn Store.end_worker(s: Store, id: i64, state: str, by: Option<str>, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    s.db.run("UPDATE workers SET state = ?2, \"by\" = ?3, ended_at = ?4 WHERE id = ?1 AND ended_at IS NULL", [.Int(id), t(state), opt_text(by), .Int(at)])? == 1
+}
+pub fn Store.workers(s: Store, running_only: bool) -> Vec<Worker> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT * FROM workers WHERE (?1 = 0 OR ended_at IS NULL) ORDER BY id ASC", [.Int(if running_only { 1 } else { 0 })])?
+    [worker_row(r, i) for i in 0..r.len()]
+}
+
+/// `(request_id, status)` of the first result that answers `message_id`.
+pub fn Store.result_of(s: Store, message_id: str) -> Option<(str, str)> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT request_id, COALESCE(json_extract(meta, '$$.status'), 'done') AS status FROM messages WHERE kind = 'result' AND reply_to = ?1 ORDER BY rowid ASC LIMIT 1", [t(message_id)])?
+    if r.len() == 0 { .None } else { .Some((r.text(0, "request_id"), r.text(0, "status"))) }
+}
+
+/// The open assignments `key` gave, and when one last changed.
+pub fn Store.open_assignments(s: Store, key: str, at: i64) -> (i64, i64) needs { Sqlite } fails { Failed } {
+    let open = "kind = 'assign' AND from_key = ?1 AND json_extract(meta, '$$.deadline_at') > ?2 AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.kind = 'result' AND r.reply_to = messages.id)"
+    let args: Vec<Sql> = [t(key), .Int(at)]
+    let n = s.db.query("SELECT COUNT(*) AS n FROM messages WHERE $open", args)?.int(0, "n")
+    let latest = s.db.query("SELECT COALESCE(MAX(t), 0) AS t FROM (SELECT sent_at AS t FROM messages WHERE $open UNION ALL SELECT r.sent_at FROM messages r JOIN messages a ON r.reply_to = a.id WHERE r.kind = 'result' AND a.kind = 'assign' AND a.from_key = ?1)", args)?.int(0, "t")
+    (n, latest)
+}
+pub fn Store.stop_guard_at(s: Store, key: str) -> i64 needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT stop_guard_at FROM sessions WHERE key = ?1", [t(key)])?
+    if r.len() == 0 { -1 } else { r.opt_int(0, "stop_guard_at") ?? -1 }
+}
+pub fn Store.set_stop_guard_at(s: Store, key: str, at: i64) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("UPDATE sessions SET stop_guard_at = ?2 WHERE key = ?1", [t(key), .Int(at)])?
+}
+
+pub fn Store.put_message(s: Store, m: Message) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("INSERT INTO messages (id, request_id, from_key, to_key, kind, thread, hops, origin, body, sent_at, reply_to, meta, sig, signed_at, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)", [
+        t(m.id), t(m.request_id), t(m.from_key), t(m.to_key),
+        t(m.kind), opt_text(m.thread), .Int(m.hops), opt_text(m.origin), t(m.body),
+        .Int(m.sent_at), opt_text(m.reply_to), if m.meta.len() == 0 { .Null } else { .Text(m.meta.encode()) },
+        opt_text(m.sig), opt_int(m.signed_at), if m.files.is_empty() { .Null } else { .Text(jstrs(m.files).encode()) },
+    ])?
+}
+pub fn Store.message(s: Store, id: str) -> Option<Message> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT * FROM messages WHERE id = ?1", [t(id)])?
+    if r.len() == 0 { .None } else { .Some(message_row(r, 0)) }
+}
+pub fn Store.put_mailbox(s: Store, to: str, id: str, at: i64, expires: i64) needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("INSERT INTO mailbox (to_key, message_id, queued_at, expires_at) VALUES (?1, ?2, ?3, ?4)", [t(to), t(id), .Int(at), .Int(expires)])?
+}
+
+/// Where the message `from` sent as `request_id` went, and whether its text was `text`.
+pub fn Store.sent_as(s: Store, from: str, request_id: str, text: str) -> Option<(str, bool)> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT to_key, body, body_sha FROM messages WHERE from_key = ?1 AND request_id = ?2", [t(from), t(request_id)])?
+    if r.len() == 0 { return .None }
+    let same = if r.opt_text(0, "body") is .Some(b) { b == text } else { r.text(0, "body_sha") == body_sha(text) }
+    .Some((r.text(0, "to_key"), same))
+}
+pub fn Store.kind_of(s: Store, from: str, request_id: str) -> Option<str> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT kind FROM messages WHERE from_key = ?1 AND request_id = ?2", [t(from), t(request_id)])?
+    if r.len() == 0 { .None } else { r.opt_text(0, "kind") }
+}
+
+/// Marks the capture session told once, when it did something, saved nothing and has no mail waiting.
+pub fn Store.nudge(s: Store, id: str, key: str, at: i64) -> bool needs { Sqlite } fails { Failed } {
+    s.db.run("UPDATE capture_sessions SET nudged = ?3 WHERE id = ?1 AND nudged = 0 AND EXISTS (SELECT 1 FROM capture_tool_calls WHERE session_id = ?1) AND NOT EXISTS (SELECT 1 FROM memory_entries WHERE json_extract(entry, '$$.op.source.session') = ?2) AND NOT EXISTS (SELECT 1 FROM mailbox WHERE to_key = ?2 AND expires_at >= ?3)", [t(id), t(key), .Int(at)])? == 1
+}
+
+test "a new state file has every table, opens twice, and refuses a newer one" {
+    provide { Cli } {
+        let tmp = std.test.TempDir.with_prefix("lb")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/state.db"
+        let s = Store.open(path)?
+        s.put_session(SessionRow { key: "m/claude:a", provider: "claude", conversation: .Some("a"), seen_at: 5 })?
+        s.put_session(SessionRow { key: "m/claude:b", provider: "claude", conversation: .Some("b"), title: .Some("t") })?
+        assert (s.session("m/claude:b")?.get()?).handle == .Some("claude-2")
+        assert s.end_session("m/claude:a", 9, "exit", .None)? && s.session("m/claude:a")? is .None
+        assert s.sessions()?.len() == 1 && s.ended_since(0, [])?.len() == 1
+        s.put_message(Message { id: "i", request_id: "r", from_key: "f", to_key: "t", body: "x", meta: obj([("repo", js("q"))]), files: ["a"] })?
+        let m = s.message("i")?.get()?
+        assert text_of(m.meta, "repo") == "q" && m.files[0] == "a" && s.sent_as("f", "r", "x")? == .Some(("t", true))
+        s.db.close()
+        let again = Store.open(path)?
+        assert again.sessions()?.len() == 1 && user_version(again.db)? == 15
+        again.db.batch("PRAGMA user_version = 99")?
+        again.db.close()
+        let newer = try Store.open(path)
+        assert newer is .Err(e) && e.why.contains("newer version (v99)")
+    }
+}
+
+pub fn Store.thread_of(s: Store, from: str, request_id: str) -> Option<str> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT thread FROM messages WHERE from_key = ?1 AND request_id = ?2", [t(from), t(request_id)])?
+    if r.len() > 0 { r.opt_text(0, "thread") } else { .None }
+}
+/// The Claude conversations a hook said wait, and when.
+pub fn Store.waiting_rows(s: Store) -> Vec<(str, i64)> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT conversation, seen_at FROM sessions WHERE provider = 'claude' AND status = 'waiting' AND ended_at IS NULL AND conversation IS NOT NULL", [])?
+    [(r.text(i, "conversation"), r.int(i, "seen_at")) for i in 0..r.len()]
+}
+pub fn Store.clear_roster(s: Store) needs { Sqlite } fails { Failed } {
+    s.db.batch("DELETE FROM roster; DELETE FROM team_link; UPDATE memory_entries SET left_team = 1 WHERE left_team IS NULL;")?
+}
+/// Keeps the `team` row saying what the roster says.
+pub fn Store.sync_team_row(s: Store, old: Roster, new: Roster) needs { Sqlite } fails { Failed } {
+    if old.team_id == new.team_id && old.team_name == new.team_name && old.founder() == new.founder() { return }
+    s.db.batch("DELETE FROM team")?
+    let _ = s.db.run("INSERT INTO team VALUES (?1, ?2, ?3, ?4)", [t(new.team_id), t(new.team_name), t(new.founder()), .Int(new.created_at)])?
+}
+
+/// Mail for other computers that nobody confirmed and that was put there before `before`.
+priv fn Store.outbox_stale(s: Store, before: i64) -> Vec<(str, str)> needs { Sqlite } fails { Failed } {
+    let r = s.db.query("SELECT m.from_key, m.request_id FROM outbox o JOIN messages m ON m.id = o.message_id $MSG_RECEIPT WHERE r.state = 'queued' AND o.created_at <= ?1", [.Int(before)])?
+    [(r.text(i, "from_key"), r.text(i, "request_id")) for i in 0..r.len()]
+}
+pub fn Store.refuse_outbox(s: Store, reason: str, at: i64) needs { Sqlite } fails { Failed } {
+    s.db.tx() { for m in s.outbox_stale(std.i64.MAX)? { let _ = s.advance(m.0, m.1, "refused", .Some(reason.clone()), .None, at)? } }?
+}
+/// Mail a teammate's computer never took in a day expires.
+pub fn Store.expire_outbox(s: Store, at: i64) needs { Sqlite } fails { Failed } {
+    s.db.tx() { for m in s.outbox_stale(at - HOLD_S)? { let _ = s.advance(m.0, m.1, "expired", .Some("unreachable"), .None, at)? } }?
+}
+/// Stores `m` for a teammate's computer, signed. `net.blood` sends what waits in `outbox`.
+pub fn Store.enqueue(s: Store, me: Identity, m: Message, to: Member) -> Receipt needs { World } fails { Failed } {
+    let p: Vec<(str, std.json.Value)> = [("t", js("envelope")), ("id", js(m.id)), ("request_id", js(m.request_id)), ("kind", js(m.kind)), ("from", js(m.from_key)), ("to", js(m.to_key)),
+        ("reply_to", jo(m.reply_to)), ("thread", jo(m.thread)), ("hops", jn(m.hops)), ("body", js(m.body)), ("files", jstrs(m.files)), ("sent_at", jn(m.sent_at))]
+    if m.meta.len() > 0 { p.push(("meta", m.meta.clone())) }
+    let frame = me.signed(obj(move p))
+    s.db.tx() {
+        s.put_message(Message { sig: field(frame, "sig"), signed_at: .Some(m.sent_at), ..m.clone() })?
+        let _ = s.advance(m.from_key, m.request_id, "queued", .None, .None, m.sent_at)?
+        if m.reply_to is .Some(p) && s.message(p)? is .Some(q) && q.to_key == m.from_key { s.mark_read(p)? }
+        let _ = s.db.run("INSERT INTO outbox VALUES (?1, ?2, ?3, 0, ?4, ?4)", [t(m.id), t(to.key), t(frame.encode()), .Int(m.sent_at)])?
+    }?
+    let r = s.receipt(m.from_key, m.request_id)? ?? fail Failed { why: "receipt missing" }
+    Receipt { place: .Some(to.computer.clone()), ..r }
+}

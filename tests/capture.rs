@@ -1,8 +1,9 @@
 //! Local capture: sessions and tool calls the hooks send to the daemon, which writes them.
 
 mod common;
+use common::named;
 
-use common::{err, out, Env, EXE};
+use common::{bin_exe, err, out, Env};
 use lightbulb::capture;
 use lightbulb::os;
 use serde_json::{json, Value};
@@ -55,7 +56,7 @@ impl Env {
     fn claude_hook_env(&self, arg: &str, payload: Value, env: &[(&str, &str)]) -> Output {
         let me = os::process(std::process::id()).unwrap();
         let mut child = self
-            .base_cmd(Command::new(EXE))
+            .base_cmd(Command::new(bin_exe()))
             .args(["hook", "claude", arg])
             .envs(env.iter().copied())
             .env(
@@ -123,7 +124,7 @@ impl Env {
     }
 
     fn sessions(&self, args: &[&str]) -> Output {
-        let mut argv = vec![EXE, "sessions"];
+        let mut argv = vec![bin_exe(), "sessions"];
         argv.extend(args);
         self.detached(&argv, "")
     }
@@ -228,7 +229,7 @@ fn a_slow_capture_write_does_not_hold_the_hook() {
     let log = err(&o);
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
-        log.starts_with("lightbulb hook claude post-tool-use: capture"),
+        log.starts_with(&named("lightbulb hook claude post-tool-use: capture")),
         "{log}"
     );
     common::until(5, "the tool call is written", || {
@@ -341,7 +342,7 @@ fn test_capture_write_failure_is_silent() {
     assert!(
         err(&up)
             .lines()
-            .all(|l| l.starts_with("lightbulb hook claude post-tool-use: capture")),
+            .all(|l| l.starts_with(&named("lightbulb hook claude post-tool-use: capture"))),
         "{}",
         err(&up)
     );
@@ -359,7 +360,7 @@ fn test_capture_write_failure_is_silent() {
         let e = String::from_utf8_lossy(&o.stderr).to_string();
         assert!(
             e.lines()
-                .all(|l| l.starts_with("lightbulb hook claude post-tool-use: ")),
+                .all(|l| l.starts_with(&named("lightbulb hook claude post-tool-use: "))),
             "{what}: {e}"
         );
     };
@@ -397,7 +398,7 @@ fn test_capture_write_failure_is_silent() {
         let cwd = e.folder("proj");
         let p = e.payload(event, &cwd, json!({"tool_name": "Bash"}));
         let mut child = e
-            .base_cmd(Command::new(EXE))
+            .base_cmd(Command::new(bin_exe()))
             .args(["hook", "claude", arg])
             .env("LIGHTBULB_CONNECT_HOME", &long)
             .env(

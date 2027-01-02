@@ -1,9 +1,12 @@
 //! The daemon as a Windows process: what ends it, what must not, and what nobody sees.
 #![cfg(windows)]
 
+#[path = "common/name.rs"]
+mod name;
 use lightbulb::os::ipc::connect_blocking;
 use lightbulb::os::proc::{exists, lock_holder};
 use lightbulb::{daemon, paths};
+use name::named;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -28,7 +31,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-const EXE: &str = env!("CARGO_BIN_EXE_lightbulb");
+/// The program under test: `$LIGHTBULB_TEST_BIN`, else the one cargo built.
+fn bin_exe() -> &'static str {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var("LIGHTBULB_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_lightbulb").into())
+    })
+}
 const WAIT: Duration = Duration::from_secs(20);
 
 fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -67,7 +77,7 @@ fn starts_a_daemon() {
     };
     // Until it is told to: by then it is in its job.
     std::io::stdin().read_line(&mut String::new()).unwrap();
-    daemon::ensure_running_at(Path::new(EXE), &dir, WAIT).unwrap();
+    daemon::ensure_running_at(Path::new(bin_exe()), &dir, WAIT).unwrap();
     println!("\nstarted");
     if std::env::var_os("LB_STAY").is_some() {
         std::thread::sleep(Duration::from_secs(60));
@@ -211,7 +221,7 @@ fn with_windows() -> HashSet<u32> {
 #[test]
 fn a_daemon_opens_no_window() {
     let dir = tempfile::tempdir().unwrap();
-    daemon::ensure_running_at(Path::new(EXE), dir.path(), WAIT).unwrap();
+    daemon::ensure_running_at(Path::new(bin_exe()), dir.path(), WAIT).unwrap();
     let pid = lock_holder(dir.path()).unwrap();
     let until = Instant::now() + Duration::from_secs(2);
     let mut seen = false;
@@ -227,7 +237,7 @@ fn a_daemon_opens_no_window() {
 
 /// `lightbulb daemon` on this console, as a person runs it, answering.
 fn in_this_console(dir: &Path) -> Child {
-    let child = Command::new(EXE)
+    let child = Command::new(bin_exe())
         .arg("daemon")
         .env(paths::HOME_ENV, dir)
         .env("LIGHTBULB_CONNECT_DEBUG_NO_DEFAULT_RELAYS", "1")
@@ -272,7 +282,7 @@ fn a_caller_ended_halfway_leaves_no_waiting_daemon() {
     // Another process holds the lock, and answers nobody.
     let lock = std::fs::File::create(state.path().join("daemon.lock")).unwrap();
     lock.lock().unwrap();
-    let mut caller = Command::new(EXE)
+    let mut caller = Command::new(bin_exe())
         .arg("who")
         .env(paths::HOME_ENV, state.path())
         .stdout(Stdio::null())
@@ -297,13 +307,13 @@ fn a_caller_ended_halfway_leaves_no_waiting_daemon() {
 fn a_directly_started_daemon_in_the_default_folder_is_the_installed_one() {
     let home = tempfile::tempdir().unwrap();
     let state = home.path().join(".lightbulb").join("connect");
-    let program = lightbulb::cli::canonical(home.path());
+    let program = name::canonical(home.path());
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-    std::fs::copy(EXE, &program).unwrap();
+    std::fs::copy(bin_exe(), &program).unwrap();
     // Only an installed daemon clears what an update left; with no setup before it, that is all
     // it does.
-    let left = program.with_file_name("lightbulb.exe.old-1");
-    std::fs::copy(EXE, &left).unwrap();
+    let left = program.with_file_name(named("lightbulb.exe.old-1"));
+    std::fs::copy(bin_exe(), &left).unwrap();
     let o = Command::new(&program)
         .arg("who")
         .env_remove(paths::HOME_ENV)
@@ -321,7 +331,7 @@ fn waiter(dir: &Path) -> (Child, PathBuf, std::fs::File) {
     let lock = std::fs::File::create(dir.join("daemon.lock")).unwrap();
     lock.lock().unwrap();
     let program = dir.join("lightbulb.exe");
-    std::fs::copy(EXE, &program).unwrap();
+    std::fs::copy(bin_exe(), &program).unwrap();
     let mut child = Command::new(&program)
         .arg("daemon")
         .env(paths::HOME_ENV, dir)
@@ -354,7 +364,7 @@ fn a_daemon_that_waited_hands_over_to_the_program_that_replaced_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut child, program, lock) = waiter(dir.path());
     let new = dir.path().join("new.tmp");
-    std::fs::copy(EXE, &new).unwrap();
+    std::fs::copy(bin_exe(), &new).unwrap();
     lightbulb::os::proc::replace_exe(&[(new, program)]).unwrap();
     drop(lock);
     until("the new one answers", || ask(dir.path(), "ping").is_some());

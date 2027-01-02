@@ -1,0 +1,6 @@
+/// What a Rust debug build does that a release does not: it takes the tests' settings
+/// (`LIGHTBULB_CONNECT_DEBUG_*`), keeps its key in a file and works a code's key out fast.
+/// `release.sh` makes the other kind. A test build says so at `--version`, which is how the build scripts tell.
+namespace bloodline
+
+pub const DEBUG: bool = true

@@ -1,0 +1,229 @@
+/// Which agent ran this program: the walk up past shells. Port of `src/agents/caller.rs`.
+namespace bloodline
+
+const WINDOWS: bool = std.os.target() is .Windows
+
+priv fn is_shell(path: str, windows: bool) -> bool {
+    let name = if windows { win_names(path).0 } else { file_name(path) }
+    match name {
+        // Windows' own shells, and the programs that only hold a console for one.
+        "cmd" | "powershell" | "pwsh" | "conhost" | "openconsole" | "winpty" => windows,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "env" => true,
+        _ => false,
+    }
+}
+
+priv fn starts_with_any(name: str, all: [str]) -> bool {
+    for s in all {
+        if name.starts_with(s) { return true }
+    }
+    false
+}
+
+/// `name` is `prefix` and then a version number.
+priv fn versioned(name: str, prefix: str) -> bool {
+    if !name.starts_with(prefix) || name.len() == prefix.len() { return false }
+    let c = name.byte(prefix.len())
+    c >= '0' && c <= '9'
+}
+
+/// The agent an executable is, by file name or install path; "" for none.
+pub fn classify(path: str) -> str { classify_as(path, WINDOWS) }
+priv fn classify_as(path: str, windows: bool) -> str {
+    if !windows { return agent_named(file_name(path), path) }
+    let (name, full) = win_names(path)
+    // Grok also installs itself under these two names; elsewhere `agent.exe` is anyone's.
+    if (name == "agent" || name == "gork") && full.contains("/.grok/bin/") { return "grok" }
+    agent_named(name, full)
+}
+/// Whether a Windows program carries over what Linux (WSL) starts: who asked is on that side, where
+/// nothing here can see whether it was an agent.
+priv fn is_wsl(path: str) -> bool {
+    let (name, full) = win_names(path)
+    name == "wsl" || name == "wslg" || name == "wslhost" || name == "wslrelay" || full.ends_with("/system32/bash.exe")
+}
+/// The agent of a file name and the path it is in.
+priv fn agent_named(name: str, path: str) -> str {
+    match name {
+        "claude" | "claude.exe" => return "claude",
+        "codex" => return "codex",
+        "cursor-agent" => return "cursor",
+        "grok" | "grok-native" | "grok-thin" => return "grok",
+        "spark-agent" => return "spark",
+        "opencode" | "opencode.exe" | "opencode2" | "opencode-pty" => return "opencode",
+        _ => {}
+    }
+    if name == "node" && (path.contains("/cursor-agent/") || path.contains("/cursor-cli/")) { return "cursor" }
+    if name == "node" && path.contains("/claude-agent-sdk/") { return "claude" }
+    if path.contains("/claude/versions/") { return "claude" }
+    if path.contains("/app-server-daemon/") { return "codex" }
+    let codex = ["codex-x86_64", "codex-aarch64", "codex-command-r", "codex-app-serve", "codex-exec-serv", "codex-code-mode"]
+    if starts_with_any(name, codex) { return "codex" }
+    let grok = ["grok-macos-", "grok-linux-", "grok-windows-"]
+    if starts_with_any(name, grok) || versioned(name, "grok-") || versioned(name, "agent-host-") { return "grok" }
+    ""
+}
+
+/// Why no agent was found: the program above is not one, or a process could not be read.
+pub enum CallerError { NotThatAgent, Lookup(str) }
+
+/// A step of the walk up: the process, and whether it is an agent.
+pub struct Step { p: Process, agent: bool }
+
+/// `LIGHTBULB_CONNECT_HOOK_CALLER`, a debug build's stand-in for the agent: `pid:birth`.
+pub fn pinned_caller(v: Vars) -> Option<Result<Process, CallerError>> needs { std.sys.Fs, Os, Win } {
+    let .Some(s) = v.get("LIGHTBULB_CONNECT_HOOK_CALLER") else { return .None }
+    let bad: Option<Result<Process, CallerError>> = .Some(.Err(.NotThatAgent))
+    let .Some(p) = split_once(s, ":") else { return bad }
+    let pid = std.text.parse_u64(p.0) ?? 0
+    let birth = std.text.parse_u64(p.1) ?? 0
+    if pid == 0 { return bad }
+    .Some(.Ok(Process { pid: pid.to_u32(), birth_micros: birth, executable: "" }))
+}
+
+/// `pid` and what is above it, up to the first program, or all the way when `all`.
+pub fn ancestors_from(v: Vars, pid: u32) -> Vec<Result<Step, CallerError>> needs { std.sys.Fs, Os, Win } {
+    let pinned = pinned_caller(v)
+    let out: Vec<Result<Step, CallerError>> = []
+    let at = try process(pid)
+    loop {
+        match move at {
+            .Err(e) => {
+                out.push(.Err(.Lookup(e.why)))
+                break
+            }
+            .Ok(p) => {
+                if WINDOWS && is_wsl(p.executable) {
+                    out.push(.Err(.Lookup("started from Linux (WSL)")))
+                    break
+                }
+                let agent = classify(p.executable) != "" || (if pinned is .Some(q) && q is .Ok(a) {
+                    a.pid == p.pid && a.birth_micros == p.birth_micros
+                } else { false })
+                let last = p.pid <= 1
+                at = if last { .Err(Failed { why: "" }) } else { try parent(p) }
+                out.push(.Ok(Step { p: move p, agent }))
+                if last { break }
+            }
+        }
+    }
+    out
+}
+
+/// The first program above this one that is not a shell.
+pub fn first_program(v: Vars) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
+    let first = true
+    for s in ancestors_from(v, my_pid()) {
+        if first { first = false; continue }
+        match s {
+            .Err(e) => fail e.clone(),
+            .Ok(x) => if !is_shell(x.p.executable, WINDOWS) { return x.p.clone() },
+        }
+    }
+    fail CallerError.NotThatAgent
+}
+
+/// The `agent` that ran this program.
+pub fn identify(v: Vars, agent: str) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
+    let p = first_program(v)?
+    if classify(p.executable) != agent { fail CallerError.NotThatAgent }
+    p
+}
+pub fn identify_any(v: Vars) -> Process needs { std.sys.Fs, Os, Win } fails { CallerError } {
+    let p = first_program(v)?
+    if classify(p.executable) == "" { fail CallerError.NotThatAgent }
+    p
+}
+
+/// Whether nothing above this program is an agent before a program that is no shell.
+pub fn walked_to_a_person(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
+    let first = true
+    for s in ancestors_from(v, my_pid()) {
+        if first { first = false; continue }
+        let .Ok(x) = s else { return false }
+        if x.agent || x.p.pid <= 1 { return false }
+        if !is_shell(x.p.executable, WINDOWS) { return true }
+    }
+    false
+}
+
+/// Set in an agent's environment, the name it goes by: what `--as` says, for every command.
+pub const NAME_VAR: str = "BLOODLINE_AS"
+/// What agents that `classify` does not know set in the shells they run.
+const MARKS: [str; 5] = ["AI_AGENT", "GEMINI_CLI", "GOOSE_TERMINAL", "KILO", "AMP_CURRENT_THREAD_ID"]
+/// Whether a variable is about who runs this command, not about the service it may start.
+pub fn is_mark(k: str) -> bool { k == NAME_VAR || MARKS.any({ m => m == k }) }
+
+/// Whether an agent runs this command, as far as it says so itself: it gave a name, its shell is marked, or nobody
+/// sees what is printed (both outputs go to a program). `unseen` when that last one is fine: Spark's app runs it.
+/// An agent that hides on purpose is not stopped here.
+pub fn agent_here(v: Vars, unseen: bool, seen: bool) -> bool {
+    if v.named != "" { return true }
+    for k in MARKS {
+        // The agents `classify` knows are found by their process: their mark is also left on what they opened for the person.
+        if v.some(k) is .Some(x) && !starts_with_any(x.lower(), ["claude", "codex", "cursor", "grok", "opencode"]) { return true }
+    }
+    !unseen && !seen
+}
+
+/// Whether Cursor ran this program: it also runs the hooks set up for Claude.
+pub fn fired_by_cursor(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
+    let exe = match pinned_caller(v) {
+        .Some(r) => if r is .Ok(p) { (try process(p.pid)).ok().map_or("", { move q => q.executable }) } else { "" },
+        .None => (try first_program(v)).ok().map_or("", { move q => q.executable }),
+    }
+    is_cursor(exe, WINDOWS)
+}
+/// Cursor's CLI, or the editor and its helpers.
+priv fn is_cursor(exe: str, windows: bool) -> bool {
+    classify_as(exe, windows) == "cursor" || (if windows { win_names(exe).0 == "cursor" } else { exe.contains("/Cursor.app/") })
+}
+
+test "agents are told apart by name and path" {
+    assert classify("/opt/homebrew/bin/claude") == "claude"
+    assert classify("/Users/u/.local/share/claude/versions/2.1.307") == "claude"
+    assert classify("/usr/local/bin/codex") == "codex"
+    assert classify("/Users/u/.codex/app-server-daemon/bin/codex-app-server") == "codex"
+    assert classify("/Users/u/.local/share/cursor-agent/versions/2026.10.1/node") == "cursor"
+    assert classify("/usr/local/bin/node") == ""
+    assert classify("/Users/u/.grok/bin/grok-native") == "grok"
+    assert classify("/x/grok-0.2.1") == "grok"
+    assert classify("/x/grok-build") == ""
+    assert classify("/opt/homebrew/lib/node_modules/opencode-ai/bin/opencode.exe") == "opencode"
+    assert classify("/Applications/Spark.app/Contents/Helpers/spark-agent") == "spark"
+    assert classify("/x/@anthropic-ai/claude-agent-sdk/vendor/node") == "claude"
+    assert classify("/Applications/Spark.app/Contents/MacOS/Spark") == ""
+    assert classify("/bin/zsh") == ""
+}
+
+test "an agent nobody knows is told from the person" {
+    let v = test_vars("/x")
+    assert !agent_here(v, false, true) && agent_here(v, false, false) && !agent_here(v, true, false)
+    v.all.insert("AI_AGENT", "claude-code_2-1_agent")
+    assert !agent_here(v, false, true)
+    v.all.insert("AI_AGENT", "muse")
+    assert agent_here(v, false, true) && agent_here(v, true, true)
+    let n = Vars { named: "muse", ..test_vars("/x") }
+    assert agent_here(n, true, true)
+}
+
+test "Windows' agents, shells and WSL are told apart" {
+    for x in [("C:\\Users\\a\\.local\\bin\\claude.exe", "claude"), ("C:\\Users\\a\\.local\\bin\\CLAUDE.EXE", "claude"), ("C:\\x\\claude.exe.old.1", "claude"),
+        ("C:\\x\\codex-aarch64-pc-windows-msvc.exe", "codex"), ("C:\\x\\codex-command-runner.exe", "codex"), ("C:\\x\\codex-notes.exe", ""),
+        ("C:\\Users\\a\\scoop\\apps\\cursor-cli\\2026.12.15-99da7c2\\node.exe", "cursor"), ("C:\\Users\\a\\AppData\\Local\\cursor-agent\\versions\\1\\node.exe", "cursor"),
+        ("C:\\x\\grok-1.0.116-windows-x86_64.exe", "grok"), ("C:\\Users\\a\\.grok\\bin\\grok-thin.exe", "grok"), ("C:\\Users\\a\\.grok\\bin\\agent.exe", "grok"),
+        ("C:\\Users\\a\\.grok\\bin\\gork.exe", "grok"), ("C:\\x\\agent.exe", ""), ("C:\\x\\opencode.exe", "opencode"), ("C:\\x\\opencode2.exe", "opencode"),
+        ("C:\\Program Files\\Spark\\resources\\spark-agent.exe", "spark"), ("C:\\x\\node_modules\\@anthropic-ai\\claude-agent-sdk\\node.exe", "claude"),
+        ("C:\\Program Files\\nodejs\\node.exe", ""), ("C:\\Windows\\explorer.exe", ""), ("C:\\Users\\a\\AppData\\Local\\Programs\\cursor\\Cursor.exe", ""), ("", "")] {
+        assert classify_as(x.0, true) == x.1
+    }
+    assert classify_as("/x/CLAUDE.EXE", false) == "" && classify_as("/x/.grok/bin/agent", false) == ""
+    for n in ["cmd", "powershell", "pwsh", "conhost", "openconsole", "winpty", "sh", "bash", "zsh", "dash", "env"] {
+        assert is_shell("C:\\x y\\$n.exe", true) && is_shell("C:\\x y\\${n.upper()}.EXE", true)
+    }
+    for f in ["WindowsTerminal.exe", "Code.exe", ""] { assert !is_shell(f, true) }
+    assert !is_shell("/bin/cmd", false) && !is_shell("/bin/BASH", false)
+    assert is_cursor("C:\\Users\\a\\AppData\\Local\\Programs\\Cursor\\Cursor.exe", true) && !is_cursor("C:\\x\\WindowsTerminal.exe", true)
+    for f in ["C:\\Program Files\\WSL\\wsl.exe", "C:\\Program Files\\WSL\\wslg.exe", "C:\\Windows\\System32\\wslhost.exe", "C:\\WINDOWS\\system32\\bash.exe"] { assert is_wsl(f) }
+    assert !is_wsl("C:\\Program Files\\Git\\usr\\bin\\bash.exe")
+}

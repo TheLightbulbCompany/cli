@@ -1,0 +1,614 @@
+/// Connections between this computer and its teammates' (`wire.blood`): who is let in, what is
+/// sent when, and what a frame that comes in does. Port of `src/net/mod.rs`.
+namespace bloodline
+
+/// Frames one connection may have waiting. A full queue ends it: the peer dials and syncs again.
+const SEND_QUEUE: u64 = 256
+const CROSSING_NS: u64 = 10_000_000_000
+const GRACE_MS: u64 = 3_000
+const MAX_PENDING: u64 = 10_000
+/// Connections that are no member's.
+const MAX_STRANGERS: u64 = 64
+
+/// What a connection is closed with.
+pub const NOT_A_MEMBER: u32 = 1
+pub const SUPERSEDED: u32 = 2
+
+/// A member's connection, as the rest of the service sees it.
+pub linear struct LinkRow {
+    id: u64
+    key: str
+    dialer: str
+    since: u64
+    conn: i64
+    out: std.sync.Sink<str>
+    /// None before its `hello`, or one of another protocol.
+    heads: Option<Vec<str>>
+    memory: bool
+    heads_sent: Option<str>
+    /// How far it has read each author's memory, as it said or as we sent it.
+    held: std.json.Value
+}
+
+pub struct Try { key: str, dialing: bool, at: u64, tried: str, failed: bool }
+
+pub struct Net {
+    links: std.sync.Mutex<Vec<LinkRow>>
+    tries: std.sync.Mutex<Vec<Try>>
+    /// Wakes `net_loop`.
+    poke: std.sync.Channel<bool>
+    presence: std.sync.Channel<bool>
+    changed: std.sync.Atomic<bool>
+    all_due: std.sync.Atomic<bool>
+    ids: std.sync.Atomic<u64>
+    strangers: std.sync.Atomic<u64>
+    /// Removed members who are being told so now.
+    parting: std.sync.Mutex<Vec<str>>
+    seq: std.sync.Atomic<u64>
+    built: std.sync.Mutex<Option<str>>
+    asks: std.sync.Mutex<Asks>
+    /// The endpoint teammates call, and the relays it has.
+    ep: std.sync.Atomic<i64>
+    relays: std.sync.Mutex<Vec<str>>
+}
+
+pub fn new_net() -> Net {
+    Net {
+        links: std.sync.Mutex.new([]), tries: std.sync.Mutex.new([]), poke: std.sync.Channel.new(1), presence: std.sync.Channel.new(1), changed: std.sync.Atomic.new(false),
+        all_due: std.sync.Atomic.new(false), ids: std.sync.Atomic.new(1), strangers: std.sync.Atomic.new(0), seq: std.sync.Atomic.new(0), built: std.sync.Mutex.new(.None),
+        asks: std.sync.Mutex.new(.{}), ep: std.sync.Atomic.new(0), relays: std.sync.Mutex.new([]), parting: std.sync.Mutex.new([]),
+    }
+}
+priv fn drop_row(move r: LinkRow) {
+    let LinkRow { out, .. } = move r
+    out.release()
+}
+pub fn close_net(move n: Net) {
+    let Net { links, tries, poke, presence, built, asks, relays, parting, .. } = move n
+    let _ = parting.into_inner()
+    let _ = relays.into_inner()
+    let _ = tries.into_inner()
+    let _ = built.into_inner()
+    let _ = asks.into_inner()
+    let rows = links.into_inner()
+    for r in move rows { drop_row(move r) }
+    poke.release()
+    presence.release()
+}
+
+pub fn poke(d: Daemon) { let _ = d.net.poke.try_send(true) }
+pub fn poke_presence(d: Daemon) { let _ = d.net.presence.try_send(true) }
+
+/// Ends every connection and loop; the service is stopping.
+pub fn cut_links(d: Daemon) needs { World } {
+    d.net.poke.close()
+    d.net.presence.close()
+    for ep in code_endpoints(d) { Iroh.stop(ep) }
+    Iroh.stop(d.net.ep.load(.Acquire))
+}
+
+priv fn put_out(r: LinkRow, f: str) -> bool needs { World } {
+    match r.out.try_send(f.clone()) {
+        .Ok(_) => true,
+        .Err(.Closed(_)) => false,
+        .Err(_) => {
+            log("net: ${short_name(r.key)}: send queue full: closing")
+            hang_up(r.conn)
+            false
+        }
+    }
+}
+pub fn short_name(key: str) -> str { if key.len() > 12 { key[0..12].clone() } else { key.clone() } }
+
+/// Queues a frame for member `key`; false when it is not connected.
+pub fn send_to(d: Daemon, key: str, f: str) -> bool needs { World } {
+    d.net.links.with { mut v =>
+        for r in v { if r.key == key { return put_out(r, f) } }
+        false
+    }
+}
+/// The members connected now. Kept in `State.peers` too.
+priv fn sync_online(d: Daemon, mut s: State) {
+    s.peers.online = d.net.links.with { mut v => [r.key.clone() for r in v if r.heads is .Some(_)] }
+}
+/// How many of the members connected now are reached without a relay.
+pub fn direct_count(d: Daemon) -> i64 needs { World } {
+    let n: i64 = 0
+    for c in d.net.links.with({ mut v => [r.conn for r in v if r.heads is .Some(_)] }) { n += Iroh.direct(c).to_i64() }
+    n
+}
+/// Member `key`'s connection, for a stream of a file's own.
+pub fn link_of(d: Daemon, key: str) -> Option<i64> {
+    d.net.links.with { mut v => if v.find_index({ r => r.key == key && r.heads is .Some(_) }) is .Some(i) { .Some(v[i].conn) } else { .None } }
+}
+
+/// Takes `new` as its member's connection; false when the one held wins. Of two that crossed, the
+/// one the lower key dialed stays; else the newer.
+priv fn adopt(d: Daemon, move new: LinkRow) -> bool needs { World } {
+    let me = d.identity.key
+    d.net.links.with { mut v =>
+        if v.find_index({ r => r.key == new.key }) is .Some(i) {
+            let lower = if new.key < me { new.key.clone() } else { me.clone() }
+            if v[i].dialer == lower && new.dialer != lower && new.since - v[i].since < CROSSING_NS {
+                drop_row(move new)
+                return false
+            }
+            Iroh.close(v[i].conn, SUPERSEDED, "superseded")
+            if v.try_remove(i) is .Some(old) { drop_row(move old) }
+        }
+        v.push(move new)
+        true
+    }
+}
+
+pub fn hello_frame(d: Daemon, s: State) -> str needs { World } {
+    let p: Vec<(str, std.json.Value)> = [("protocol", jn(protocol(d))), ("heads", jstrs(s.roster.heads))]
+    let a = own_addrs(d)
+    if a.len() > 0 { p.push(("addrs", jstrs(a))) }
+    if s.config.memory_sync { p.push(("memory", jb(true))) }
+    frame("hello", move p).encode()
+}
+pub fn protocol(d: Daemon) -> i64 { knob(d, "LIGHTBULB_CONNECT_DEBUG_PROTOCOL") ?? PROTOCOL }
+/// A number a test sets.
+pub fn knob(d: Daemon, k: str) -> Option<i64> {
+    let n = parse_n(d.v.some(k) ?? "") ?? return .None
+    .Some(n.to_i64())
+}
+
+/// A connection that came in: who it is and what it is for decides what is served.
+pub fn incoming(d: Daemon, conn: i64) needs { World } {
+    let .Some(c) = peer_of(conn) else { return }
+    if c.what == FOR_MEMBER {
+        member_link(d, conn, c.key, false)
+        return
+    }
+    if d.net.strangers.fetch_add(1, .AcqRel) < MAX_STRANGERS {
+        if c.what == FOR_JOIN { serve_join(d, conn, c.key) } else { serve_code(d, conn, c.ep) }
+    }
+    hang_up(conn)
+    let _ = d.net.strangers.fetch_sub(1, .AcqRel)
+}
+
+pub fn dial_member(d: Daemon, key: str) needs { World } {
+    let got = try reach(d, key, addrs_of(d, key), "", FOR_MEMBER, 0)
+    let new = d.net.tries.with { mut v =>
+        for i in 0..v.len() {
+            if v[i].key == key {
+                let was = v[i].failed
+                v[i].dialing = false
+                v[i].failed = got.is_err()
+                return !was
+            }
+        }
+        true
+    }
+    match got {
+        .Err(_) => if new && !d.is_stopping() { log("net: dial ${short_name(key)}: failed") },
+        .Ok(conn) => member_link(d, conn, key, true),
+    }
+}
+
+/// One member connection, from the gate to its end.
+priv fn member_link(d: Daemon, conn: i64, key: str, dialed: bool) needs { World } {
+    let me = d.identity.key
+    let id = d.net.ids.fetch_add(1, .Relaxed)
+    let out: std.sync.Channel<str> = std.sync.Channel.new(SEND_QUEUE)
+    defer out.release()
+    // The gate and the adoption are one step: a removal between them would find nothing to close.
+    let refused: u32 = d.state.with { mut s =>
+        if key == me || !s.roster.has(key) { return NOT_A_MEMBER }
+        if knob(d, "LIGHTBULB_CONNECT_DEBUG_GATE_PAUSE_MS") is .Some(ms) { sleep_ms(ms.to_u64()) }
+        let row = LinkRow { id, key: key.clone(), dialer: if dialed { me.clone() } else { key.clone() }, since: std.sync.wait_clock_ns(), conn, out: out.sink(), heads: .None, memory: false, heads_sent: .None, held: jnull() }
+        if !adopt(d, move row) { return SUPERSEDED }
+        sync_online(d, mut s)
+        let _ = out.try_send(hello_frame(d, s))
+        0u32
+    }
+    if refused != 0 {
+        if refused == NOT_A_MEMBER {
+            log("net: refused ${short_name(key)} (not a member)")
+            if !dialed && d.net.begin_parting(key) {
+                let _ = try tell_removed(d, conn, key)
+                d.net.end_parting(key)
+            }
+        }
+        Iroh.close(conn, refused, if refused == SUPERSEDED { "superseded" } else { "not a member" })
+        return
+    }
+    let opened = try stream_of(conn, dialed, false, 0)
+    if move opened is .Ok(fd) {
+        log("net: connected ${short_name(key)}")
+        scope {
+            let w = fork { writer(fd, out) }
+            let f = fork { serve_files(d, conn, key) }
+            reader(d, fd, key, id)
+            if Iroh.gone(conn, 1) == SUPERSEDED.to_i64() { emit(d, obj([("event", js("superseded")), ("by_peer", js(short_name(key)))])) }
+            out.close()
+            hang_up(conn)
+            w.join_ok()
+            f.join_ok()
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    d.state.with { mut s =>
+        let mine: Option<LinkRow> = d.net.links.with { mut v => if v.find_index({ r => r.id == id }) is .Some(i) { v.try_remove(i) } else { .None } }
+        if move mine is .Some(r) { drop_row(move r) }
+        sync_online(d, mut s)
+        let at = now()
+        for i in 0..s.latest.len() { if s.latest[i].member == key { s.latest[i].seen_at = at } }
+        let _ = try s.store.db.run("UPDATE peers_sessions SET seen_at = ?2 WHERE member = ?1", [t(key), .Int(at)])
+    }
+    hang_up(conn)
+    log("net: disconnected ${short_name(key)}")
+}
+
+/// Whether `key` may be told now that it was removed: that holds a task for up to 5 s, so one connection of a key
+/// at a time gets it. The others are only closed.
+priv fn Net.begin_parting(n: Net, key: str) -> bool {
+    n.parting.with { mut v =>
+        if v.contains(key) { return false }
+        v.push(key.clone())
+        true
+    }
+}
+priv fn Net.end_parting(n: Net, key: str) { n.parting.with { mut v => v.retain { k => k != key } } }
+
+/// Answers a removed member's `hello` with the entries it lacks, its removal among them, and gives it 3 s to go.
+priv fn tell_removed(d: Daemon, conn: i64, key: str) needs { World } fails { Failed } {
+    let r = d.state.with { mut s => s.roster.clone() }
+    if removal(r, key) is .None { return }
+    let fd = stream_of(conn, false, false, 1_000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = rx_of(fd)?
+    let got = try rx.next(fd, .Some(1_000_000_000))
+    rx.close()
+    let f = frame_of(got?) ?? return
+    if text_of(f, "t") != "hello" { return }
+    for p in removal_pages(r, key, [h.as_str() ?? "" for h in list_of(f, "heads")]) { send_frame(fd, p)? }
+    let _ = Iroh.gone(conn, GRACE_MS)
+}
+/// Gives a member that was just told of its removal the time to read it.
+pub fn part(conn: i64) needs { World } {
+    let _ = Iroh.gone(conn, GRACE_MS + 1_000)
+    Iroh.close(conn, NOT_A_MEMBER, "not a member")
+}
+
+/// Writes what is queued.
+priv fn writer(fd: std.os.Fd, out: std.sync.Channel<str>) needs { World } {
+    loop {
+        let f = out.recv() catch { _ => break }
+        // The reader hears of the end too.
+        if (try send_frame(fd, f)).is_err() { break }
+    }
+}
+
+/// What a connection has sent of a roster it is not done sending.
+struct Incoming { page: Vec<Entry> = [], pending: Vec<Entry> = [], tried: Vec<str> = [], presence_stored: bool = false }
+
+/// Serves what comes until the connection ends.
+priv fn reader(d: Daemon, fd: std.os.Fd, key: str, id: u64) needs { World } {
+    let inc = Incoming {}
+    let stale = false
+    let rx = rx_of(fd) catch { Failed { .. } => return }
+    try {
+        loop {
+            let f = frame_of(rx.next(fd, .None)?) ?? fail Failed { why: "a frame that is none" }
+            // After a `hello` of another protocol nothing more is served.
+            if !stale { stale = !on_frame(d, key, id, f, mut inc) }
+        }
+    } catch { Failed { why } => if why != HUNG_UP { log("net: ${short_name(key)}: $why") } }
+    rx.close()
+}
+
+/// Runs `f` on the row of connection `id`; whether it is still there.
+priv fn row_index(v: Vec<LinkRow>, id: u64) -> Option<u64> { v.find_index({ r => r.id == id }) }
+priv fn speaks(d: Daemon, id: u64) -> bool {
+    d.net.links.with { mut v => if row_index(v, id) is .Some(i) { v[i].heads is .Some(_) } else { false } }
+}
+pub fn speaks_memory(d: Daemon, id: u64) -> bool {
+    d.net.links.with { mut v => if row_index(v, id) is .Some(i) { v[i].memory && v[i].heads is .Some(_) } else { false } }
+}
+
+/// Handles one frame of `key`'s; false once it speaks another protocol.
+priv fn on_frame(d: Daemon, key: str, id: u64, f: std.json.Value, mut inc: Incoming) -> bool needs { World } {
+    let kind = text_of(f, "t")
+    let (m, heads) = d.state.with { mut s => (s.roster.member(key), s.roster.heads.clone()) }
+    // The next refresh closes it.
+    let .Some(peer) = m else { return true }
+    let why = drop_why(f, peer)
+    if why != "" {
+        count_dropped(d, kind)
+        log("net: dropped a $kind frame from ${peer.short} ($why)")
+        return true
+    }
+    try {
+        match kind {
+            "hello" => { if !on_hello(d, key, id, peer, f)? { return false } }
+            "roster" => {
+                for e in list_of(f, "entries") { inc.page.push(entry_of(e) ?? fail Failed { why: "a roster entry that is none" }) }
+                if !is_true(f, "more") || inc.page.len() >= MAX_PENDING {
+                    let new = inc.page.len() > 0
+                    inc.pending.append_cloned(inc.page)
+                    inc.page.clear()
+                    if new { inc.tried = [] }
+                }
+            }
+            "presence" => if speaks(d, id) {
+                put_presence(d, peer, f, !inc.presence_stored)?
+                inc.presence_stored = true
+            },
+            "envelope" => if speaks(d, id) { on_envelope(d, peer, f)? },
+            "ack" | "receipt" => if kind == "ack" && d.v.some("LIGHTBULB_CONNECT_DEBUG_DROP_ACKS") is .Some(_) { log("net: dropped an ack from ${peer.short} (debug)") } else { on_answer(d, peer, f)? },
+            "memory_heads" => if speaks_memory(d, id) {
+                d.net.links.with { mut v => if row_index(v, id) is .Some(i) { v[i].held = get(f, "heads") } }
+                on_memory_heads(d, key, get(f, "heads"))?
+            },
+            "memory" => if speaks_memory(d, id) { on_memory(d, peer, list_of(f, "entries"))? },
+            _ => {}
+        }
+        // Waiting entries are tried after each sync and when the roster changed: another connection may have brought their parents.
+        if inc.pending.len() > 0 && (inc.tried.is_empty() || inc.tried != heads) { inc.tried = apply_entries(d, mut inc.pending, peer.short)? }
+    } catch { Failed { why } => log("net: a $kind from ${peer.short}: $why") }
+    true
+}
+
+pub fn count_dropped(d: Daemon, kind: str) {
+    d.state.with { mut s => s.peers.dropped = with(s.peers.dropped, kind, jn((int_of(s.peers.dropped, kind) ?? 0) + 1)) }
+}
+
+priv fn on_hello(d: Daemon, key: str, id: u64, peer: Member, f: std.json.Value) -> bool needs { World } fails { Failed } {
+    let theirs = int_of(f, "protocol") ?? 0
+    let heads = [h.as_str() ?? "" for h in list_of(f, "heads")]
+    learn(d, key, [a.as_str() ?? "" for a in list_of(f, "addrs")])
+    if theirs != protocol(d) {
+        log("net: ${peer.short} speaks protocol $theirs")
+        d.state.with { mut s =>
+            s.peers.outdated.retain { x => x.0 != key }
+            s.peers.outdated.push((key.clone(), theirs))
+        }
+        return false
+    }
+    let memory = is_true(f, "memory")
+    let sync = d.state.with { mut s =>
+        s.peers.outdated.retain { x => x.0 != key }
+        let pages = roster_pages(delta(s.roster, heads))
+        d.net.links.with { mut v =>
+            if row_index(v, id) is .Some(i) {
+                for p in pages { let _ = put_out(v[i], p) }
+                v[i].heads = .Some(heads.clone())
+                v[i].memory = memory
+            }
+        }
+        sync_online(d, mut s)
+        memory && s.config.memory_sync
+    }
+    // Before the presence, so a peer that does not sync memory is shown to get none.
+    if sync { send_memory_heads(d, key)? }
+    let _ = send_to(d, key, presence_now(d)?)
+    d.net.all_due.store(true, .Release)
+    poke(d)
+    true
+}
+
+/// Queues member `key`'s `memory_heads` unless they are the last sent there, so two sides never answer each other forever.
+pub fn send_memory_heads(d: Daemon, key: str) needs { World } fails { Failed } {
+    let ours = d.state.with { mut s => memory_heads_json(s.store)? }.encode()
+    d.net.links.with { mut v =>
+        for i in 0..v.len() {
+            if v[i].key == key && v[i].memory && v[i].heads is .Some(_) && v[i].heads_sent != .Some(ours.clone()) {
+                v[i].heads_sent = .Some(ours.clone())
+                log("net: sent memory heads to ${short_name(key)}")
+                let _ = put_out(v[i], "{\"heads\":$ours,\"t\":\"memory_heads\"}")
+            }
+        }
+    }
+}
+/// The members that sync memory with us now.
+pub fn memory_members(d: Daemon) -> Vec<str> { d.net.links.with { mut v => [r.key.clone() for r in v if r.memory && r.heads is .Some(_)] } }
+
+/// Stores the entries whose parents are known, in one commit; the roster's heads after.
+pub fn apply_entries(d: Daemon, mut pending: Vec<Entry>, from: str) -> Vec<str> needs { World } fails { Failed } {
+    d.state.with { mut s =>
+        let (stored, left) = accept_ready(s.store, s.roster, pending, from)?
+        if left.len() > MAX_PENDING {
+            log("net: dropped ${left.len() - MAX_PENDING} waiting entries from $from")
+            left.truncate(MAX_PENDING)
+        }
+        pending = left
+        if stored.len() > 0 { install_roster(d, mut s, replay(s.store.entries()?))? }
+        s.roster.heads.clone()
+    }
+}
+
+/// Stores those of `pending` whose parents are held: their hashes, and those still waiting.
+priv fn accept_ready(store: Store, roster: Roster, pending: Vec<Entry>, from: str) -> (Vec<str>, Vec<Entry>) needs { World } fails { Failed } {
+    let known: Set<str> = Set.new()
+    for x in roster.log { let _ = known.insert(x.0.clone()) }
+    store.db.tx() {
+        let stored: Vec<str> = []
+        let left = pending.clone()
+        loop {
+            let before = left.len()
+            let wait: Vec<Entry> = []
+            for e in left {
+                let ready = true
+                for p in e.parents { if !known.contains(p) { ready = false } }
+                if !ready {
+                    wait.push(e.clone())
+                    continue
+                }
+                match try store.accept(e, now()) {
+                    .Ok(_) => {
+                        let h = e.hash()
+                        if known.insert(h.clone()) { stored.push(h) }
+                    }
+                    .Err(x) => log("net: refused a roster entry from $from: ${x.why}"),
+                }
+            }
+            left = wait
+            if left.len() == before { break }
+        }
+        (stored, left)
+    }?
+}
+
+/// What a teammate's `ack` or `receipt` does to the receipt of what we sent it.
+priv fn on_answer(d: Daemon, peer: Member, f: std.json.Value) needs { World } fails { Failed } {
+    let (id, state, reason) = (text_of(f, "id"), text_of(f, "state"), field(f, "reason"))
+    let moved = d.state.with { mut s =>
+        let r = s.store.db.query("SELECT m.from_key, m.request_id FROM outbox o JOIN messages m ON m.id = o.message_id WHERE o.message_id = ?1 AND o.to_member = ?2", [t(id), t(peer.key)])?
+        if r.len() == 0 { return Option.None }
+        .Some(s.store.advance(r.text(0, "from_key"), r.text(0, "request_id"), state, reason, field(f, "limit"), now())?)
+    }
+    let .Some(yes) = moved else {
+        log("net: dropped an answer from ${peer.short} for ${plain(id, 64)} (not sent there)")
+        return
+    }
+    log("net: $id at ${peer.short}: $state")
+    if !yes { return }
+    receipt_changed(d, id, state, reason)
+    // A decline closes the assignment now: its asker may be waiting for it.
+    if reason == .Some("declined") { for x in d.state.with({ mut s => s.store.expire_assignments(d.identity.short, now())? }) { stored(d, x.0) } }
+}
+pub fn receipt_changed(d: Daemon, id: str, state: str, reason: Option<str>) {
+    emit(d, obj([("event", js("receipt_changed")), ("id", js(id)), ("state", js(state)), ("reason", jo(reason))]))
+}
+
+/// Closes who is no longer a member, tells the others what changed, and dials who is missing.
+priv fn refresh(d: Daemon, changed: bool) needs { World } {
+    let missing = d.state.with { mut s =>
+        d.net.links.with { mut v =>
+            for r in v {
+                if s.roster.has(r.key) { continue }
+                log("net: closed ${short_name(r.key)} (no longer a member)")
+                // It hears of its removal first.
+                let told = if r.heads is .Some(h) { removal_pages(s.roster, r.key, h) } else { [] }
+                for p in told { let _ = put_out(r, p) }
+                if told.is_empty() { Iroh.close(r.conn, NOT_A_MEMBER, "not a member") } else { spawn(d, .Part(r.conn)) }
+            }
+            let gone: Vec<str> = [r.key.clone() for r in v if !s.roster.has(r.key)]
+            for k in gone { if v.find_index({ r => r.key == k }) is .Some(i) && v.try_remove(i) is .Some(r) { drop_row(move r) } }
+            if changed {
+                let hello = hello_frame(d, s)
+                for i in 0..v.len() {
+                    let .Some(h) = v[i].heads.clone() else { continue }
+                    let new = delta(s.roster, h)
+                    if new.len() > 0 { for p in roster_pages(new) { let _ = put_out(v[i], p) } }
+                    let _ = put_out(v[i], hello)
+                    // It holds all of ours after this: the next change sends only itself.
+                    v[i].heads = .Some(s.roster.heads.clone())
+                }
+            }
+        }
+        sync_online(d, mut s)
+        let linked = d.net.links.with { mut v => [r.key.clone() for r in v] }
+        [m.key.clone() for m in s.roster.members if m.key != d.identity.key && !linked.contains(m.key)]
+    }
+    for k in missing {
+        let addrs = std.text.join(addrs_of(d, k), ",")
+        let at = std.sync.wait_clock_ns()
+        let go = d.net.tries.with { mut v =>
+            let i = v.find_index({ x => x.key == k }) ?? v.len()
+            if i == v.len() { v.push(Try { key: k.clone(), dialing: false, at: 0, tried: "", failed: false }) }
+            // Again after a while, when the team changed, or when it says it is somewhere else.
+            if v[i].dialing || !(changed || at >= v[i].at + REDIAL_NS || v[i].tried != addrs) { return false }
+            v[i].dialing = true
+            v[i].at = at
+            v[i].tried = addrs.clone()
+            true
+        }
+        if go { spawn(d, .Dial(k.clone())) }
+    }
+}
+const REDIAL_NS: u64 = 30_000_000_000
+
+/// Lets go of what no computer took since `old`, and of what is long settled: the messages that expired.
+priv fn expire_sent(store: Store, old: i64, at: i64) -> Vec<str> needs { World } fails { Failed } {
+    store.db.tx() {
+        let gone: Vec<str> = []
+        let r = store.db.query("SELECT m.from_key, m.request_id, o.message_id FROM outbox o JOIN messages m ON m.id = o.message_id $MSG_RECEIPT WHERE r.state = 'queued' AND o.created_at <= ?1", [.Int(old)])?
+        for i in 0..r.len() {
+            if store.advance(r.text(i, "from_key"), r.text(i, "request_id"), "expired", .Some("unreachable"), .None, at)? { gone.push(r.text(i, "message_id")) }
+        }
+        let _ = store.db.run("DELETE FROM outbox WHERE created_at < ?2 OR message_id IN (SELECT o.message_id FROM outbox o JOIN messages m ON m.id = o.message_id $MSG_RECEIPT WHERE r.state IN ('read', 'refused', 'expired') AND r.updated_at < ?1)", [.Int(at - KEEP_S), .Int(at - HELD_S - KEEP_S)])?
+        let _ = store.db.run("DELETE FROM seen_ids WHERE seen_at < ?1", [.Int(at - KEEP_S)])?
+        gone
+    }?
+}
+
+/// Sends what is due to who is connected; every minute first lets go of what waited too long.
+priv fn flush(d: Daemon, all: bool, expire: bool) needs { World } fails { Failed } {
+    let at = now()
+    if expire {
+        let (gone, woken) = d.state.with { mut s =>
+            s.store.expire_mail(at)?
+            let woken = s.store.expire_assignments(d.identity.short, at)?
+            let old = at - (knob(d, "LIGHTBULB_CONNECT_DEBUG_OUTBOX_S") ?? HOLD_S)
+            let gone = expire_sent(s.store, old, at)?
+            (gone, woken)
+        }
+        for id in gone { receipt_changed(d, id, "expired", .Some("unreachable")) }
+        for x in woken { stored(d, x.0) }
+        expire_holds(d)?
+        stop_overdue(d)?
+        d.state.with { mut s => s.store.forget_mail()? }
+    }
+    d.state.with { mut s =>
+        for m in s.peers.online {
+            let r = s.store.db.query("SELECT o.message_id, o.frame FROM outbox o JOIN messages m ON m.id = o.message_id $MSG_RECEIPT WHERE r.state = 'queued' AND o.next_at <= ?1 AND o.to_member = ?2 ORDER BY o.rowid", [.Int(if all { std.i64.MAX } else { at }), t(m)])?
+            for i in 0..r.len() {
+                if !send_to(d, m, r.text(i, "frame")) { break }
+                let _ = s.store.db.run("UPDATE outbox SET attempts = attempts + 1, next_at = ?2 + MIN(60, 1 << MIN(attempts, 6)) WHERE message_id = ?1", [t(r.text(i, "message_id")), .Int(at)])?
+            }
+        }
+        let r = s.store.db.query("SELECT s.sender, s.envelope_id, r.state, r.reason, s.state AS told FROM seen_ids s JOIN messages m ON m.id = s.envelope_id $MSG_RECEIPT WHERE r.state != s.state", [])?
+        for i in 0..r.len() {
+            let (to, id, state) = (r.text(i, "sender"), r.text(i, "envelope_id"), r.text(i, "state"))
+            if rank(state) <= rank(r.text(i, "told")) || !s.peers.online.contains(to) { continue }
+            let p: Vec<(str, std.json.Value)> = [("id", js(id)), ("state", js(state)), ("reason", jo(r.opt_text(i, "reason")))]
+            if send_to(d, to, frame("receipt", move p).encode()) {
+                let _ = s.store.db.run("UPDATE seen_ids SET state = ?3 WHERE sender = ?1 AND envelope_id = ?2", [t(to), t(id), t(state)])?
+            }
+        }
+    }
+}
+pub const HELD_S: i64 = 604_800
+const KEEP_S: i64 = 691_200
+
+/// The network's own loop: woken by `poke`, else each second.
+pub fn net_loop(d: Daemon) needs { World } {
+    let expired: u64 = 0
+    let told = ""
+    while !d.is_stopping() {
+        try {
+            let at = std.sync.wait_clock_ns()
+            let due = expired == 0 || at - expired >= std.num.min(60, (knob(d, "LIGHTBULB_CONNECT_DEBUG_OUTBOX_S") ?? 60).to_u64()) * 1_000_000_000
+            if due { expired = at }
+            expire_codes(d)
+            publish_here(d)
+            keep_relays(d)
+            refresh(d, d.net.changed.swap(false, .AcqRel))
+            flush(d, d.net.all_due.swap(false, .AcqRel), due)?
+            if d.state.with({ mut s => s.config.memory_sync }) {
+                let ours = d.state.with { mut s => memory_heads_json(s.store)? }.encode()
+                if ours != told {
+                    told = ours
+                    for k in memory_members(d) {
+                        push_memory(d, k)?
+                        send_memory_heads(d, k)?
+                    }
+                }
+            }
+        } catch { Failed { why } => log("net: $why") }
+        if d.net.poke.recv_timeout(1_000_000_000) is .Err(.Closed) { break }
+    }
+    withdraw_here(d)
+}
+
+test "a removed member holds one task however often it connects" {
+    let n = new_net()
+    assert n.begin_parting("a") && !n.begin_parting("a") && n.begin_parting("b")
+    n.end_parting("a")
+    assert n.begin_parting("a") && !n.begin_parting("b")
+    close_net(move n)
+}

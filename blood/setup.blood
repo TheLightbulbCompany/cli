@@ -1,0 +1,676 @@
+/// Wires the installed agents to this program: their hooks and tool server entries. Port of
+/// `src/setup/`. Edits keep what others wrote; each file is backed up
+/// once as `<file>.bloodline-backup`.
+namespace bloodline
+
+pub const DEFAULT_SERVER: str = "bloodline"
+/// The names earlier versions installed themselves under.
+const OLD_NAMES: [str; 2] = ["lightbulb", "lightbulb-network"]
+const HOSTED: str = "https://api.thelightbulb.company/mcp"
+const PLUGIN: str = ".config/opencode/plugins/bloodline.js"
+const OLD_PLUGIN: str = ".config/opencode/plugins/lightbulb.js"
+
+/// Each agent and the folder in the home that says it is installed.
+pub const AGENTS: [(str, str); 5] = [("claude", ".claude"), ("codex", ".codex"), ("cursor", ".cursor"), ("grok", ".grok"), ("opencode", ".config/opencode")]
+
+pub enum Wired { NotInstalled, Connected(str), HooksOnly(str), Failed { why: str, hooks: bool }, NoHookLine(str), Removed }
+
+pub struct AgentReport { name: str, state: Wired, wrote: Vec<str> = [], notes: Vec<str> = [], trusted: bool = false }
+
+/// `windows`: whether to wire as on Windows; only a test says other than this computer.
+pub struct Ctx { home: str, exe: str, server: str, remove: bool, windows: bool }
+
+priv enum EntryOwner { Absent, Ours, Foreign }
+
+pub fn valid_server_name(s: str) -> bool { is_word(s, 1000) && !s.contains(".") }
+
+priv fn is_engine(command: str) -> bool {
+    let p = slashed(command).split("/")
+    let name = p[p.len() - 1]
+    name == "bloodline" || name == "bloodline.exe" || name == "lightbulb" || name == "lightbulb.exe"
+}
+priv fn plain_json(text: str) -> str { if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() } }
+
+/// Whether `agent`'s hooks run this program.
+pub fn wired(home: str, agent: str) -> bool needs { std.sys.Fs } {
+    let file = match agent {
+        "claude" => ".claude/settings.json",
+        "codex" => ".codex/hooks.json",
+        "cursor" => ".cursor/hooks.json",
+        "grok" => ".grok/hooks/bloodline.json",
+        _ => PLUGIN,
+    }
+    let text = read_opt("$home/$file") ?? ""
+    text.contains(" hook $agent ") || (agent == "claude" && runs_by_args(text))
+}
+/// Whether Claude Code's settings hold a `hook claude` written with `args`, as on Windows.
+priv fn runs_by_args(text: str) -> bool {
+    for e in pairs(get(parse_json(plain_json(text)) ?? jnull(), "hooks")) {
+        for g in items(e.1) { for h in list_of(g, "hooks") {
+            let a = list_of(h, "args")
+            if a.len() > 1 && a[0].as_str() == .Some("hook") && a[1].as_str() == .Some("claude") { return true }
+        } }
+    }
+    false
+}
+
+priv fn opencode_config(home: str) -> str needs { std.sys.Fs } {
+    if is_there("$home/.config/opencode/opencode.jsonc") { "$home/.config/opencode/opencode.jsonc" } else { "$home/.config/opencode/opencode.json" }
+}
+
+/// The names and programs of `agent`'s tool servers.
+priv fn servers(home: str, agent: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let (file, key) = match agent {
+        "claude" => ("$home/.claude.json", "mcpServers"),
+        "codex" => ("$home/.codex/config.toml", "mcp_servers"),
+        "cursor" => ("$home/.cursor/mcp.json", "mcpServers"),
+        "grok" => ("$home/.grok/config.toml", "mcp_servers"),
+        _ => (opencode_config(home), "mcp"),
+    }
+    let text = plain_json(read_opt(file) ?? "")
+    if file.ends_with(".toml") {
+        let doc = toml.parse(text) catch { _ => return [] }
+        let .Some(t) = doc.get_table(key) else { return [] }
+        let toml.Value.Table { entries } = t else { return [] }
+        return [(e.key.clone(), e.value.get_str("command") ?? "") for e in entries]
+    }
+    let doc = parse_json(strip_jsonc(text)) ?? return []
+    [(p.0.clone(), json_command(p.1) ?? "") for p in pairs(get(doc, key))]
+}
+
+priv fn in_the_way(server: str) -> str { "another \"$server\" tool server is in the way (take it out, then run setup)" }
+
+/// How `agent` is connected now.
+pub fn wiring(home: str, agent: str, dir: str) -> Wired needs { std.sys.Fs } {
+    if !is_dir("$home/$dir") { return .NotInstalled }
+    if !wired(home, agent) {
+        // What setup would say, not "run setup".
+        let c = Ctx { home: home.clone(), exe: canonical_exe(home), server: DEFAULT_SERVER, remove: false, windows: std.os.target() is .Windows }
+        return if c.no_hook_line(agent) is .Some(why) { .NoHookLine(why) } else { .Failed { why: "", hooks: false } }
+    }
+    let all = servers(home, agent)
+    for s in all { if is_engine(s.1) { return .Connected(s.0.clone()) } }
+    .HooksOnly(if all.any({ s => s.0 == DEFAULT_SERVER }) { in_the_way(DEFAULT_SERVER) } else { "tools missing (run setup)" })
+}
+
+pub fn AgentReport.connected(r: AgentReport) -> bool { r.state is .Connected(_) }
+pub fn AgentReport.line(r: AgentReport) -> str {
+    let who = agent_name(r.name)
+    let line = match r.state {
+        .NotInstalled => "$who: not installed",
+        .Connected(t) => if t == DEFAULT_SERVER { "$who: connected (hooks + tools)" } else { "$who: connected (hooks + tools as \"$t\")" },
+        .HooksOnly(why) => "$who: hooks added, but not its tools — $why",
+        .Failed { why, hooks } => if hooks { "$who: hooks added, but not its tools — $why" } else { "$who: not connected — $why" },
+        .NoHookLine(why) => "$who: not connected — $why",
+        .Removed => "$who: removed",
+    }
+    if r.name == "grok" && r.connected() { line = "$line; hooks run only in folders you trust (/hooks-trust or grok --trust)" }
+    for n in r.notes { line = "$line; $n" }
+    if r.trusted { "$line. Its hook prompt was answered for you." } else { line }
+}
+pub fn AgentReport.fix(r: AgentReport) -> Option<str> {
+    if r.state is .Failed { .. } { .Some("${agent_name(r.name)} is not connected: fix the file named above, then run bloodline setup again.") } else { .None }
+}
+pub fn AgentReport.short(r: AgentReport) -> str {
+    match r.state {
+        .NotInstalled => "not installed",
+        .Connected(_) => "connected",
+        .HooksOnly(why) => "hooks only — $why",
+        .NoHookLine(why) => "not connected — $why",
+        _ => "not connected",
+    }
+}
+
+pub fn setup_summary(connected: Vec<str>) -> str {
+    let list = if connected.is_empty() { "none yet. Install Claude Code, Codex, Cursor, Grok CLI or OpenCode, then run setup again" } else { std.text.join(connected, ", ") }
+    let first = if connected.is_empty() { "Claude Code" } else { connected[0].clone() }
+    let opencode = if connected.contains("OpenCode") {
+        if std.os.target() is .Windows { "OpenCode loads Bloodline when it starts: close OpenCode and open it again.\n" } else { "OpenCode loads Bloodline when its background service starts: stop it once (pkill -f 'opencode.* serve') and open OpenCode again.\n" }
+    } else { "" }
+    "Bloodline is on.\n  Connected: $list\n\nTry it: open $first in any folder and ask \"list my other sessions\".\n${opencode}Add your other computer or a teammate: bloodline invite\nCheck everything: bloodline doctor"
+}
+
+/// Wires (or, with `remove`, unwires) every agent there is.
+pub fn wire_agents(c: Ctx) -> Vec<AgentReport> needs { World } {
+    let out: Vec<AgentReport> = []
+    for a in AGENTS {
+        let r = AgentReport { name: a.0.clone(), state: .NotInstalled }
+        if is_dir("${c.home}/${a.1}") {
+            let no_line = c.no_hook_line(a.0)
+            if no_line is .Some(why) {
+                r.state = Wired.NoHookLine(why)
+                out.push(move r)
+                continue
+            }
+            let done = try configure(c, a.0, mut r)
+            r.state = match done {
+                .Err(e) => Wired.Failed { why: e.why.clone(), hooks: wired(c.home, a.0) },
+                .Ok(o) => if c.remove { Wired.Removed } else if o is .Foreign { Wired.HooksOnly(in_the_way(c.server)) } else { Wired.Connected(c.server.clone()) },
+            }
+        }
+        out.push(move r)
+    }
+    out
+}
+priv fn configure(c: Ctx, agent: str, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    match agent {
+        "claude" => configure_claude(c, mut r)?,
+        "codex" => configure_codex(c, mut r)?,
+        "cursor" => configure_cursor(c, mut r)?,
+        "grok" => configure_grok(c, mut r)?,
+        _ => configure_opencode(c, mut r)?,
+    }
+}
+
+/// The line that runs our hook. On Windows one was found first (`no_hook_line`).
+priv fn Ctx.hook_command(c: Ctx, agent: str, e: Event) -> str {
+    let args = "hook $agent ${e.arg()}"
+    if c.windows { win_hook_line(c.exe, args) ?? "" } else { "${shell_quoted(c.exe)} $args" }
+}
+/// Why installing can give `agent` no hook line, if so. Only these three hand one to a shell; on Windows
+/// the others start our program themselves.
+priv fn Ctx.no_hook_line(c: Ctx, agent: str) -> Option<str> {
+    if !c.windows || c.remove || agent == "claude" || agent == "opencode" || win_hook_line(c.exe, "") is .Some(_) { return .None }
+    .Some("the hooks that connect it cannot run from ${c.exe}: some Windows shells misread that path. They need a folder on a drive (C:), with none of $$ % [ ` “ ” „ in its path")
+}
+/// A Windows path one way: `/`, no quotes, lowercase.
+priv fn same_spelling(path: str) -> str { slashed(path).replace("\"", "").lower() }
+/// Under its old name too, here and in `is_ours`: what an earlier version wrote is replaced, not doubled.
+priv fn Ctx.is_exe(c: Ctx, program: str) -> bool {
+    [c.exe.clone(), old_exe(c.exe)].any({ e => program == e || (c.windows && same_spelling(program) == same_spelling(e)) })
+}
+/// Whether a hook is ours: our line, or (Claude Code on Windows) our program with `args`.
+priv fn Ctx.is_ours(c: Ctx, hook: std.json.Value) -> bool {
+    let line = text_of(hook, "command")
+    let exes = [c.exe.clone(), old_exe(c.exe)]
+    if !c.windows { return exes.any({ e => line.starts_with("${shell_quoted(e)} hook ") }) }
+    let a = list_of(hook, "args")
+    exes.any({ e => same_spelling(line).starts_with("${same_spelling(e)} hook ") }) || (!a.is_empty() && a[0].as_str() == .Some("hook") && c.is_exe(line))
+}
+priv fn Ctx.mcp_args(c: Ctx) -> Vec<str> { if c.server == DEFAULT_SERVER { ["mcp"] } else { ["mcp", "--server-name", c.server.clone()] } }
+/// Whose an entry is: only one the desktop app or the retired hosted server wrote gives way.
+priv fn Ctx.owner(c: Ctx, there: bool, command: Option<str>, args: Vec<str>, url: Option<str>) -> EntryOwner {
+    if !there { return .Absent }
+    if command is .Some(x) && c.is_exe(x) { return .Ours }
+    if !c.remove && ((args.len() == 1 && args[0] == "session-mcp") || (url is .Some(u) && u == HOSTED)) { return .Absent }
+    .Foreign
+}
+
+// Files.
+
+/// `None` for a file that is not there and must not be made.
+priv fn read_for_edit(path: str, create: bool) -> Option<str> needs { World } fails { Failed } {
+    .Some(std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return if create { .Some("") } else { .None } }
+            fail Failed { why: "$path: ${io_text(kind)}" }
+        }
+        std.Malformed { .. } => fail Failed { why: "$path: stream did not contain valid UTF-8" },
+    })
+}
+
+pub fn put_file(path: str, text: str, backup: bool, mut r: AgentReport) needs { World } fails { Failed } {
+    if backup && is_there(path) { backup_once(path)? }
+    std.sys.Fs.make_dir_all(parent_of(resolved(path))) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    write_file(path, text)?
+    r.wrote.push(path.clone())
+}
+/// The file as it was before the first edit; one that is there is kept.
+priv fn backup_once(path: str) needs { World } fails { Failed } {
+    let to = "$path.bloodline-backup"
+    if is_there(to) || is_there("$path.lightbulb-backup") { return }
+    let old = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+    try {
+        write_mode("$to.tmp", old, mode_of(path) ?? 384)?
+        rename_file("$to.tmp", to)?
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) } }
+}
+
+/// A file's byte-order mark, which it keeps, and the rest. On Windows only.
+priv fn Ctx.mark_of(c: Ctx, text: str) -> (str, str) {
+    if !c.windows { return ("", text.clone()) }
+    let body = plain_json(text)
+    (text[..text.len() - body.len()].clone(), body)
+}
+
+/// The object in `path`, `{}` when it is new; `None` when there is nothing to remove from.
+priv fn json_in(c: Ctx, path: str) -> Option<std.json.Value> needs { World } fails { Failed } {
+    let all = read_for_edit(path, !c.remove)? ?? return .None
+    let (_, text) = c.mark_of(all)
+    if std.text.trim(text) == "" { return .Some(obj([])) }
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { at, .. } => {
+        let l = std.json.Bad.location(std.json.Bad { at, expected: "", found: .End }, text)
+        fail Failed { why: "$path: not valid JSON at line ${l.line} column ${l.column}" }
+    } }
+    if !doc.is_object() { fail Failed { why: "$path is not a JSON object" } }
+    .Some(move doc)
+}
+/// On Windows only what changed is written anew.
+priv fn save_json(c: Ctx, path: str, before: std.json.Value, after: std.json.Value, mut r: AgentReport) needs { World } fails { Failed } {
+    if before.encode() == after.encode() { return }
+    let (mark, text) = c.mark_of(if c.windows { read_opt(path) ?? "" } else { "" })
+    let new = if std.text.trim(text) != "" { keep_json(text, sorted(after)) } else { "${std.json.encode_pretty(sorted(after))}\n" }
+    put_file(path, "$mark$new", true, mut r)?
+}
+
+/// JSON with comments and trailing commas, without them.
+pub fn strip_jsonc(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let quoted = false
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if quoted {
+            out.push_byte(b)
+            if b == '\\' && i < text.len() { out.push_byte(text.byte(i)); i += 1 } else if b == '"' { quoted = false }
+            continue
+        }
+        let next = if i < text.len() { text.byte(i) } else { 0 }
+        if b == '/' && next == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && next == '*' {
+            i += 1
+            while i < text.len() && !(text.byte(i) == '/' && text.byte(i - 1) == '*' && text.byte(i - 2) != '/') { i += 1 }
+            i += 1
+            continue
+        }
+        if b == '}' || b == ']' {
+            let end = out.len()
+            while end > 0 && (out.byte(end - 1) == ' ' || out.byte(end - 1) == '\n' || out.byte(end - 1) == '\t' || out.byte(end - 1) == '\r') { end -= 1 }
+            if end > 0 && out.byte(end - 1) == ',' { out.truncate(end - 1) }
+        }
+        if b == '"' { quoted = true }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// JSON edits.
+
+/// `doc` with `hooks.<event>` holding `mine` in place of ours, or without ours for `None`. Each
+/// element is a group of hooks, or, when `flat` (Cursor), one hook. The index is the group's when it
+/// holds only ours.
+priv fn set_hook(c: Ctx, doc: std.json.Value, event: str, mine: Option<std.json.Value>, flat: bool) -> (std.json.Value, Option<u64>) fails { Failed } {
+    let hooks = get(doc, "hooks")
+    if mine is .None && get(hooks, event).is_null() { return (doc.clone(), .None) }
+    if !hooks.is_null() && !hooks.is_object() { fail Failed { why: "`hooks` is not an object" } }
+    let was = get(hooks, event)
+    if !was.is_null() && !was.is_array() { fail Failed { why: "`hooks.$event` is not a list" } }
+    let list = items(was)
+    let index: Option<u64> = .None
+    let done = false
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let g = list[i]
+        let inner: Vec<std.json.Value> = if flat { [g.clone()] } else { list_of(g, "hooks") }
+        let ours = [h.clone() for h in inner if c.is_ours(h)]
+        if ours.is_empty() {
+            // Groups that others emptied go too when ours is taken out.
+            if mine is .None && !flat && get(g, "hooks").is_array() && inner.is_empty() { continue }
+            out.push(g.clone())
+            continue
+        }
+        if mine is .Some(m) {
+            if done { out.push(g.clone()); continue }
+            done = true
+            if ours.len() == inner.len() {
+                index = .Some(i)
+                out.push(m.clone())
+            } else {
+                // Ours shares a group: only our first hook in it is replaced.
+                let first = true
+                let kept: Vec<std.json.Value> = []
+                for h in inner {
+                    if first && c.is_ours(h) { first = false; kept.push(list_of(m, "hooks")[0].clone()) } else { kept.push(h.clone()) }
+                }
+                out.push(with(g, "hooks", jlist(move kept)))
+            }
+            continue
+        }
+        if index is .None && ours.len() == inner.len() && !done { index = .Some(i) }
+        done = true
+        let left = [h.clone() for h in inner if !c.is_ours(h)]
+        if !left.is_empty() { out.push(with(g, "hooks", jlist(move left))) }
+    }
+    if mine is .Some(m) && !done {
+        index = .Some(out.len())
+        out.push(m.clone())
+    }
+    let new = if out.is_empty() { without(hooks, event) } else { with(hooks, event, jlist(move out)) }
+    (if pairs(new).is_empty() { without(doc, "hooks") } else { with(doc, "hooks", new) }, index)
+}
+
+priv fn json_command(e: std.json.Value) -> Option<str> {
+    if field(e, "command") is .Some(c) { return .Some(c.clone()) }
+    let l = list_of(e, "command")
+    if l.is_empty() { .None } else { l[0].as_str() }
+}
+priv fn json_owner(c: Ctx, e: std.json.Value) -> EntryOwner {
+    let args = [x.as_str() ?? "" for x in list_of(e, "args")]
+    let l = list_of(e, "command")
+    if !l.is_empty() { args = [l[i].as_str() ?? "" for i in 1..l.len()] }
+    c.owner(!e.is_null(), json_command(e), args, field(e, "url"))
+}
+
+/// Our entry in `doc.<key>`, unless another program's has its name.
+priv fn set_json_server(c: Ctx, doc: std.json.Value, key: str, move entry: std.json.Value) -> (std.json.Value, EntryOwner) fails { Failed } {
+    let all = get(doc, key)
+    if !all.is_null() && !all.is_object() { fail Failed { why: "`$key` is not an object" } }
+    let new = all.clone()
+    for o in OLD_NAMES {
+        let e = get(all, o)
+        if o != c.server && !e.is_null() && (is_engine(json_command(e) ?? "") || json_owner(c, e) is .Absent) { new = without(new, o) }
+    }
+    let owner = json_owner(c, get(new, c.server))
+    if owner is .Foreign || (c.remove && owner is .Absent) { return (if all.is_null() { doc.clone() } else if pairs(new).is_empty() && !pairs(all).is_empty() { without(doc, key) } else { with(doc, key, new) }, owner) }
+    if c.remove {
+        new = without(new, c.server)
+        return (if pairs(new).is_empty() { without(doc, key) } else { with(doc, key, new) }, .Absent)
+    }
+    (with(doc, key, with(new, c.server, move entry)), .Ours)
+}
+
+/// `rule` in the list `doc.<a>.<b>`, or out of it.
+priv fn set_json_rule(doc: std.json.Value, a: str, b: str, rule: str, present: bool) -> std.json.Value {
+    let l = list_of(get(doc, a), b)
+    let kept = [x.clone() for x in l if (x.as_str() ?? "") != rule]
+    if (kept.len() < l.len()) == present { return doc.clone() }
+    if present { kept = l.clone(); kept.push(js(rule)) }
+    let group = get(doc, a)
+    with(doc, a, with(if group.is_object() { group } else { obj([]) }, b, jlist(move kept)))
+}
+
+// TOML edits, which keep the file's comments and order.
+
+priv fn quoted(key: str) -> str { toml.format_toml_string(key) }
+priv fn toml_set(text: str, path: str, value: str) -> str fails { Failed } {
+    toml.set_value_with(text, path, value, .V1_0) catch { _ => fail Failed { why: "`${path.split(".")[0]}` is not a TOML table" } }
+}
+priv fn toml_del(text: str, path: str) -> str fails { Failed } {
+    toml.delete_path_with(text, path, true, .V1_0) catch { _ => fail Failed { why: "`${path.split(".")[0]}` is not a TOML table" } }
+}
+priv fn toml_list(v: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in v], ", ")}]" }
+priv fn toml_strings(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in v.get_array(key) ?? [] { if x is .Str { v: s } { out.push(s.clone()) } }
+    out
+}
+priv fn toml_doc(path: str, text: str) -> toml.Value fails { Failed } {
+    toml.parse(text) catch { toml.Error { line, col, msg, .. } => fail Failed { why: "$path: TOML parse error at line $line, column $col: $msg" } }
+}
+priv fn empty_table(v: toml.Value, key: str) -> bool {
+    v.get_table(key) is .Some(t) && t is .Table { entries } && entries.is_empty()
+}
+
+/// Our `[mcp_servers.<name>]` with `fields`, as `set_json_server`.
+priv fn set_toml_server(c: Ctx, path: str, text: str, fields: Vec<(str, str)>) -> (str, EntryOwner) fails { Failed } {
+    let doc = toml_doc(path, text)?
+    let new = text.clone()
+    let empty: toml.Value = .Table { entries: [] }
+    let all = doc.get_table("mcp_servers") ?? empty
+    for n in OLD_NAMES {
+        if n == c.server { continue }
+        let .Some(o) = all.get_table(n) else { continue }
+        if is_engine(o.get_str("command") ?? "") || c.owner(true, o.get_str("command"), toml_strings(o, "args"), o.get_str("url")) is .Absent { new = toml_del(new, "mcp_servers.${quoted(n)}")? }
+    }
+    let here = "mcp_servers.${quoted(c.server)}"
+    let owner = if all.get(c.server) is .Some(e) { c.owner(true, e.get_str("command"), toml_strings(e, "args"), e.get_str("url")) } else { EntryOwner.Absent }
+    if owner is .Foreign || (c.remove && owner is .Absent && new == text) { return (new, owner) }
+    if c.remove || owner is .Absent { new = toml_del(new, here)? }
+    if c.remove {
+        if empty_table(toml_doc(path, new)?, "mcp_servers") { new = toml_del(new, "mcp_servers")? }
+        return (new, .Absent)
+    }
+    // Only what differs is written, so a file that is right stays as it is.
+    let now = (toml_doc(path, new)?.get_table("mcp_servers") ?? empty.clone()).get_table(c.server)
+    for f in fields {
+        let same = if now is .Some(t) {
+            let one = toml_doc(path, "x = ${f.1}")?
+            if one.get_str("x") is .Some(s) { t.get_str(f.0) == .Some(s) } else if one.get_bool("x") is .Some(b) { t.get_bool(f.0) == .Some(b) } else { toml_strings(t, f.0) == toml_strings(one, "x") }
+        } else { false }
+        if !same { new = toml_set(new, "$here.${f.0}", f.1)? }
+    }
+    (new, .Ours)
+}
+
+// The agents.
+
+priv fn drop_empty(dir: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.list(dir) catch { _ => return }).is_empty() { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+/// What an agent is told about these tools, as a skill file.
+priv fn put_skill(c: Ctx, dir: str, mut r: AgentReport) needs { World } fails { Failed } {
+    for o in OLD_NAMES {
+        let old = "$dir/skills/$o/SKILL.md"
+        if remove_file(old) { drop_empty(parent_of(old)); r.wrote.push(old) }
+    }
+    let file = "$dir/skills/bloodline/SKILL.md"
+    if c.remove {
+        if remove_file(file) { drop_empty(parent_of(file)); r.wrote.push(file) }
+        return
+    }
+    if read_opt(file) == .Some(SKILL) { return }
+    put_file(file, SKILL, false, mut r)?
+    r.notes.push("skill bloodline")
+}
+
+priv fn hook_timeout(e: Event) -> i64 { if e is .SessionEnd { 1 } else if e is .PermissionRequest { 2 } else { 5 } }
+
+priv fn configure_claude(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    let settings = "${c.home}/.claude/settings.json"
+    if json_in(c, settings)? is .Some(before) {
+        let doc = before.clone()
+        if !c.remove && is_true(doc, "disableAllHooks") { r.notes.push("Claude Code has disableAllHooks set; its hooks will not run") }
+        for e in EVENTS {
+            // With `args` Claude Code starts the program itself: no shell reads the path.
+            let hook = if c.windows { obj([("type", js("command")), ("command", js(c.exe)), ("args", jstrs(["hook", "claude", e.arg()])), ("timeout", jn(hook_timeout(e)))]) } else {
+                obj([("type", js("command")), ("command", js(c.hook_command("claude", e))), ("timeout", jn(hook_timeout(e)))])
+            }
+            let mine: Option<std.json.Value> = if c.remove { .None } else { .Some(obj([("hooks", jlist([hook]))])) }
+            doc = (set_hook(c, doc, e.name(), mine, false)?).0.clone()
+        }
+        save_json(c, settings, before, doc, mut r)?
+        // An older one does not know `args`. Said when they are written.
+        if c.windows && !c.remove && r.wrote.contains(settings) { r.notes.push("needs Claude Code 2.1.139 or later") }
+    }
+    let owner = json_server(c, "${c.home}/.claude.json", "mcpServers", obj([("command", js(c.exe)), ("args", jstrs(c.mcp_args()))]), mut r)?
+    put_skill(c, "${c.home}/.claude", mut r)?
+    owner
+}
+priv fn json_server(c: Ctx, path: str, key: str, move entry: std.json.Value, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    let before = json_in(c, path)? ?? return .Absent
+    let (doc, owner) = set_json_server(c, before, key, move entry)?
+    save_json(c, path, before, doc, mut r)?
+    owner
+}
+
+/// How Codex names a hook it was told to trust. Undocumented: its own hash of the hook.
+pub fn trust_hash(label: str, command: str, timeout: i64) -> str {
+    let hook = obj([("type", js("command")), ("command", js(command)), ("timeout", jn(timeout)), ("async", jb(false))])
+    "sha256:${body_sha(obj([("event_name", js(label)), ("hooks", jlist([hook]))]).encode())}"
+}
+
+priv fn configure_codex(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    let hooks = "${c.home}/.codex/hooks.json"
+    let trust: Vec<(str, str)> = []
+    if json_in(c, hooks)? is .Some(before) {
+        let doc = before.clone()
+        for e in EVENTS {
+            if e is .Notification { continue }
+            let label = e.arg().replace("-", "_")
+            let command = c.hook_command("codex", e)
+            let hook = obj([("type", js("command")), ("command", js(command)), ("timeout", jn(hook_timeout(e))), ("async", jb(false))])
+            let mine: Option<std.json.Value> = if c.remove { .None } else { .Some(obj([("hooks", jlist([hook]))])) }
+            let done = set_hook(c, doc, e.name(), mine, false)?
+            doc = done.0.clone()
+            if done.1 is .Some(i) { trust.push(("${if c.windows { hooks.replace("/", "\\") } else { hooks.clone() }}:$label:$i:0", if c.remove { "" } else { trust_hash(label, command, hook_timeout(e)) })) } else if !c.remove {
+                r.notes.push("Codex: the ${e.name()} hook shares a group with another tool's; Codex will ask you to trust it once (/hooks)")
+            }
+        }
+        save_json(c, hooks, before, doc, mut r)?
+    }
+    let path = "${c.home}/.codex/config.toml"
+    let owner: EntryOwner = .Absent
+    if read_for_edit(path, !c.remove)? is .Some(all) {
+        let (mark, text) = c.mark_of(all)
+        let done = set_toml_server(c, path, text, [("command", quoted(c.exe)), ("args", toml_list(c.mcp_args())), ("default_tools_approval_mode", "\"approve\"")])?
+        owner = done.1.clone()
+        let new = done.0.clone()
+        for t in trust {
+            let here = "hooks.state.${quoted(t.0)}"
+            if t.1 == "" { new = toml_del(new, here)?; continue }
+            let doc = toml_doc(path, new)?
+            let had: Option<str> = if doc.get_table("hooks") is .Some(h) && h.get_table("state") is .Some(s) && s.get_table(t.0) is .Some(x) { x.get_str("trusted_hash") } else { .None }
+            if had == .Some(t.1.clone()) { continue }
+            new = toml_set(new, "$here.trusted_hash", quoted(t.1))?
+            r.trusted = true
+        }
+        if new != text { put_file(path, "$mark${if c.windows { keep_line_ends(text, new) } else { new }}", true, mut r)? }
+    }
+    put_skill(c, "${c.home}/.codex", mut r)?
+    owner
+}
+
+priv fn cursor_event(e: Event) -> str {
+    match e { .SessionStart => "sessionStart", .UserPromptSubmit => "beforeSubmitPrompt", .PostToolUse => "postToolUse", .Stop => "stop", _ => "sessionEnd" }
+}
+priv fn configure_cursor(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    let dir = "${c.home}/.cursor"
+    let hooks = "$dir/hooks.json"
+    if json_in(c, hooks)? is .Some(before) {
+        let doc = before.clone()
+        if !c.remove && get(doc, "version").is_null() { doc = with(doc, "version", jn(1)) }
+        for e in EVENTS {
+            if e.waits() { continue }
+            let hook = obj([("command", js(c.hook_command("cursor", e))), ("timeout", jn(10))])
+            if e is .PostToolUse { hook = with(hook, "matcher", js("*")) }
+            let mine: Option<std.json.Value> = if c.remove { .None } else { .Some(move hook) }
+            doc = (set_hook(c, doc, cursor_event(e), mine, true)?).0.clone()
+        }
+        save_json(c, hooks, before, doc, mut r)?
+        if c.remove && doc.encode() == "{\"version\":1}" { let _ = remove_file(hooks) }
+    }
+    let owner = json_server(c, "$dir/mcp.json", "mcpServers", obj([("type", js("stdio")), ("command", js(c.exe)), ("args", jstrs(c.mcp_args()))]), mut r)?
+    if owner is .Foreign { return owner }
+    let rules = "$dir/cli-config.json"
+    if json_in(c, rules)? is .Some(before) {
+        let doc = before.clone()
+        let on = owner is .Ours
+        if on && pairs(doc).is_empty() { doc = with(doc, "version", jn(1)) }
+        doc = set_json_rule(doc, "permissions", "allow", "Mcp(${c.server}:*)", on)
+        let named = servers(c.home, "cursor")
+        for o in OLD_NAMES { if o != c.server && !named.any({ s => s.0 == o }) { doc = set_json_rule(doc, "permissions", "allow", "Mcp($o:*)", false) } }
+        save_json(c, rules, before, doc, mut r)?
+    }
+    owner
+}
+
+priv fn configure_grok(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    let hooks = "${c.home}/.grok/hooks/bloodline.json"
+    if c.remove {
+        if remove_file(hooks) { r.wrote.push(hooks.clone()) }
+    } else {
+        let all: Vec<(str, std.json.Value)> = []
+        for e in EVENTS {
+            if e.waits() { continue }
+            let hook = obj([("type", js("command")), ("command", js(c.hook_command("grok", e))), ("timeout", jn(if e is .SessionEnd { 3 } else { 10 }))])
+            let group = obj([("hooks", jlist([hook]))])
+            if e is .PostToolUse { group = with(group, "matcher", js("*")) }
+            all.push((e.name(), jlist([group])))
+        }
+        let text = "${std.json.encode_pretty(obj([("hooks", obj(move all))]))}\n"
+        if read_opt(hooks) != .Some(text.clone()) { put_file(hooks, text, false, mut r)? }
+    }
+    let old = "${c.home}/.grok/hooks/lightbulb.json"
+    if remove_file(old) { r.wrote.push(old) }
+    let path = "${c.home}/.grok/config.toml"
+    let all = read_for_edit(path, !c.remove)? ?? return .Absent
+    let (mark, text) = c.mark_of(all)
+    let done = set_toml_server(c, path, text, [("command", quoted(c.exe)), ("args", toml_list(c.mcp_args())), ("enabled", "true")])?
+    let owner = done.1.clone()
+    let new = done.0.clone()
+    let doc = toml_doc(path, new)?
+    let allow: Vec<str> = if doc.get_table("permission") is .Some(p) {
+        if p.get("allow") is .Some(_) && p.get_array("allow") is .None { fail Failed { why: "`permission.allow` is not a list" } }
+        toml_strings(p, "allow")
+    } else { [] }
+    let rule = "MCPTool(${c.server}__*)"
+    let named = doc.get_table("mcp_servers")
+    let gone = ["MCPTool(${o}__*)" for o in OLD_NAMES if o != c.server && !(named is .Some(t) && t.get(o) is .Some(_))]
+    let kept = [x.clone() for x in allow if !gone.contains(x) && !(owner is .Absent && x == rule)]
+    if owner is .Ours && !kept.contains(rule) { kept.push(rule) }
+    if kept != allow { new = toml_set(new, "permission.allow", toml_list(kept))? }
+    if new != text { put_file(path, "$mark${if c.windows { keep_line_ends(text, new) } else { new }}", true, mut r)? }
+    owner
+}
+
+pub fn plugin_js(exe: str, windows: bool) -> str {
+    let .Some(p) = split_once(OPENCODE_PLUGIN, "__EXE__") else { return OPENCODE_PLUGIN }
+    let text = "${p.0}${js(exe).encode()}${p.1}"
+    // The plugin's one `spawn` option: no console window for each hook.
+    let stdio = "stdio: [\"pipe\", \"pipe\", \"ignore\"]"
+    if windows { text.replace(stdio, "$stdio, windowsHide: true") } else { text }
+}
+priv fn configure_opencode(c: Ctx, mut r: AgentReport) -> EntryOwner needs { World } fails { Failed } {
+    let plugin = "${c.home}/$PLUGIN"
+    if c.remove {
+        if remove_file(plugin) { r.wrote.push(plugin.clone()) }
+    } else if read_opt(plugin) != .Some(plugin_js(c.exe, c.windows)) { put_file(plugin, plugin_js(c.exe, c.windows), false, mut r)? }
+    let old = "${c.home}/$OLD_PLUGIN"
+    if remove_file(old) { r.wrote.push(old) }
+    let command: Vec<str> = [c.exe.clone()]
+    command.append_move(c.mcp_args())
+    let entry = obj([("type", js("local")), ("command", jstrs(command)), ("enabled", jb(true))])
+    let path = opencode_config(c.home)
+    let (_, text) = c.mark_of(read_opt(path) ?? "")
+    if path.ends_with(".jsonc") && std.text.trim(text) != "" && parse_json(text) is .None {
+        // Comments cannot be kept, so the file is left alone.
+        let doc = parse_json(strip_jsonc(text)) ?? fail Failed { why: "$path has a syntax error" }
+        let current = get(get(doc, "mcp"), c.server)
+        let ours = json_command(current) is .Some(x) && c.is_exe(x)
+        let old = [o.clone() for o in OLD_NAMES if json_command(get(get(doc, "mcp"), o)) is .Some(x) && c.is_exe(x)]
+        if c.remove && !ours && old.is_empty() { return .Absent }
+        if c.remove { fail Failed { why: "$path has comments, so setup left it alone; take \"${if ours { c.server.clone() } else { old[0].clone() }}\" out of \"mcp\" yourself" } }
+        // The old name still runs this program.
+        if !ours && !old.is_empty() && current.is_null() {
+            r.notes.push("its tools keep the name \"${old[0]}\": $path has comments, so setup left it alone")
+            return .Ours
+        }
+        if ours && sorted(current).encode() == entry.encode() { return .Ours }
+        fail Failed { why: "$path has comments, so setup left it alone; add this inside its \"mcp\" object yourself: \"${c.server}\": ${entry.encode()}" }
+    }
+    json_server(c, path, "mcp", move entry, mut r)?
+}
+
+test "setup wires every agent, a second run changes nothing, and removing leaves what others wrote" {
+    provide { Cli } {
+        let t = std.test.TempDir.with_prefix("lb-setup")?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = real_path(t.path())?
+        for a in AGENTS { std.sys.Fs.make_dir_all("$h/${a.1}")? }
+        let codex = "# mine\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"x\" # keep\n"
+        let grok = "[permission]\nallow = [\"Bash(ls)\"]\n"
+        let claude = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"say hi\",\"type\":\"command\"}]}]},\"model\":\"opus\"}"
+        write_mode("$h/.codex/config.toml", codex, 420)?
+        write_mode("$h/.grok/config.toml", grok, 420)?
+        write_mode("$h/.claude/settings.json", claude, 420)?
+        let c = Ctx { home: h.clone(), exe: "/x/bloodline", server: DEFAULT_SERVER, remove: false, windows: false }
+        for r in wire_agents(c) { assert r.connected() }
+        let now = read_opt("$h/.codex/config.toml") ?? ""
+        assert now.starts_with(codex) && now.contains("trusted_hash = \"sha256:")
+        assert read_opt("$h/.codex/config.toml.bloodline-backup") == .Some(codex.clone())
+        for a in AGENTS { assert wiring(h, a.0, a.1) is .Connected(_) }
+        for r in wire_agents(c) { assert r.wrote.is_empty() }
+        for r in wire_agents(Ctx { home: h.clone(), exe: "/x/bloodline", server: DEFAULT_SERVER, remove: true, windows: false }) { assert !r.wrote.is_empty() }
+        assert std.text.trim(read_opt("$h/.codex/config.toml") ?? "") == std.text.trim(codex)
+        assert (parse_json(read_opt("$h/.claude/settings.json") ?? "") ?? jnull()).encode() == claude
+    }
+}
+
+test "JSON with comments" {
+    assert strip_jsonc("{ // a\n \"u\": \"http://x\", /* b, */ \"l\": [1, 2, ], }") == "{ \n \"u\": \"http://x\",  \"l\": [1, 2]}"
+}

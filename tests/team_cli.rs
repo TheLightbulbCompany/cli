@@ -10,8 +10,9 @@ use std::io::{Read, Write};
 use std::process::Output;
 
 mod common;
+use common::named;
 
-use common::{dialog, err, out, Env, EXE};
+use common::{bin_exe, dialog, err, out, Env};
 
 impl Env {
     /// A daemon that takes this test process for an agent.
@@ -47,7 +48,7 @@ impl Env {
 
     /// The binary with `args`, run by a person (`detached`).
     fn run(&self, args: &[&str]) -> Output {
-        let o = self.detached(&[[EXE].as_slice(), args].concat(), "");
+        let o = self.detached(&[[bin_exe()].as_slice(), args].concat(), "");
         if !o.status.success() {
             eprintln!("{args:?}: {}", err(&o)); // shown when the test fails
         }
@@ -75,7 +76,9 @@ impl Env {
     }
 }
 
-const LINE: &str = "lightbulb join '";
+fn line_start() -> String {
+    named("lightbulb join '")
+}
 const HEADER: &str =
     "If the code doesn't work, send this line (or paste it on your other computer):\n";
 
@@ -88,7 +91,7 @@ fn invite_parts(o: &std::process::Output) -> (String, String) {
     let lines: Vec<&str> = rest.lines().collect();
     let [line] = lines[..] else { panic!("{text}") };
     let ticket = line
-        .strip_prefix(LINE)
+        .strip_prefix(line_start().as_str())
         .and_then(|t| t.strip_suffix('\''))
         .unwrap_or_else(|| panic!("{text}"));
     let mut before: Vec<&str> = before.lines().collect();
@@ -110,7 +113,7 @@ fn invite_parts(o: &std::process::Output) -> (String, String) {
         .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(
         install,
-        format!("New to Lightbulb? This installs it and joins:  curl -fsSL https://thelightbulb.company/install.sh | sh -s -- join {words}"),
+        named(&format!("New to Lightbulb? This installs it and joins:  curl -fsSL https://thelightbulb.company/install.sh | sh -s -- join {words}")),
         "{text}"
     );
     let notice = before.iter().map(|l| format!("{l}\n")).collect::<String>();
@@ -126,7 +129,7 @@ fn printed_link(o: &std::process::Output) -> String {
 fn invite_reprints_the_same_link_until_new() {
     let e = Env::new();
     let first = printed_link(&e.run(&["invite"]));
-    assert!(first.starts_with(LINE), "{first}");
+    assert!(first.starts_with(&line_start()), "{first}");
     assert_eq!(printed_link(&e.run(&["invite"])), first);
     let (notice, line) = invite_parts(&e.run(&["invite", "--new"]));
     assert_eq!(
@@ -154,7 +157,7 @@ fn a_plain_member_opens_links_but_cannot_remove_the_founder() {
     );
     assert!(team.contains("  aden · "), "{team}");
     assert!(
-        team.ends_with("Invite someone: lightbulb invite\n"),
+        team.ends_with(&named("Invite someone: lightbulb invite\n")),
         "{team}"
     );
     // The two seeded entries: no genesis over a joined team.
@@ -225,7 +228,7 @@ fn an_agent_gets_no_invite_without_its_persons_click() {
             assert!(r["ticket"].is_null(), "{r}");
         }
         let o = e
-            .base_cmd(std::process::Command::new(EXE))
+            .base_cmd(std::process::Command::new(bin_exe()))
             .arg("invite")
             .output()
             .unwrap();
@@ -233,7 +236,9 @@ fn an_agent_gets_no_invite_without_its_persons_click() {
         let said = err(&o);
         assert!(
             said.contains("Run this from your own terminal")
-                && said.contains("Ask your person to run lightbulb invite themselves."),
+                && said.contains(&named(
+                    "Ask your person to run lightbulb invite themselves."
+                )),
             "{said}"
         );
         assert_eq!(e.entries(), before, "{button:?}");
@@ -272,11 +277,11 @@ fn leave_locally_recreates_a_solo_network() {
     let e = Env::new();
     let link = printed_link(&e.run(&["invite"]));
     let id = e.team_id();
-    let no = e.detached(&[EXE, "leave"], "n\n");
+    let no = e.detached(&[bin_exe(), "leave"], "n\n");
     assert!(no.status.success());
     assert_eq!(e.team_id(), id);
 
-    let o = e.detached(&[EXE, "leave"], "y\n");
+    let o = e.detached(&[bin_exe(), "leave"], "y\n");
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o),
@@ -291,7 +296,7 @@ fn leave_locally_recreates_a_solo_network() {
         .unwrap();
     assert_eq!(links, 0);
     let fresh = printed_link(&e.run(&["invite"]));
-    assert!(fresh.starts_with(LINE) && fresh != link);
+    assert!(fresh.starts_with(&line_start()) && fresh != link);
 }
 
 #[test]
@@ -307,7 +312,7 @@ fn remove_text() {
         )
         .unwrap_or_else(|| panic!("{o}"))
         .trim_end();
-    assert!(line.starts_with(LINE) && line != old, "{o}");
+    assert!(line.starts_with(&line_start()) && line != old, "{o}");
     assert_eq!(printed_link(&e.run(&["invite"])), line);
     assert!(!out(&e.run(&["team"])).contains("aden"));
 }
@@ -333,7 +338,7 @@ fn founder_whose_only_other_member_is_offline_can_leave() {
         10,
     )
     .unwrap();
-    let o = e.detached(&[EXE, "leave"], "y\n");
+    let o = e.detached(&[bin_exe(), "leave"], "y\n");
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(e.entries().len(), 1);
 }
@@ -349,7 +354,7 @@ fn a_computer_outside_the_roster_is_told_so() {
     roster::accept(&store, &g, 10).unwrap();
     let o = e.run(&["remove", "aden"]);
     assert_eq!(o.status.code(), Some(1));
-    assert_eq!(err(&o).trim(), lightbulb::daemon::KEY_MISMATCH);
+    assert_eq!(err(&o).trim(), named(lightbulb::daemon::KEY_MISMATCH));
 }
 
 #[test]
@@ -358,9 +363,9 @@ fn a_replaced_identity_key_refuses_to_start_until_leave() {
     common::seed_pair(&a, &b);
     // A new identity.key under the kept state.db: the team record is for the old one.
     std::fs::remove_file(a.state.path().join("identity.key")).unwrap();
-    let line = "identity.key does not match this computer's team record. Run lightbulb leave, then join again with a new invite.\n";
+    let line = named("identity.key does not match this computer's team record. Run lightbulb leave, then join again with a new invite.\n");
     let run = |args: &[&str], stdin: &str| {
-        let mut c = a.base_cmd(std::process::Command::new(EXE));
+        let mut c = a.base_cmd(std::process::Command::new(bin_exe()));
         c.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -393,7 +398,7 @@ fn a_replaced_identity_key_refuses_to_start_until_leave() {
     );
     assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     // `leave` works without the daemon; then this computer starts on its own network.
-    let o = a.detached(&[EXE, "leave"], "y\n");
+    let o = a.detached(&[bin_exe(), "leave"], "y\n");
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(out(&o).ends_with("Left \"acme\". This computer is on its own network again.\n"));
     a.daemon(false, "", &[]);
@@ -406,10 +411,10 @@ fn doctor_names_a_replaced_identity_key() {
     let (a, b) = (Env::new(), Env::new());
     common::seed_pair(&a, &b);
     std::fs::remove_file(a.state.path().join("identity.key")).unwrap();
-    let line = "identity.key does not match this computer's team record. Run lightbulb leave, then join again with a new invite.";
+    let line = named("identity.key does not match this computer's team record. Run lightbulb leave, then join again with a new invite.");
     let o = a.run(&["doctor"]);
     assert_eq!(o.status.code(), Some(1), "{}", out(&o));
-    assert_eq!(out(&o).matches(line).count(), 1, "{}", out(&o));
+    assert_eq!(out(&o).matches(line.as_str()).count(), 1, "{}", out(&o));
 }
 
 #[test]

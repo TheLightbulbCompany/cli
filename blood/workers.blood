@@ -1,0 +1,534 @@
+/// Workers this computer runs for others: taking an assignment, the start, the folder, the
+/// person's answers, stopping, and the result each sends. Port of `src/workers.rs`; what is
+/// said to each harness is in `drivers.blood`.
+namespace bloodline
+
+const NO_WORKTREE: str = "no worktree: no clone of that repo here could check it out; the worker ran in an empty folder"
+
+/// The workers this service runs, and the prompts of theirs that wait for a person.
+pub struct Crew {
+    running: Vec<Running> = []
+    /// By hold; `None` inside until it is answered: allowed or not, and why not.
+    prompts: Vec<(i64, Option<(bool, str)>)> = []
+}
+pub struct Running {
+    id: i64
+    pid: u32
+    /// Why it was told to stop, and by whom.
+    stop: Option<(str, str)> = .None
+}
+
+/// How a harness ended: "done", or "failed" with the reason "error".
+pub struct Outcome { status: str, reason: Option<str> = .None, body: str }
+pub fn failed_with(body: str) -> Outcome { Outcome { status: "failed", reason: .Some("error"), body: body.clone() } }
+
+/// A claimed worker to start.
+pub struct Launch { w: Worker, a: Message, label: str, base: str, asker: str, conversation: str }
+
+// ---- taking an assignment -----------------------------------------------------------------------
+
+pub enum Taken { Refused(str), Held, Taken }
+
+/// Decides an assignment for a fresh worker here and stores it, or stores the cancel of one.
+/// Call it inside a transaction; `worker_mail` does the rest once the lock is let go.
+pub fn take_worker_mail(s: State, me: str, m: Message, at: i64) -> Taken needs { World } fails { Failed } {
+    if m.kind == "cancel" {
+        s.store.put_message(m)?
+        let _ = s.store.advance(m.from_key, m.request_id, "stored", .None, .None, at)?
+        return .Taken
+    }
+    if !worker_offers(s.config).contains(new_harness(m.to_key) ?? "") { return .Refused("no_worker") }
+    if s.store.workers(true)?.len().to_i64() >= s.config.workers_max { return .Refused("busy") }
+    let member = member_of(m.from_key)
+    let policy = s.store.policy_for(me, member)?
+    if policy == "refused" { return .Refused("declined") }
+    let meta = if int_of(m.meta, "deadline_at") is .Some(x) { with(m.meta, "deadline_at", jn(std.num.min(x, at + s.config.workers_max_deadline_s))) } else { m.meta.clone() }
+    s.store.put_message(Message { meta, ..m.clone() })?
+    if policy == "always" {
+        let _ = s.store.advance(m.from_key, m.request_id, "stored", .None, .None, at)?
+        return .Taken
+    }
+    let _ = s.store.advance(m.from_key, m.request_id, "held", .None, .None, at)?
+    let _ = s.store.put_hold(m, member, "worker", at)?
+    .Held
+}
+
+/// Adds an open hold for message `m`; its id.
+pub fn Store.put_hold(s: Store, m: Message, member: str, kind: str, at: i64) -> i64 needs { Sqlite } fails { Failed } {
+    let _ = s.db.run("INSERT INTO holds (message_id, target_session, from_session, from_member, created_at, state, kind) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)", [t(m.id), t(m.to_key), t(m.from_key), t(member), .Int(at), t(kind)])?
+    s.db.last_rowid()
+}
+
+priv fn Store.put_prompt(s: Store, m: Message, at: i64) -> i64 needs { Sqlite } fails { Failed } {
+    s.db.tx() {
+        s.put_message(m)?
+        s.put_hold(m, "", "permission", at)?
+    }?
+}
+
+/// After mail for a fresh worker was stored as `state`: its dialog, its start, or the stop its cancel asks for.
+pub fn worker_mail(d: Daemon, id: str, state: str, by: str) needs { World } {
+    try {
+        let (m, hold) = d.state.with { mut s => (s.store.message(id)?, s.store.db.query("SELECT id FROM holds WHERE message_id = ?1 AND state = 'open'", [t(id)])?) }
+        let .Some(a) = m else { return }
+        if a.kind == "cancel" {
+            if a.reply_to is .Some(p) { cancel_worker(d, p, by)? }
+        } else if state == "held" {
+            if hold.len() > 0 { show_hold(d, hold.int(0, "id"))? }
+        } else if state == "stored" { let _ = start_worker(d, id)? }
+    } catch { Failed { why } => log("workers: $id: $why") }
+}
+
+/// Starts the worker for a stored assignment, on another task. When it may not: why, as its asker was told.
+pub fn start_worker(d: Daemon, id: str) -> Option<str> needs { World } fails { Failed } {
+    let a = d.state.with { mut s => s.store.message(id)? } ?? fail Failed { why: "no assignment $id" }
+    let provider = new_harness(a.to_key) ?? ""
+    let from = sender_label(d, a)
+    let conversation = uuid_v4()?
+    let job: Result<Launch, str> = d.state.with { mut s =>
+        let at = now()
+        if at >= (int_of(a.meta, "deadline_at") ?? 0) || s.store.worker_by_assignment(id)? is .Some(_) { return Result<Launch, str>.Err("") }
+        // The one place the cap is kept; `workers off` may have come since it was held.
+        let why = if !worker_offers(s.config).contains(provider) { "no_worker" } else if s.store.workers(true)?.len().to_i64() >= s.config.workers_max { "busy" } else { "" }
+        if why != "" {
+            let _ = s.store.advance(a.from_key, a.request_id, "refused", .Some(why.clone()), .None, at)?
+            return Result<Launch, str>.Err(why)
+        }
+        let base = d.v.expand(s.config.workers_folder)
+        let w = Worker { id: 0, assignment: id.clone(), session: session_key(d.identity.short, provider, conversation), provider: provider.clone(), folder: "$base${SEP}$id", pid: .None, started_at: at, ended_at: .None, state: "starting", by: .None }
+        let row = s.store.insert_worker(w)?
+        let asker = if s.roster.by_short(member_of(a.from_key)) is .Some(m) { member_name(m) } else { "a teammate" }
+        Result<Launch, str>.Ok(Launch { w: Worker { id: row, ..w }, a: a.clone(), label: from.clone(), base, asker, conversation: conversation.clone() })
+    }
+    match job {
+        .Ok(l) => {
+            spawn(d, .Worker(l.clone()))
+            .None
+        }
+        .Err(why) => {
+            log("worker for $id: not started")
+            poke(d)
+            if why == "" { .None } else { .Some(why.clone()) }
+        }
+    }
+}
+
+priv fn uuid_v4() -> str needs { std.sys.Random } fails { Failed } {
+    let b = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail Failed { why: errno_text(code) } }
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = std.enc.hex_str(b)
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..]}"
+}
+
+// ---- running one --------------------------------------------------------------------------------
+
+/// The worker's folder, new and private: a worktree of the clone its repo names, else empty.
+/// Whether a repo was named and no worktree could be made. No fetch.
+priv fn workspace(base: str, id: str, meta: std.json.Value) -> bool needs { World } fails { Failed } {
+    let dir = "$base${SEP}$id"
+    let made = false
+    let repo = text_of(meta, "repo")
+    try {
+        if !is_there(base) { private_dir(base)? }
+        if is_there(dir) { fail Failed { why: "folder exists" } }
+        // One plain name: never a path out of `base`.
+        if is_word(repo, 256) && !repo.starts_with(".") && is_there("$base${SEP}$repo/.git") {
+            let own = "lb/$id"
+            let branch = text_of(meta, "branch")
+            made = if branch == "" { worktree(base, repo, own, dir, []) } else { worktree(base, repo, branch, dir, []) || worktree(base, repo, own, dir, [branch]) }
+            if !made { log("worker $id: no worktree of its repo; an empty folder") }
+        }
+        if !is_there(dir) { std.sys.Fs.create_dir_mode(dir, 448)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: io_text(kind) },
+        Failed { why } => fail Failed { why },
+    }
+    let _ = chmod(dir, 448)
+    repo != "" && !made
+}
+priv fn worktree(base: str, repo: str, branch: str, dir: str, from: Vec<str>) -> bool needs { World } {
+    let args: Vec<str> = ["-C", "$base${SEP}$repo", "worktree", "add", "-q", "-b", branch.clone(), dir.clone()]
+    args.append_cloned(from)
+    let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("git", args, 0))
+    o is .Some(x) && is_ok(x)
+}
+
+/// Runs a claimed worker to its end.
+pub fn run_worker(d: Daemon, l: Launch) needs { World } {
+    let w = l.w.clone()
+    let harness = harness_for(d, w.provider) catch { Failed { why } => {
+        log("worker ${w.id}: not started: no harness")
+        return finish_worker(d, w, failed_with(why))
+    } }
+    let bare = false
+    let started = try {
+        bare = workspace(l.base, l.a.id, l.a.meta)?
+        if harness.refuses(w.folder) is .Some(why) { fail Failed { why } }
+        harness.spawn(d.v, w.folder, l.conversation, "${l.base}${SEP}${l.a.id}.log")?
+    }
+    let child = match move started {
+        .Ok(c) => move c,
+        .Err(e) => {
+            log("worker ${w.id}: not started: ${e.why}")
+            return finish_worker(d, w, failed_with("the worker could not be started: ${e.why}"))
+        }
+    }
+    let pid = child.pid()
+    let is_ours = register_worker(d, l, pid, harness.program) catch { Failed { why } => {
+        log("worker ${w.id}: not registered: $why")
+        false
+    } }
+    if !is_ours {
+        // Cancelled while it started, and the cancel closed it.
+        log("worker ${w.id}: ended before it ran; killed pid=$pid")
+        child.abort()
+        return
+    }
+    poke_presence(d)
+    log("worker ${w.id}: running pid=$pid for ${l.a.id}")
+    let prompt = framed_kind(Message { reply_to: .None, ..l.a.clone() }, l.label)
+    if bare { prompt = "$prompt\n($NO_WORKTREE.)" }
+    let talk = Talk { w, rx: std.bytes.Bytes.new(), conversation: l.conversation.clone() }
+    let o = harness.talk(d, mut child, mut talk, prompt)
+    for a in talk.asks { prompt_withdrawn(d, a.hold) }
+    end_child(d, move child, harness.harness == "opencode")
+    if bare { o.body = "$NO_WORKTREE\n${o.body}" }
+    // The service stops: the next one ends this worker's row and tells its asker.
+    if d.is_stopping() && d.crew.with({ mut c => c.running.any({ r => r.id == talk.w.id && r.stop is .None }) }) { return }
+    finish_worker(d, talk.w, o)
+}
+
+/// Marks the spawned worker as running, unless its row ended meanwhile: whether it did.
+priv fn register_worker(d: Daemon, l: Launch, pid: u32, program: str) -> bool needs { World } fails { Failed } {
+    let w = l.w
+    let birth: Option<i64> = if (try process(pid)).ok() is .Some(p) { .Some(p.birth_micros.to_i64()) } else { .None }
+    d.state.with { mut s =>
+        if !s.store.set_worker_running(w.id, pid.to_i64())? { return false }
+        d.crew.with { mut c => c.running.push(Running { id: w.id, pid }) }
+        s.store.put_session(SessionRow {
+            key: w.session.clone(), provider: w.provider.clone(), conversation: .Some(l.conversation.clone()), pid: .Some(pid.to_i64()), birth_micros: birth, cwd: w.folder.clone(),
+            title: .Some("${l.asker}'s worker"), status: "live", seen_at: now(), executable: .Some(program.clone()),
+        }) catch { Failed { why } => log("worker ${w.id}: no session row: $why") }
+        true
+    }
+}
+
+/// Lets a harness end after its talk: its input closes, it has 5 s, and then its whole group goes. One
+/// that heeds only a signal (`ask`) goes at once on Windows, which has none.
+priv fn end_child(d: Daemon, move c: std.sys.IoChild, ask: bool) needs { World } {
+    let below: Vec<i32> = []
+    c.close_stdin()
+    if ask && (try c.try_wait()).ok() is .Some(x) && x is .None {
+        below = descendants(c.pid())
+        signal_each(below, SIGTERM)
+        signal_group(c.pid(), SIGTERM)
+    }
+    for _ in 0..(if ask && std.os.target() is .Windows { 0u64 } else { 50 }) {
+        let r: Option<Option<std.sys.Exit>> = try c.wait_within(100_000_000)
+        if (r is .Some(x) && x is .Some(_)) || d.is_stopping() { break }
+    }
+    // Its process group too.
+    c.abort()
+    signal_each(below, SIGKILL)
+}
+
+/// The worker ended: its result goes to its asker from its own key, unless it answered itself;
+/// its row and session end, and its open prompts close.
+pub fn finish_worker(d: Daemon, w: Worker, o: Outcome) needs { World } {
+    let stopped = d.crew.with { mut c =>
+        let r = c.running.find { r => r.id == w.id }
+        c.running.retain { x => x.id != w.id }
+        if r is .Some(x) { x.stop.clone() } else { Option<(str, str)>.None }
+    }
+    let (status, reason, state, by, body) = (o.status.clone(), o.reason.clone(), o.status.clone(), Option<str>.None, o.body.clone())
+    if stopped is .Some(x) {
+        by = .Some(x.1.clone())
+        match x.0 {
+            "cancelled" => { status = "cancelled"; reason = .None; state = "cancelled" }
+            "stopped" => {
+                status = "failed"
+                reason = .Some("stopped")
+                state = "stopped"
+                body = "stopped by ${named_here(d, x.1)} on ${d.state.with { mut s => s.config.computer.clone() }}\n$body"
+            }
+            _ => { status = "failed"; reason = .Some(x.0.clone()); state = "failed" }
+        }
+    }
+    if body.len() > MAX_TEXT {
+        let n = MAX_TEXT
+        while !body.is_char_boundary(n) { n -= 1 }
+        body = body[0..n].clone()
+    }
+    try {
+        let (sent, closed) = d.state.with { mut s =>
+            let at = now()
+            let sent: Option<Receipt> = .None
+            let p = if s.store.worker_by_assignment(w.assignment)? is .Some(x) && x.ended_at is .None { result_for(s, w, status, reason, body, at)? } else { Option<Message>.None }
+            // Only who ended the row sends its result: a cancel that did so before wants none.
+            let ended = s.store.end_worker(w.id, state, by, at)?
+            let _ = s.store.end_session(w.session, at, "job-done", .None)?
+            let closed: Vec<Hold> = []
+            for h in s.store.held("h.state = 'open' AND h.target_session = ?1", t(w.session))? {
+                let _ = s.store.db.run("UPDATE holds SET state = 'expired' WHERE id = ?1", [.Int(h.id)])?
+                closed.push(h.clone())
+            }
+            if ended && p is .Some(m) {
+                sent = .Some(dispatch(d, s, m) catch {
+                    Nope { code, .. } => fail Failed { why: "result not sent: $code" },
+                    Failed { why } => fail Failed { why },
+                })
+            }
+            (sent, closed)
+        }
+        if sent is .Some(r) { wake(d, r) }
+        for h in closed { hold_closed(d, h, "expired", .None, "", .None) }
+    } catch { Failed { why } => log("worker ${w.id}: $why") }
+    poke(d)
+    poke_presence(d)
+    log("worker ${w.id}: $state (${body.len()} bytes)")
+}
+priv fn result_for(s: State, w: Worker, status: str, reason: Option<str>, body: str, at: i64) -> Option<Message> needs { World } fails { Failed } {
+    let .Some(a) = s.store.message(w.assignment)? else { return .None }
+    if s.store.result_of(a.id)? is .Some(_) { return .None }
+    let meta: Vec<(str, std.json.Value)> = [("status", js(status))]
+    if reason is .Some(r) { meta.push(("reason", js(r))) }
+    match s.store.prepare(Draft { from: w.session.clone(), text: body.clone(), request_id: "result-${a.id}", reply_to: .Some(a.request_id.clone()), kind: "result", meta: obj(move meta) }, at)? {
+        .Go(m) => .Some(m.clone()),
+        .Done(r) => {
+            log("worker ${w.id}: result ${r.state} ${r.reason ?? ""}")
+            .None
+        }
+    }
+}
+
+/// The harness named its own conversation: the worker's session is that one from now on.
+pub fn rekey_worker(d: Daemon, mut w: Worker, conversation: str) needs { World } {
+    let key = session_key(d.identity.short, w.provider, conversation)
+    try {
+        d.state.with { mut s =>
+            let _ = s.store.db.run("UPDATE sessions SET key = ?2, conversation = ?3 WHERE key = ?1", [t(w.session), t(key), t(conversation)])?
+            let _ = s.store.db.run("UPDATE workers SET session = ?2 WHERE id = ?1", [.Int(w.id), t(key)])?
+        }
+        w.session = key
+    } catch { Failed { why } => log("worker ${w.id}: not re-keyed: $why") }
+}
+
+// ---- prompts ------------------------------------------------------------------------------------
+
+/// Asks the person whether the worker may do `text`; the hold that waits.
+pub fn file_prompt(d: Daemon, w: Worker, text: str) -> i64 needs { World } fails { Failed } {
+    let id = d.state.with { mut s =>
+        let u = ulid()
+        let m = Message { id: u.clone(), request_id: "permission-$u", from_key: w.session.clone(), to_key: w.session.clone(), kind: "permission", origin: .Some("permission"), body: text.clone(), sent_at: now(), meta: obj([]) }
+        s.store.put_prompt(m, now())?
+    }
+    d.crew.with { mut c => c.prompts.push((id, .None)) }
+    show_hold(d, id)?
+    log("worker ${w.id}: prompt H$id")
+    id
+}
+/// A hold closed: the worker that waits for it hears how.
+pub fn prompt_answered(d: Daemon, hold: i64, verdict: str, by: Option<str>) {
+    d.crew.with { mut c =>
+        for i in 0..c.prompts.len() {
+            if c.prompts[i].0 == hold { c.prompts[i].1 = .Some((verdict == "allow", if by is .Some(b) { "declined by $b" } else { "the prompt expired unanswered" })) }
+        }
+    }
+}
+/// The answer to a prompt, once.
+pub fn answer_to(d: Daemon, hold: i64) -> Option<(bool, str)> {
+    d.crew.with { mut c =>
+        let .Some(i) = c.prompts.find_index({ p => p.0 == hold }) else { return Option<(bool, str)>.None }
+        if c.prompts[i].1 is .None { return Option<(bool, str)>.None }
+        let .Some(p) = c.prompts.try_remove(i) else { return Option<(bool, str)>.None }
+        p.1.clone()
+    }
+}
+/// The harness no longer asks.
+pub fn prompt_withdrawn(d: Daemon, hold: i64) needs { World } {
+    d.crew.with { mut c => c.prompts.retain { p => p.0 != hold } }
+    try {
+        let h = d.state.with { mut s =>
+            if s.store.db.run("UPDATE holds SET state = 'expired' WHERE id = ?1 AND state = 'open'", [.Int(hold)])? == 1 { s.store.hold(hold)? } else { Option<Hold>.None }
+        }
+        if h is .Some(x) { hold_closed(d, x, "expired", .None, "", .None) }
+    } catch { Failed { why } => log("hold H$hold: $why") }
+}
+
+/// Who did it, as an asker reads it: this computer's person by name.
+pub fn named_here(d: Daemon, who: str) -> str {
+    if who != "local" && who != "cli" && who != "dialog" { return who.clone() }
+    d.state.with { mut s => if s.roster.by_short(d.identity.short) is .Some(m) { member_name(m) } else { who.clone() } }
+}
+
+/// Declines open holds: each asker is told `why`.
+pub fn decline_holds(d: Daemon, ids: Vec<i64>, why: str, by: str, reason: Option<str>) needs { World } fails { Failed } {
+    let done = d.state.with { mut s =>
+        let done: Vec<Hold> = []
+        for id in ids {
+            if s.store.db.run("UPDATE holds SET state = 'declined' WHERE id = ?1 AND state = 'open'", [.Int(id)])? == 0 { continue }
+            let .Some(h) = s.store.hold(id)? else { continue }
+            let _ = s.store.advance(h.m.from_key, h.m.request_id, "refused", .Some(why.clone()), .None, now())?
+            done.push(h)
+        }
+        done
+    }
+    for h in done { hold_closed(d, h, "decline", .Some(by.clone()), "", reason) }
+    if done.len() > 0 { poke(d) }
+}
+
+// ---- stopping -----------------------------------------------------------------------------------
+
+/// Every process below `root`: a harness's tool can lead its own group, which a signal to the
+/// harness's never reaches. Read it while `root` lives.
+/// On Windows a job holds them, and ends with this service.
+priv fn descendants(root: u32) -> Vec<i32> needs { World } {
+    if std.os.target() is .Windows { return [] }
+    let rows: Vec<(i32, i32)> = []
+    if std.os.target() is .Linux { rows = linux_parents() } else {
+        let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("/bin/ps", ["-A", "-o", "pid=,ppid="], 10_000_000_000))
+        let .Some(ps) = o else { return [] }
+        for l in ps.stdout.lines() {
+            let f = l.split_whitespace()
+            if f.len() == 2 && parse_n(f[0]) is .Some(a) && parse_n(f[1]) is .Some(b) { rows.push((a.to_i32(), b.to_i32())) }
+        }
+    }
+    let next: Vec<i32> = [root.to_i32()]
+    let found: Vec<i32> = []
+    while next.try_pop() is .Some(p) {
+        for r in rows { if r.1 == p && !found.contains(r.0) { found.push(r.0); next.push(r.0) } }
+    }
+    found
+}
+/// The processes whose working folder is a worker's own: after a restart only that names them.
+// ponytail: misses a tool that changed folder, and finds a person's shell there: hence only SIGTERM.
+priv fn running_in(folder: str) -> Vec<i32> needs { World } {
+    if std.os.target() is .Windows { return [] }
+    let real = (try real_path(folder)).unwrap_or("")
+    if real == "" { return [] }
+    if std.os.target() is .Linux { return [p for p in linux_running_in(real) if p != my_pid().to_i32()] }
+    let o: Option<std.sys.Output> = try std.sys.Process.run_status(command("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fpn", "+d", real.clone()], 30_000_000_000))
+    let .Some(out) = o else { return [] }
+    let pid: i32 = 0
+    let found: Vec<i32> = []
+    for l in out.stdout.lines() {
+        if l.starts_with("p") { pid = (parse_n(l[1..].clone()) ?? 0).to_i32() }
+        if l == "n$real" && pid != my_pid().to_i32() { found.push(pid) }
+    }
+    found
+}
+/// A signal to the group `pid` leads. Windows has none: a stopped worker's input ends (`Talk.next`), and then it is ended.
+priv fn signal_group(pid: u32, sig: i32) needs { Os, Win } {
+    if std.os.target() is .Windows { if sig == SIGKILL { win_end(pid) } } else { let _ = Os.killpg(pid.to_i32(), sig) }
+}
+priv fn signal_each(pids: Vec<i32>, sig: i32) needs { Os, Win } { if !(std.os.target() is .Windows) { for p in pids { if p > 1 { let _ = Os.raw_kill(p, sig) } } } }
+
+/// Asks the group `pid` leads, and all below it, to end; after 5 s it is killed (`.EndTree`).
+priv fn ask_to_end(d: Daemon, pid: u32) needs { World } {
+    if pid < 2 { return }
+    let below = descendants(pid)
+    signal_each(below, SIGTERM)
+    signal_group(pid, SIGTERM)
+    spawn(d, .EndTree(pid, below))
+}
+pub fn end_tree(d: Daemon, pid: u32, below: Vec<i32>) needs { World } {
+    for _ in 0..50 {
+        if d.is_stopping() { return }
+        sleep_ms(100)
+    }
+    // Windows gives an id to another program at once; ours keeps its own as long as it is in the crew.
+    if std.os.target() is .Windows && !d.crew.with({ mut c => c.running.any({ r => r.pid == pid }) }) { return }
+    signal_each(below, SIGKILL)
+    signal_group(pid, SIGKILL)
+}
+
+/// Marks a running worker as told to stop; its process, the first time.
+priv fn told(d: Daemon, id: i64, reason: str, by: str) -> Option<Option<u32>> {
+    d.crew.with { mut c =>
+        for i in 0..c.running.len() {
+            if c.running[i].id != id { continue }
+            if c.running[i].stop is .Some(_) { return Option<Option<u32>>.Some(.None) }
+            c.running[i].stop = .Some((reason.clone(), by.clone()))
+            return Option<Option<u32>>.Some(.Some(c.running[i].pid))
+        }
+        Option<Option<u32>>.None
+    }
+}
+
+/// Stops a worker for `reason` ("stopped", "cancelled" or "timed_out"). A second stop does nothing.
+pub fn stop_worker(d: Daemon, id: i64, reason: str, by: str) needs { World } fails { Failed } {
+    let hit = told(d, id, reason, by) ?? fail Failed { why: "worker $id is not running here" }
+    if hit is .Some(pid) {
+        ask_to_end(d, pid)
+        log("worker $id: stopping ($reason)")
+    }
+}
+/// The dialog's Stop worker.
+pub fn stop_requested(d: Daemon, session: str) needs { World } {
+    try {
+        if d.state.with({ mut s => s.store.worker_by_session(session)? }) is .Some(w) && w.ended_at is .None { stop_worker(d, w.id, "stopped", "local")? }
+    } catch { Failed { why } => log("$session: $why") }
+}
+
+/// The asker took the assignment back: its open hold is declined, its worker stopped.
+pub fn cancel_worker(d: Daemon, id: str, by: str) needs { World } fails { Failed } {
+    let up = d.state.with { mut s =>
+        let r = s.store.db.query("SELECT id FROM holds WHERE message_id = ?1 AND state = 'open'", [t(id)])?
+        [r.int(i, "id") for i in 0..r.len()]
+    }
+    decline_holds(d, up, "cancelled", by, .Some("cancelled"))?
+    let pid: Option<u32> = d.state.with { mut s =>
+        let .Some(w) = s.store.worker_by_assignment(id)? else { return Option<u32>.None }
+        if w.ended_at is .Some(_) { return Option<u32>.None }
+        // `register_worker` takes this lock too: it is there, or it finds its row ended.
+        if told(d, w.id, "cancelled", by) is .Some(p) { return p }
+        let live = worker_alive(s.store, w)?
+        let _ = s.store.end_worker(w.id, "cancelled", .Some(by.clone()), now())?
+        if live && w.pid is .Some(p) { .Some(p.to_u32()) } else { Option<u32>.None }
+    }
+    if pid is .Some(p) { ask_to_end(d, p) }
+    log("worker for $id: cancelled")
+}
+
+/// Stops the workers past their deadline.
+pub fn stop_overdue(d: Daemon) needs { World } fails { Failed } {
+    let due = d.state.with { mut s =>
+        let at = now()
+        let due: Vec<i64> = []
+        for w in s.store.workers(true)? {
+            if s.store.message(w.assignment)? is .Some(a) && int_of(a.meta, "deadline_at") is .Some(x) && x <= at { due.push(w.id) }
+        }
+        due
+    }
+    for id in due { let _ = try stop_worker(d, id, "timed_out", "deadline") }
+}
+
+/// Whether the worker's process is still the one it started; one whose start is not known is not.
+priv fn worker_alive(store: Store, w: Worker) -> bool needs { World } fails { Failed } {
+    store.session(w.session)? is .Some(s) && s.pid is .Some(p) && s.birth_micros is .Some(b) && is_alive(p.to_u32(), b.to_u64())
+}
+
+/// At the start: workers that went with the last service end, and their askers hear so; one that
+/// still runs is watched, though what it said went to the last service.
+pub fn reap_workers(d: Daemon) needs { World } fails { Failed } {
+    for w in d.state.with({ mut s => s.store.workers(true)? }) {
+        if w.pid is .Some(p) && d.state.with({ mut s => worker_alive(s.store, w)? }) {
+            d.crew.with { mut c => c.running.push(Running { id: w.id, pid: p.to_u32() }) }
+            log("worker ${w.id}: re-adopted pid=$p")
+            spawn(d, .Adopted(w.clone()))
+            continue
+        }
+        // What it started must not run on with nobody able to stop it.
+        signal_each(running_in(w.folder), SIGTERM)
+        finish_worker(d, w, failed_with("the worker's daemon restarted; nothing more came from it"))
+    }
+}
+pub fn watch_adopted(d: Daemon, w: Worker) needs { World } {
+    let pid = (w.pid ?? 0).to_u32()
+    while exists(pid) {
+        if d.is_stopping() { return }
+        sleep_ms(250)
+    }
+    finish_worker(d, w, failed_with("the worker's output went to a daemon that has since restarted"))
+}
