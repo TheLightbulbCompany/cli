@@ -1,9 +1,14 @@
 name: blood-windows
 # Builds the Blood version on a real Windows machine of each processor, and runs the repo's Rust suites there against
 # the Rust program and the Blood one. Nothing is released.
+# Runs when blood/ changes, and by hand. A change to src/ or tests/ alone does not start it: run it by hand then.
 on:
   push:
-    branches: [prasiddha/blood-cli]
+    branches: [main]
+    paths: ['blood/**', '.github/workflows/blood-windows.yml']
+  pull_request:
+    paths: ['blood/**', '.github/workflows/blood-windows.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
