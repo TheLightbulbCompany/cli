@@ -666,9 +666,13 @@ fn daemon_install_writes_the_plist_and_alias_without_touching_a_foreign_file() {
         .path()
         .join(named(".lightbulb/connect/bin/lightbulb"));
     assert!(plist.contains(&named("<string>company.thelightbulb.connect</string>")));
+    // By the old name in both: an app that brings `lightbulb` looks for exactly this job.
     assert!(plist.contains(&format!(
         "<string>{}</string><string>daemon</string>",
-        canon.display()
+        e.home
+            .path()
+            .join(".lightbulb/connect/bin/lightbulb")
+            .display()
     )));
     assert!(
         plist.contains("<key>RunAtLoad</key><true/>")
@@ -923,7 +927,11 @@ fn setup_installs_the_canonical_binary_and_wires_everything_to_it() {
     {
         let plist = std::fs::read_to_string(e.service_file()).unwrap();
         assert!(plist.contains(&format!(
-            "<string>{canon_s}</string><string>daemon</string>"
+            "<string>{}</string><string>daemon</string>",
+            e.home
+                .path()
+                .join(".lightbulb/connect/bin/lightbulb")
+                .display()
         )));
     }
 }

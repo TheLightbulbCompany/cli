@@ -180,7 +180,7 @@ fn setup_over_lightbulb_leaves_one_of_everything_and_the_old_command_works() {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(jobs, ["company.thelightbulb.bloodline.plist"]);
+        assert_eq!(jobs, ["company.thelightbulb.connect.plist"]);
     }
     #[cfg(windows)]
     {
@@ -231,6 +231,35 @@ fn setup_over_lightbulb_leaves_one_of_everything_and_the_old_command_works() {
         std::fs::read(bin_exe()).unwrap()
     );
     assert_eq!(e.status()["version"], version());
+
+    // That app also starts the service with the old program, each time it opens: still one job, the same one.
+    #[cfg(target_os = "macos")] // unix only: launchd's job; Windows' task is below
+    {
+        let jobs = || {
+            let dir = std::fs::read_dir(home.join("Library/LaunchAgents")).unwrap();
+            let mut all: Vec<_> = dir
+                .map(|f| {
+                    let f = f.unwrap();
+                    (f.file_name(), std::fs::read_to_string(f.path()).unwrap())
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        let had = jobs();
+        let o = person(&e, OLD, &["service", "start"]);
+        assert!(!out(&o).contains("launchctl"), "{}", out(&o));
+        assert_eq!(jobs(), had);
+        assert_eq!(e.status()["version"], version());
+    }
+    // On Windows it cannot make its task again (its starter is gone), says so, and leaves the service running.
+    #[cfg(windows)]
+    {
+        let had = task_xml(home);
+        person(&e, OLD, &["service", "start"]);
+        assert_eq!(task_xml(home), had);
+        assert_eq!(e.status()["version"], version());
+    }
 
     // Removed: nothing of ours is left in what the agents read.
     person(&e, bin_exe(), &["setup", "--remove"]);
@@ -327,15 +356,11 @@ fn the_old_ones_automatic_update_ends_in_the_new_one() {
     until(90, "it has set itself up", || {
         #[cfg(windows)]
         return task_xml(home).contains("bloodlinew.exe");
-        // There is no such entry on Linux: every agent then.
-        #[cfg(target_os = "linux")]
-        return settings(home).iter().all(|(n, t)| {
-            n.ends_with("-backup") || !t.contains("lightbulb/connect/bin/lightbulb")
-        });
-        #[cfg(target_os = "macos")]
-        !home
-            .join("Library/LaunchAgents/company.thelightbulb.connect.plist")
-            .exists()
+        // Elsewhere there is no such entry (Linux) or it stays as it was (macOS): every agent then.
+        #[cfg(unix)]
+        settings(home)
+            .iter()
+            .all(|(n, t)| n.ends_with("-backup") || !t.contains("lightbulb/connect/bin/lightbulb"))
     });
     let mcp = &settings(home)[".claude.json"];
     assert!(
@@ -409,7 +434,7 @@ fn the_old_ones_update_command_ends_in_the_new_one() {
     }
 }
 
-/// The old job is taken out of launchd before the new one goes in.
+/// The running job is taken out of launchd before it goes in again, and 0.12.0's, which had another name, for good.
 #[cfg(target_os = "macos")] // unix only: there is no launchd on Windows, whose test is below
 #[test]
 fn the_old_launchd_job_is_booted_out() {
@@ -419,6 +444,8 @@ fn the_old_launchd_job_is_booted_out() {
     }
     let e = Env::new();
     person(&e, OLD, &["setup", "--no-model"]);
+    let agents = e.home.path().join("Library/LaunchAgents");
+    std::fs::write(agents.join("company.thelightbulb.bloodline.plist"), "").unwrap();
     // Stands in for launchctl: it notes each call, and has no job loaded.
     let shim = tempfile::tempdir().unwrap();
     let log = shim.path().join("calls");
@@ -450,25 +477,23 @@ fn the_old_launchd_job_is_booted_out() {
             .lines()
             .position(|l| l.starts_with(what) && l.contains("company.thelightbulb"))
     };
-    assert!(
-        calls
-            .lines()
-            .any(|l| l.starts_with("bootout") && l.ends_with("/company.thelightbulb.connect")),
-        "{calls}"
-    );
+    for job in ["connect", "bloodline"] {
+        let end = format!("/company.thelightbulb.{job}");
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with("bootout") && l.ends_with(&end)),
+            "{calls}"
+        );
+    }
     assert!(at("bootout").unwrap() < at("bootstrap").unwrap(), "{calls}");
     assert!(
-        calls
-            .lines()
-            .any(|l| l.starts_with("bootstrap")
-                && l.ends_with("company.thelightbulb.bloodline.plist")),
+        calls.lines().any(
+            |l| l.starts_with("bootstrap") && l.ends_with("company.thelightbulb.connect.plist")
+        ),
         "{calls}"
     );
-    assert!(!e
-        .home
-        .path()
-        .join("Library/LaunchAgents/company.thelightbulb.connect.plist")
-        .exists());
+    assert!(!agents.join("company.thelightbulb.bloodline.plist").exists());
     assert!(!setup().contains("bootout"), "a second run stops nothing");
 }
 

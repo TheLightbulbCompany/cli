@@ -14,7 +14,7 @@ on:
         default: ""
         type: string
   pull_request:
-    paths: [Cargo.toml, src/cli.rs, .github/workflows/service-install.yml]
+    paths: [Cargo.toml, src/cli.rs, blood/service.blood, blood/install.blood, .github/workflows/service-install.yml]
 
 permissions:
   contents: read
@@ -73,6 +73,72 @@ jobs:
           is "$want"
           launchctl print "$job" > /dev/null
           [ "$(pgrep -f 'lightbulb daemon' | wc -l | tr -d ' ')" = 1 ] || { pgrep -fl 'lightbulb daemon'; exit 1; }
+
+  # A Mac that `lightbulb` set up gets bloodline, and then an app that still brings `lightbulb` (Spark) starts the
+  # service with it, as it does each time it opens: one job in launchd and one service, before and after. Test builds:
+  # each keeps its key in a file.
+  mac-blood:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: 0.0.25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            blood/iroh-shim
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build both programs
+        run: |
+          cargo build
+          blood/iroh-shim/build.sh
+          (cd blood && blood pkg fetch && blood build -o out/bloodline)
+      - name: bloodline takes over, then the older app starts the service
+        run: |
+          set -euo pipefail
+          OLD="$PWD/target/debug/lightbulb"
+          NEW="$PWD/blood/out/bloodline"
+          old=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          want=$("$NEW" --version 2>/dev/null | sed -n 's/^bloodline //p')
+          domain="gui/$(id -u)"
+          agents="$HOME/Library/LaunchAgents"
+          running() { printf '{"id":1,"op":"status"}\n' | nc -U -w 5 "$HOME/.lightbulb/connect/sock" | head -1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])'; }
+          is() { for _ in $(seq 1 30); do [ "$(running 2>/dev/null)" = "$1" ] && return 0; sleep 1; done; echo "want $1, got $(running 2>&1)"; return 1; }
+          one() {
+            is "$want"
+            launchctl print "$domain/company.thelightbulb.connect" > /dev/null
+            if launchctl print "$domain/company.thelightbulb.bloodline" > /dev/null 2>&1; then echo "two jobs in launchd"; exit 1; fi
+            [ "$(ls "$agents" | grep -c thelightbulb)" = 1 ] || { ls -la "$agents"; exit 1; }
+            [ "$(pgrep -f 'connect/bin/[a-z]* daemon' | wc -l | tr -d ' ')" = 1 ] || { pgrep -fl ' daemon'; exit 1; }
+          }
+
+          echo "--- a Mac that lightbulb set up"
+          "$OLD" setup --no-model
+          is "$old"
+
+          echo "--- bloodline takes over"
+          "$NEW" setup --no-model
+          one
+
+          echo "--- the older app opens: its own copy of lightbulb starts the service"
+          "$OLD" service start
+          one
+          "$OLD" setup --no-downgrade
+          one
+
+          echo "--- the job 0.12.0 made is there too"
+          sed -e 's/thelightbulb\.connect/thelightbulb.bloodline/' -e 's|bin/lightbulb<|bin/bloodline<|' "$agents/company.thelightbulb.connect.plist" > "$agents/company.thelightbulb.bloodline.plist"
+          launchctl bootstrap "$domain" "$agents/company.thelightbulb.bloodline.plist"
+          launchctl print "$domain/company.thelightbulb.bloodline" > /dev/null
+          "$NEW" setup --no-model
+          one
 
   windows:
     if: github.event_name == 'workflow_dispatch'

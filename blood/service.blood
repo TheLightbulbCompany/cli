@@ -8,9 +8,11 @@ pub const HAS_JOB: bool = !(std.os.target() is .Linux)
 /// What `daemon --install` and `--uninstall` say there.
 pub const NO_JOB: str = "Bloodline's background service is macOS-only; run bloodline daemon."
 
-const LABEL: str = "company.thelightbulb.bloodline"
-/// The job's label before 0.12.0.
-const OLD_LABEL: str = "company.thelightbulb.connect"
+/// The label `lightbulb` gave it, and the file, to the byte: an app that still brings that program (Spark) starts the
+/// service with it each time it opens, and writes its own job again, and stops the service, when this is not it.
+const LABEL: str = "company.thelightbulb.connect"
+/// The label 0.12.0 gave it.
+const OLD_LABEL: str = "company.thelightbulb.bloodline"
 
 pub fn plist_path(home: str) -> str { "$home/Library/LaunchAgents/$LABEL.plist" }
 priv fn old_plist(home: str) -> str { "$home/Library/LaunchAgents/$OLD_LABEL.plist" }
@@ -31,7 +33,7 @@ priv fn use_launchctl(v: Vars) -> bool needs { std.sys.Fs, Os, Win } {
 priv fn domain() -> str needs { Os, Win } { "gui/${Os.getuid()}" }
 priv fn target() -> str needs { Os, Win } { "${domain()}/$LABEL" }
 priv fn old_target() -> str needs { Os, Win } { "${domain()}/$OLD_LABEL" }
-/// Whether the job of an earlier version is still there: both would run a service.
+/// Whether 0.12.0's job is still there: both would run a service.
 pub fn old_job_left(v: Vars) -> bool needs { World } {
     if std.os.target() is .Windows { return old_task_left(v) }
     is_there(old_plist(v.home)) || (use_launchctl(v) && launchctl(["print", old_target()]))
@@ -43,17 +45,18 @@ priv fn plist(exe: str, log: str) -> str {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-<key>Label</key><string>@LABEL</string>
-<key>ProgramArguments</key><array><string>@EXE</string><string>daemon</string></array>
-<key>RunAtLoad</key><true/>
-<key>KeepAlive</key><true/>
-<key>StandardOutPath</key><string>@LOG</string>
-<key>StandardErrorPath</key><string>@LOG</string>
+  <key>Label</key><string>@LABEL</string>
+  <key>ProgramArguments</key><array><string>@EXE</string><string>daemon</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>@LOG</string>
+  <key>StandardErrorPath</key><string>@LOG</string>
 </dict>
 </plist>
 "#.replace("@LABEL", LABEL).replace("@LOG", xml(log)).replace("@EXE", xml(exe))
 }
-priv fn wanted(v: Vars, exe: str) -> str { plist(exe, "${v.dir}/daemon.log") }
+/// The installed program by its old name, as `lightbulb` wrote it.
+priv fn wanted(v: Vars, exe: str) -> str { plist(if exe == canonical_exe(v.home) { old_exe(exe) } else { exe.clone() }, "${v.dir}/daemon.log") }
 
 /// Whether the job on disk is the one `job_install` would write.
 pub fn job_current(v: Vars, exe: str) -> bool needs { std.sys.Fs, Win } {
