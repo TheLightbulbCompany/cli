@@ -366,6 +366,13 @@ mod tests {
             &format!("sleep 10 &\necho $! > '{}'\nwait", child.display()),
             "python \"%~dp0hang.py\" \"%~dp0child\"",
         );
+        // Python's first start on a computer takes seconds, and a CI machine's is always the first:
+        // not on `read`'s three seconds, or the child is never started and there is no pid to look for.
+        if cfg!(windows) {
+            let _ = Command::new("python")
+                .args(["-c", "import subprocess"])
+                .status();
+        }
         let t = Instant::now();
         assert!(read(&[exe]).is_none());
         assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());

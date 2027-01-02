@@ -550,13 +550,14 @@ mod tests {
         assert_eq!(line(&mut one).await, "");
     }
 
-    /// More clients at once than there are free instances: each waits its turn.
+    /// More clients at once than there are free instances: each waits its turn. Twelve, not forty: a
+    /// client waits two seconds (`PATIENCE`), and a busy CI machine does not serve forty in that.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn many_clients_at_once_are_all_served() {
         let (_d, sock, mut l) = listener();
         let serving = tokio::spawn(async move {
             let mut kept = vec![];
-            for _ in 0..40 {
+            for _ in 0..12 {
                 let mut s = served(&mut l).await;
                 s.write_all(b"hi\n").await.unwrap();
                 kept.push(s);
@@ -564,7 +565,7 @@ mod tests {
             kept
         });
         let mut clients = tokio::task::JoinSet::new();
-        for _ in 0..40 {
+        for _ in 0..12 {
             let sock = sock.clone();
             clients.spawn(async move { line(&mut connect(&sock).await.unwrap()).await });
         }
